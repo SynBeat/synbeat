@@ -21,7 +21,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-latest]
+        # pnpm 10.29.2 bundles node-gyp 11.5.0. Use VS 2022 for native SQLite builds.
+        os: [ubuntu-24.04, windows-2022]
     steps:
       - uses: actions/checkout@v6
         with:
