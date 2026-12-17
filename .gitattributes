@@ -1,0 +1,11 @@
+/deploy/synbeat-workspace-quota.py text eol=lf
+/deploy/synbeat-workspace-quota-call text eol=lf
+/deploy/tests/*.py text eol=lf
+
+/apps/mobile/android/gradlew text eol=lf
+/apps/mobile/android/gradlew.bat text eol=crlf
+*.jar binary
+*.png binary
+*.ico binary
+*.icns binary
+/patches/*.patch text eol=lf whitespace=-space-before-tab

@@ -1,0 +1,4 @@
+#!/bin/sh
+# Root-owned entry point used by the unprivileged SynBeat Hub process.
+# sudoers must allow only the real quota helper, not this wrapper or a shell.
+exec /usr/bin/sudo -n /usr/local/libexec/synbeat-workspace-quota "$@"

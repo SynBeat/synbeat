@@ -1,0 +1,10 @@
+{
+  "name": "synbeat-dsh-acp-profile",
+  "private": true,
+  "dsh": {
+    "profile": {
+      "bundles": ["@deepseek-ai/dsh-base"],
+      "patchReload": "startup"
+    }
+  }
+}

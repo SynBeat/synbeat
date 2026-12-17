@@ -1,0 +1,99 @@
+name: Android release
+on:
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: Signing identity and update channel
+        type: choice
+        options: [preview, stable]
+        default: preview
+      publish:
+        description: Publish APK and advance the selected channel
+        type: boolean
+        default: false
+permissions:
+  contents: read
+concurrency: android-preview-release
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    environment: android-${{ inputs.channel }}
+    runs-on: ubuntu-24.04
+    env:
+      SYNBEAT_RELEASE_REPOSITORY: ${{ github.repository }}
+      SYNBEAT_APP_UPDATE_FEED_URL: https://github.com/${{ github.repository }}/releases/download/android-${{ inputs.channel }}/android-${{ inputs.channel }}.json
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version-file: .node-version
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - run: |
+          pnpm install --frozen-lockfile
+          pnpm --filter @synbeat/types build
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.0.0"
+      - name: Build with existing preview identity
+        if: inputs.channel == 'preview'
+        env:
+          KEYSTORE: ${{ secrets.SYNBEAT_ANDROID_PREVIEW_KEYSTORE_BASE64 }}
+        run: |
+          set -eu
+          test -n "$KEYSTORE"
+          export SYNBEAT_ANDROID_DEBUG_KEYSTORE="$RUNNER_TEMP/preview.keystore"
+          trap 'rm -f "$SYNBEAT_ANDROID_DEBUG_KEYSTORE"' EXIT
+          printf '%s' "$KEYSTORE" | base64 --decode > "$SYNBEAT_ANDROID_DEBUG_KEYSTORE"
+          unset KEYSTORE
+          test -s "$SYNBEAT_ANDROID_DEBUG_KEYSTORE"
+          pnpm mobile:android --test
+          pnpm mobile:release
+      - name: Build signed stable APK
+        if: inputs.channel == 'stable'
+        env:
+          KEYSTORE: ${{ secrets.SYNBEAT_ANDROID_RELEASE_KEYSTORE_BASE64 }}
+          SYNBEAT_ANDROID_RELEASE_KEY_ALIAS: synbeat
+          SYNBEAT_ANDROID_RELEASE_STORE_PASSWORD: ${{ secrets.SYNBEAT_ANDROID_RELEASE_PASSWORD }}
+          SYNBEAT_ANDROID_RELEASE_KEY_PASSWORD: ${{ secrets.SYNBEAT_ANDROID_RELEASE_PASSWORD }}
+        run: |
+          set -eu
+          umask 077
+          export SYNBEAT_ANDROID_RELEASE_KEYSTORE="$RUNNER_TEMP/android.p12"
+          trap 'rm -f "$SYNBEAT_ANDROID_RELEASE_KEYSTORE"' EXIT
+          printf '%s' "$KEYSTORE" | base64 --decode > "$SYNBEAT_ANDROID_RELEASE_KEYSTORE"
+          unset KEYSTORE
+          test -s "$SYNBEAT_ANDROID_RELEASE_KEYSTORE"
+          pnpm mobile:android --release --test
+          pnpm mobile:release --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-${{ inputs.channel }}
+          path: |
+            dist/releases/*.apk
+            dist/releases/*.json
+          if-no-files-found: error
+  publish:
+    if: inputs.publish && !github.event.repository.private
+    needs: build
+    environment: android-publish
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version-file: .node-version
+      - uses: actions/download-artifact@v4
+        with:
+          name: android-${{ inputs.channel }}
+          path: dist/releases
+      - run: node scripts/mobile-release-publish.mjs --publish ${{ inputs.channel == 'stable' && '--release' || '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}

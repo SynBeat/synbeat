@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">SynBeat</string>
+    <string name="title_activity_main">SynBeat</string>
+    <string name="package_name" translatable="false">app.synbeat.team.preview</string>
+    <string name="custom_url_scheme" translatable="false">app.synbeat.team.preview</string>
+</resources>

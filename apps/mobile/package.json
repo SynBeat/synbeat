@@ -1,0 +1,26 @@
+{
+  "name": "@synbeat/mobile",
+  "version": "0.1.7",
+  "license": "Apache-2.0",
+  "synbeat": {
+    "androidVersionCode": 8,
+    "releaseAppId": "app.synbeat.team",
+    "updateFeedUrl": "https://github.com/SynBeat/synbeat/releases/download/android-{channel}/android-{channel}.json"
+  },
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build:web": "node ../../scripts/mobile-build.mjs",
+    "sync:android": "cap sync android",
+    "build:android": "node ../../scripts/mobile-android-build.mjs",
+    "typecheck": "node --check ../../scripts/mobile-build.mjs"
+  },
+  "dependencies": {
+    "@capacitor/android": "8.6.0",
+    "@capacitor/app": "8.1.2",
+    "@capacitor/core": "8.6.0"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "8.6.0"
+  }
+}

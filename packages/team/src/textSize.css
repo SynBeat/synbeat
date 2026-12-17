@@ -1,0 +1,21 @@
+/* Scale text without zooming fixed panes, icons or touch targets. */
+@theme inline {
+  --text-xs: calc(0.75rem * var(--team-font-scale, 1));
+  --text-sm: calc(0.875rem * var(--team-font-scale, 1));
+  --text-base: calc(1rem * var(--team-font-scale, 1));
+  --text-lg: calc(1.125rem * var(--team-font-scale, 1));
+  --text-xl: calc(1.25rem * var(--team-font-scale, 1));
+  --text-2xl: calc(1.5rem * var(--team-font-scale, 1));
+  --text-3xl: calc(1.875rem * var(--team-font-scale, 1));
+}
+
+@layer utilities {
+  .text-\[8px\] { font-size: calc(8px * var(--team-font-scale, 1)); }
+  .text-\[9px\] { font-size: calc(9px * var(--team-font-scale, 1)); }
+  .text-\[10px\] { font-size: calc(10px * var(--team-font-scale, 1)); }
+  .text-\[11px\] { font-size: calc(11px * var(--team-font-scale, 1)); }
+  .text-\[13px\] { font-size: calc(13px * var(--team-font-scale, 1)); }
+  .text-\[15px\] { font-size: calc(15px * var(--team-font-scale, 1)); }
+  .text-\[19px\] { font-size: calc(19px * var(--team-font-scale, 1)); }
+  .text-\[21px\] { font-size: calc(21px * var(--team-font-scale, 1)); }
+}

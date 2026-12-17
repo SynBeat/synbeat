@@ -1,0 +1,6 @@
+# SynBeat's project-owned SDK runtime layer. Stdout belongs exclusively to JSON-RPC.
+- insert:
+    - id: sdk-jsonrpc-server
+      name: '@deepseek-ai/dsh-sdk-jsonrpc-server'
+      config:
+        maxTokensAsSuccess: true

@@ -1,0 +1,28 @@
+# Runtime image Python packages for the Debian/Python 3.11 sandbox.
+# Selected from the local agentscope Conda environment.
+# These are direct requirements; pip will resolve their transitive dependencies.
+
+# Spreadsheets (read/write .xlsx and legacy .xls)
+openpyxl==3.1.5
+XlsxWriter==3.2.9
+xlrd==2.0.2
+
+# Documents (.pdf, .docx, .pptx)
+pypdf==6.14.2
+python-docx==1.2.0
+python-pptx==1.0.2
+
+# Images and local HTML/config files
+Pillow==11.2.1
+beautifulsoup4==4.13.3
+PyYAML==6.0.3
+
+# Data analysis and plotting
+# NumPy 2.3.5 supports Python 3.11; the local environment's 2.5.1 requires >=3.12.
+numpy==2.3.5
+pandas==2.3.3
+matplotlib==3.10.1
+
+# Intentionally excluded: agentscope, agentscope-runtime, PyTorch, Jupyter,
+# Streamlit, FastAPI, pyarrow, gmsh, cloud SDKs and model-provider SDKs.
+# requests/httpx are also excluded while the sandbox has no general web egress.

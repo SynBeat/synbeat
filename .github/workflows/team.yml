@@ -1,0 +1,102 @@
+name: Team
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: team-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  team:
+    name: Team (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v6
+        with:
+          run_install: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
+      - name: Install locked dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Build Team, Hub and runtime dependencies
+        run: pnpm build:team
+      - name: Typecheck
+        run: pnpm typecheck:team
+      - name: Team regression tests
+        run: pnpm test:team:ci
+      - name: Browser collaboration checks (mock Hub)
+        run: pnpm test:e2e:team-collaboration
+      - name: Keep acceptance reports
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: team-checks-${{ matrix.os }}
+          path: |
+            test-results/team-collaboration/*.json
+            test-results/team-collaboration/*.png
+          if-no-files-found: ignore
+          retention-days: 7
+
+  postgres:
+    name: PostgreSQL tenant storage
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_PASSWORD: synbeat-ci-test-only
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v6
+        with:
+          run_install: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+      - name: Build PostgreSQL HTTP dependencies
+        run: pnpm --filter @synbeat/api... build
+      - name: Real PostgreSQL isolation, migrations and concurrency
+        run: pnpm test:postgres
+        env:
+          SYNBEAT_PG_TEST_ADMIN_URL: postgresql://postgres:synbeat-ci-test-only@127.0.0.1:5432/postgres
+      - name: Keep PostgreSQL reports
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: postgres-checks
+          path: |
+            test-results/postgres/**/result.json
+            test-results/postgres/**/vitest.json
+          if-no-files-found: ignore
+          retention-days: 7

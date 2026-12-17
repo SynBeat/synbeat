@@ -1,0 +1,122 @@
+name: Desktop preview
+on:
+  push:
+    tags: ['desktop-v*-preview']
+  release:
+    types: [published]
+permissions:
+  contents: read
+env:
+  SYNBEAT_RELEASE_REPOSITORY: ${{ github.repository }}
+jobs:
+  build:
+    if: github.event_name == 'push'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-15, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version-file: .node-version
+      - shell: bash
+        run: |
+          version=$(node -p "require('./packages/desktop/package.json').version")
+          test "$GITHUB_REF_NAME" = "desktop-v$version-preview"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          mkdir -p dist/releases
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm exec vitest run packages/desktop/src/updates.test.ts packages/desktop/src/releaseFeed.test.ts packages/desktop/src/releaseMenu.test.ts
+      - if: runner.os == 'macOS'
+        run: brew list uv >/dev/null 2>&1 || brew install uv
+      - if: runner.os != 'Linux'
+        run: pnpm desktop:package
+      - if: runner.os == 'Windows'
+        run: |
+          choco install nsis --no-progress -y
+          node scripts/windows-installer.mjs
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Push-Location dist/desktop
+          7z a -tzip "../releases/SynBeat-$env:VERSION-win-x64.zip" "SynBeat Windows x64"
+          Pop-Location
+      - if: runner.os == 'macOS'
+        run: ditto -c -k --keepParent dist/desktop/SynBeat.app "dist/releases/SynBeat-$VERSION-mac-arm64.zip"
+      - if: runner.os == 'Linux'
+        run: |
+          pnpm desktop:package:linux --arch=x64
+          pnpm desktop:package:linux --arch=arm64
+          cp dist/desktop/*.deb dist/releases/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-${{ matrix.os }}
+          path: dist/releases/*
+          if-no-files-found: error
+          compression-level: 0
+  draft:
+    needs: build
+    environment: desktop-signing
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version-file: .node-version
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: desktop-*
+          merge-multiple: true
+          path: dist/releases
+      - run: node scripts/desktop-feed.mjs "$GITHUB_REF_NAME"
+      - run: node scripts/sign-desktop-feed.mjs
+        env:
+          SYNBEAT_DESKTOP_SIGNING_KEY: ${{ secrets.SYNBEAT_DESKTOP_SIGNING_KEY }}
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(node -p "require('./packages/desktop/package.json').version")
+          gh release create "$GITHUB_REF_NAME" dist/releases/* --verify-tag --draft --prerelease --latest=false --notes-file "docs/releases/desktop-$version.md"
+  promote:
+    if: github.event_name == 'release' && startsWith(github.ref_name, 'desktop-v') && endsWith(github.ref_name, '-preview') && !github.event.repository.private
+    concurrency: desktop-preview-channel
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version-file: .node-version
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p dist/releases
+          gh release download "$GITHUB_REF_NAME" --dir dist/releases -p '*.exe' -p '*.zip' -p '*.deb' -p desktop-preview.json -p SHA256SUMS
+          mv dist/releases/desktop-preview.json original.json
+          mv dist/releases/SHA256SUMS original.sums
+          if gh api "repos/$GITHUB_REPOSITORY/releases/tags/desktop-preview" > /dev/null 2>lookup.err; then
+            gh release download desktop-preview -p desktop-preview.json
+            node scripts/desktop-feed.mjs "$GITHUB_REF_NAME" desktop-preview.json
+          else
+            grep -q 'HTTP 404' lookup.err || { cat lookup.err; exit 1; }
+            node scripts/desktop-feed.mjs "$GITHUB_REF_NAME"
+          fi
+          node scripts/sign-desktop-feed.mjs --verify original.json
+          cmp original.sums dist/releases/SHA256SUMS
+          if test -f desktop-preview.json; then
+            cp original.json dist/releases/desktop-preview.json
+            gh release upload desktop-preview dist/releases/desktop-preview.json --clobber
+          else
+            cp original.json dist/releases/desktop-preview.json
+            gh release create desktop-preview dist/releases/desktop-preview.json --target "$GITHUB_SHA" --prerelease --latest=false --notes "SynBeat desktop preview update feed"
+          fi

@@ -1,0 +1,43 @@
+packages:
+  - 'packages/*'
+  - 'apps/*'
+# DSH 预发布版本由 overrides 精确锁定；安装使用仓库指定的 pnpm 和锁文件。
+minimumReleaseAge: 0
+overrides:
+  '@deepseek-ai/dsh-anonymous-user-id': 0.2.0-rc.2
+  '@deepseek-ai/dsh-attachment': 0.2.0-rc.2
+  '@deepseek-ai/dsh-authorization': 0.2.0-rc.2
+  '@deepseek-ai/dsh-bash-local': 0.2.0-rc.2
+  '@deepseek-ai/dsh-code-runtime': 0.2.0-rc.2
+  '@deepseek-ai/dsh-compaction': 0.2.0-rc.2
+  '@deepseek-ai/dsh-fs': 0.2.0-rc.2
+  '@deepseek-ai/dsh-jobs': 0.2.0-rc.2
+  '@deepseek-ai/dsh-output-retention': 0.2.0-rc.2
+  '@deepseek-ai/dsh-sandbox': 0.2.0-rc.2
+  '@deepseek-ai/dsh-sdk-protocol': 0.2.0-rc.2
+  '@deepseek-ai/dsh-session-persistence': 0.2.0-rc.2
+  '@deepseek-ai/dsh-session-query': 0.2.0-rc.2
+  '@deepseek-ai/dsh-session-telemetry': 0.2.0-rc.2
+  '@deepseek-ai/dsh-session-title-llm': 0.2.0-rc.2
+  '@deepseek-ai/dsh-settings': 0.2.0-rc.2
+  '@deepseek-ai/dsh-shell': 0.2.0-rc.2
+  '@deepseek-ai/dsh-spill': 0.2.0-rc.2
+  '@deepseek-ai/dsh-subagent-in-process-driver': 0.2.0-rc.2
+  '@deepseek-ai/dsh-workflow': 0.2.0-rc.2
+allowBuilds:
+  '@deepseek-ai/dsh-subprocess-local': true
+  '@google/genai': true
+  better-sqlite3: true
+  esbuild: true
+  koffi: true
+  msgpackr-extract: false
+  node-pty: true
+  protobufjs: true
+onlyBuiltDependencies:
+  - '@google/genai'
+  - 'better-sqlite3'
+  - 'esbuild'
+  - 'protobufjs'
+
+patchedDependencies:
+  '@deepseek-ai/dsh-fs-local@0.2.0-rc.2': patches/@deepseek-ai__dsh-fs-local@0.2.0-rc.2.patch

@@ -1,0 +1,30 @@
+name: Bug report
+description: Report a reproducible issue in English or Chinese. 可以使用中文反馈。
+body:
+  - type: markdown
+    attributes:
+      value: Please report vulnerabilities privately using SECURITY.md. Remove credentials, private messages and file contents before posting.
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Include the OS, browser or app version, and commit. For self-hosted deployments, add Node.js and pnpm versions.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      description: Where did you start and what did you do?
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: Expected and actual results
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Screenshots or redacted logs

@@ -1,0 +1,41 @@
+{
+  "name": "@synbeat/api",
+  "version": "0.1.0",
+  "license": "Apache-2.0",
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "scripts": {
+    "build": "tsc",
+    "dev": "tsx watch src/index.ts",
+    "worker": "tsx src/worker/index.ts",
+    "typecheck": "tsc --noEmit",
+    "start": "node dist/index.js"
+  },
+  "dependencies": {
+    "@anthropic-ai/sandbox-runtime": "0.0.80",
+    "@hono/node-server": "^1.13.0",
+    "@synbeat/core": "workspace:*",
+    "@synbeat/harness": "workspace:*",
+    "@synbeat/local-runtime": "workspace:*",
+    "@synbeat/local-workspace": "workspace:*",
+    "@synbeat/security": "workspace:*",
+    "@synbeat/types": "workspace:*",
+    "better-sqlite3": "^13.0.3",
+    "croner": "^10.0.1",
+    "drizzle-orm": "^0.38.0",
+    "fflate": "^0.8.3",
+    "hono": "^4.7.0",
+    "jose": "^6.0.0",
+    "nanoid": "^5.0.0",
+    "ws": "^8.18.0",
+    "yaml": "2.9.0",
+    "zod": "^3.24.0",
+    "@synbeat/runtime-executor": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/better-sqlite3": "^9.6.0",
+    "@types/ws": "^8.5.0",
+    "tsx": "^4.19.0"
+  }
+}

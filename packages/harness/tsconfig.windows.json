@@ -1,0 +1,4 @@
+{
+  "extends": "./tsconfig.json",
+  "exclude": ["src/drivers/opencode-native-plugin.ts", "src/drivers/opencode-remote-plugin.ts"]
+}

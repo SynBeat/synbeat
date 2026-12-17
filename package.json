@@ -1,0 +1,44 @@
+{
+  "name": "synbeat",
+  "private": true,
+  "license": "Apache-2.0",
+  "packageManager": "pnpm@10.29.2",
+  "engines": {
+    "node": ">=24.15.0 <25",
+    "pnpm": "10.29.2"
+  },
+  "scripts": {
+    "build:team": "pnpm --filter @synbeat/api... --filter @synbeat/team... --filter @synbeat/runtime-executor... build",
+    "typecheck:team": "pnpm --filter @synbeat/api --filter @synbeat/team --filter @synbeat/runtime-executor typecheck",
+    "test:team:ci": "vitest run packages/team/src scripts/app-release.test.ts packages/core/src/db/init.test.ts packages/core/src/engine packages/api/src/middleware/auth.test.ts packages/api/src/routes/organizationRelease.test.ts packages/api/src/routes/roomWork.test.ts packages/api/src/services/roomInvitationService.test.ts packages/api/src/services/roomWorkflowService.test.ts packages/api/src/services/llmCompletion.test.ts packages/api/src/services/officialTemplateService.test.ts --maxWorkers=1",
+    "test:team:startup": "node scripts/postgres-test.mjs packages/api/src/executionAuthorization/postgres.integration.test.ts \"--name=PostgreSQL SQL server lifecycle\"",
+    "test:e2e:team-collaboration": "node scripts/team-collaboration-ui.mjs",
+    "mobile:build": "node scripts/mobile-build.mjs",
+    "mobile:android": "node scripts/mobile-android-build.mjs",
+    "mobile:release": "node scripts/mobile-release-publish.mjs",
+    "desktop:build": "node scripts/prepare-desktop-engines.mjs && pnpm --filter @synbeat/types build && pnpm --filter @synbeat/local-workspace build && pnpm --filter @synbeat/local-runtime build && pnpm --filter @synbeat/security build && pnpm --filter @synbeat/harness build && pnpm --filter @synbeat/runtime-executor build && pnpm --filter @synbeat/team build && pnpm --filter @synbeat/desktop build",
+    "desktop:start": "pnpm --filter @synbeat/desktop start",
+    "desktop:package:linux": "node scripts/desktop-package-linux.mjs",
+    "desktop:package": "pnpm desktop:build && node scripts/desktop-package.mjs",
+    "build": "pnpm -r build",
+    "dev": "pnpm --filter @synbeat/local-workspace build && pnpm --filter @synbeat/local-runtime build && pnpm --filter @synbeat/harness build && pnpm --filter @synbeat/api dev",
+    "dev:worker": "pnpm --filter @synbeat/local-workspace build && pnpm --filter @synbeat/local-runtime build && pnpm --filter @synbeat/harness build && pnpm --filter @synbeat/api worker",
+    "test": "vitest run",
+    "test:postgres": "node scripts/postgres-test.mjs",
+    "postgres:migrate": "pnpm --filter @synbeat/core build && node scripts/postgres-migrate.mjs",
+    "test:watch": "vitest",
+    "offline:check": "node scripts/check-offline-runtime.mjs --strict",
+    "lint": "eslint packages/*/src",
+    "typecheck": "pnpm --filter @synbeat/types build && pnpm --filter @synbeat/core build && pnpm --filter @synbeat/harness build && pnpm -r typecheck",
+    "desktop:prepare-engines": "node scripts/prepare-desktop-engines.mjs",
+    "test:memory": "vitest run packages/types/src/space-memory.test.ts packages/desktop/src/groupMemory.test.ts packages/api/src/services/cloudLoopTaskService.test.ts packages/desktop/src/remoteToolTransport.test.ts"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "@types/node": "^22.0.0",
+    "eslint": "^9.0.0",
+    "typescript": "^5.7.0",
+    "typescript-eslint": "^8.69.0",
+    "vitest": "^3.0.0"
+  }
+}

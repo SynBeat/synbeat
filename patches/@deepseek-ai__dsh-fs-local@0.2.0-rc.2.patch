@@ -1,0 +1,15 @@
+diff --git a/lib/index.js b/lib/index.js
+index b77bf6ce9faefdd2deceb945236c4c8234d7f0dc..6aa755530c0aea130b71a0eb9d2f259935b01a7c 100644
+--- a/lib/index.js
++++ b/lib/index.js
+@@ -544,6 +544,10 @@ async function writeFileAtomic(absolutePath, content, mode, signal, internals =
+ 			tempPath
+ 		});
+ 		if (mode !== void 0) await handle.chmod(mode);
++		// SynBeat cloud workspaces use a named-user Hub ACL. A 0600 publication
++		// masks that inherited entry; opt in only for new POSIX workspace files.
++		// Keep staging private and preserve existing file modes and Windows DACLs.
++		else if (platform !== "win32" && process.env.SYNBEAT_DSH_NEW_FILE_MODE === "0640") await handle.chmod(416);
+ 		await handle.close();
+ 		handle = void 0;
+ 		throwIfAborted(signal, "write");

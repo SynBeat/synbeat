@@ -1,0 +1,29 @@
+{
+  "name": "@synbeat/desktop",
+  "version": "0.1.0",
+  "license": "Apache-2.0",
+  "private": true,
+  "type": "module",
+  "main": "dist/main.cjs",
+  "scripts": {
+    "build": "node build.mjs",
+    "typecheck": "tsc --noEmit",
+    "start": "electron ."
+  },
+  "dependencies": {
+    "@synbeat/local-workspace": "workspace:*",
+    "@synbeat/types": "workspace:*",
+    "fflate": "^0.8.3",
+    "ws": "^8.18.0",
+    "@synbeat/local-runtime": "workspace:*",
+    "@synbeat/security": "workspace:*"
+  },
+  "devDependencies": {
+    "@synbeat/team": "workspace:*",
+    "@types/ws": "^8.5.0",
+    "drizzle-orm": "^0.38.0",
+    "electron": "45.0.0",
+    "esbuild": "0.28.2",
+    "hono": "^4.7.0"
+  }
+}

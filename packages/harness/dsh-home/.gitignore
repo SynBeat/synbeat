@@ -1,0 +1,11 @@
+*
+!.gitignore
+!profiles/
+!profiles/sdk/
+!profiles/sdk/package.json
+!profiles/sdk/cordis.yml
+!profiles/sdk/cordis.patch.yml
+!profiles/acp/
+!profiles/acp/package.json
+!profiles/acp/cordis.yml
+!profiles/acp/cordis.patch.yml

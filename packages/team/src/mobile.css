@@ -1,0 +1,161 @@
+/* Phone navigation shares the desktop tree, so switching views keeps drafts and runs. */
+@media (max-width: 760px) {
+  #root {
+    position: fixed;
+    inset: var(--team-viewport-top, 0px) 0 auto;
+    height: var(--team-viewport-height, 100dvh);
+  }
+  .app-shell {
+    padding: env(safe-area-inset-top) env(safe-area-inset-right) calc(64px + env(safe-area-inset-bottom)) env(safe-area-inset-left);
+  }
+  .app-shell[data-mobile-conversation='true'] { padding-bottom: 0; }
+  .app-shell[data-mobile-conversation='true'] > .app-rail { display: none; }
+  .app-shell > .app-rail {
+    position: absolute;
+    z-index: 15;
+    inset: auto 0 0;
+    width: 100%;
+    height: calc(64px + env(safe-area-inset-bottom));
+    padding: 4px env(safe-area-inset-right) calc(4px + env(safe-area-inset-bottom)) env(safe-area-inset-left);
+    flex-direction: row;
+    border-top: 1px solid var(--border);
+    background: var(--chrome-solid);
+  }
+  .app-rail > .brand-mark { display: none; }
+  .app-rail > nav { flex: 4; flex-direction: row; gap: 0; }
+  .app-rail > div:last-child { flex: 1; flex-direction: row; gap: 0; margin: 0; }
+  .app-rail > nav > button,
+  .app-rail > div:last-child > button {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    gap: 3px;
+    width: auto;
+    height: 52px;
+    margin: 0;
+    border-radius: 10px;
+    background: transparent;
+    color: var(--muted-foreground);
+    font-weight: 500;
+  }
+  .app-rail > nav > button::after,
+  .app-rail > div:last-child > button::after { content: attr(aria-label); font-size: calc(10px * var(--team-font-scale, 1)); line-height: 1.4; }
+  .app-rail > nav > button[aria-label='市场'],
+  .app-rail > div:last-child > button[aria-label='设置'] { display: none; }
+  .app-rail button[aria-label='账号'] img { width: 22px; height: 22px; }
+  .app-rail .rail-button::before { display: none; }
+  .app-rail .rail-button[aria-current='page'] { background: transparent; color: var(--foreground); box-shadow: none; }
+  .app-shell[data-mobile-list='true'] .conversation-list { width: 100%; border: 0; }
+  .conversation-main { min-height: 0; }
+  .login-screen { overflow-y: auto; align-items: flex-start; padding: 24px 16px max(24px, env(safe-area-inset-bottom)); }
+  .login-screen [data-testid='login-form'] { flex-shrink: 0; margin-block: auto; }
+  .connection-retry-screen { overflow-y: auto; justify-content: flex-start; padding-block: 24px; }
+  .conversation-toolbar { min-height: 56px; }
+  .conversation-toolbar > div:first-child { flex: 1; }
+  .conversation-toolbar button { min-width: 40px; min-height: 44px; }
+  .conversation-list > header { min-height: 56px; }
+  .conversation-row { min-height: 76px; }
+  .conversation-row strong { font-size: calc(14px * var(--team-font-scale, 1)); }
+  .conversation-row > span > span:last-child { font-size: calc(12px * var(--team-font-scale, 1)); }
+  .conversation-search { min-height: 44px; }
+  input, textarea, select,
+  .conversation-search input, .chat-composer textarea { font-size: max(16px, calc(16px * var(--team-font-scale, 1))); }
+  .conversation-footer { padding: 8px 10px var(--composer-bottom-gap); }
+  .chat-composer { padding: 8px; border-radius: 18px; }
+  .chat-composer > div:last-child { flex-wrap: wrap; gap: 4px; }
+  .chat-composer .composer-tools { min-width: 0; align-items: center; }
+  .composer-tools > button { flex-shrink: 0; height: 44px; min-height: 44px; }
+  .chat-composer > div:last-child > span { display: none; }
+  .chat-composer button[aria-label='发送'],
+  .chat-composer button[aria-label='停止智能体'],
+  .chat-composer button[aria-label='添加附件'],
+  .chat-composer button[aria-label='提及成员'],
+  .chat-composer button[aria-label='关联工作'] { min-width: 44px; min-height: 44px; }
+  .conversation-stage [data-testid='private-execution-control'] { margin-left: 0; overflow-wrap: anywhere; }
+  [data-testid='composer-approval'] { max-height: min(340px, 55dvh); overflow-y: auto; overflow-wrap: anywhere; }
+  [data-testid='composer-approval'] button { min-height: 44px; white-space: normal; }
+  .mobile-details-dialog.ui-dialog {
+    top: var(--team-viewport-top, 0px);
+    left: 0;
+    display: flex;
+    width: 100%;
+    max-width: none;
+    height: var(--team-viewport-height, 100dvh);
+    max-height: none;
+    padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+    gap: 0;
+    border: 0;
+    border-radius: 0;
+    transform: none;
+    translate: none;
+    background: var(--chrome-solid);
+    animation: none;
+  }
+  .mobile-details-dialog .conversation-sidebar { position: static; flex: 1; width: 100%; max-width: 100%; border: 0; box-shadow: none; }
+  .mobile-details-dialog button[aria-label='关闭详情'] { width: 44px; height: 44px; }
+  .app-shell .workbench-panel { inset: 8px 10px auto; width: auto; max-height: min(72dvh, calc(100% - max(64px, var(--workbench-bottom-gap) + 8px))); border-radius: var(--radius-floating); }
+  .app-shell .workbench-panel-expanded { inset: 8px 10px var(--workbench-bottom-gap); max-height: none; }
+  .workbench-panel > header button { min-width: 40px; min-height: 44px; }
+  .app-shell [aria-label='待授权提醒'] { left: 12px; right: 12px; bottom: calc(76px + env(safe-area-inset-bottom)); width: auto; }
+  .app-shell[data-mobile-conversation='true'] [aria-label='待授权提醒'] { bottom: auto; top: calc(64px + env(safe-area-inset-top)); }
+  .people-center > .app-nav-pane { width: 100%; }
+  .people-center[data-mobile-detail='false'] > .contact-detail-pane { display: none; }
+  .people-center[data-mobile-detail='true'] > .app-nav-pane { display: none; }
+  .contact-detail-pane > main { min-height: 0; }
+  .workspace-files { display: flex; flex-direction: column; }
+  .workspace-files > div { flex: 1; min-width: 0; min-height: 0; }
+  .workspace-files[data-preview='false'] > div:last-child,
+  .workspace-files[data-preview='true'] > div:first-of-type { display: none; }
+  .market-center, .settings-center { flex-direction: column; }
+  .market-center > .app-nav-pane { flex: 1; width: 100%; border-right: 0; }
+  .market-center[data-mobile-detail='false'] > .market-detail-pane,
+  .market-center[data-mobile-detail='true'] > .app-nav-pane { display: none; }
+  .market-center [role='tab'] { min-height: 44px; }
+  .market-detail-pane > header { height: auto; min-height: 54px; flex-wrap: wrap; gap: 8px; padding: 10px 16px; }
+  .market-detail-pane > header > div:first-of-type { flex: 1; min-width: 0; }
+  .market-detail-actions { width: 100%; flex-wrap: wrap; }
+  .market-detail-actions button, .market-detail-actions select { min-height: 44px; }
+  .market-detail-actions select { max-width: 100%; }
+  .settings-center > .app-nav-pane { width: 100%; flex: 1; overflow-y: auto; border-right: 0; }
+  .settings-center[data-mobile-detail='false'] > .settings-detail-pane,
+  .settings-center[data-mobile-detail='true'] > .app-nav-pane { display: none; }
+  .settings-center [aria-label='设置导航'] { flex-direction: column; gap: 0; padding: 12px 16px; }
+  .settings-center [aria-label='设置导航'] > button { min-height: 56px; height: auto; padding: 14px 12px; font-size: calc(14px * var(--team-font-scale, 1)); border-radius: 0; border-bottom: 1px solid var(--border); color: var(--foreground); }
+  .settings-center [aria-label='设置导航'] > button:last-child { border-bottom: 0; }
+  .settings-mobile-actions { gap: 4px; padding: 12px 16px; margin-top: auto; }
+  .settings-mobile-actions > button { flex: 1; width: auto; min-height: 44px; }
+  .notification-panel { width: min(400px, calc(100vw - 24px)); overflow: hidden; }
+  .ui-dialog:not(.mobile-details-dialog) { top: calc(var(--team-viewport-top, 0px) + var(--team-viewport-height, 100dvh) / 2); }
+  .ui-dialog { max-height: calc(var(--team-viewport-height, 100dvh) - 24px); padding: 20px; }
+}
+
+@media (max-width: 480px) {
+  /* Give the conversation name its own line above the kind of conversation. */
+  :is([data-text-size='large'], [data-text-size='extra-large']) .conversation-toolbar {
+    gap: 4px;
+    padding-inline: 6px;
+  }
+  :is([data-text-size='large'], [data-text-size='extra-large']) .conversation-toolbar > div:first-child {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    column-gap: 4px;
+    row-gap: 2px;
+  }
+  :is([data-text-size='large'], [data-text-size='extra-large']) .conversation-toolbar button[aria-label='会话列表'] {
+    grid-row: span 2;
+  }
+  :is([data-text-size='large'], [data-text-size='extra-large']) .conversation-toolbar h1 {
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    line-height: 1.3;
+  }
+  :is([data-text-size='large'], [data-text-size='extra-large']) .conversation-toolbar h1 + span {
+    display: block;
+    justify-self: start;
+    padding: 0;
+    border: 0;
+    background: transparent;
+  }
+}

@@ -1,0 +1,25 @@
+name: Feature request
+description: Suggest an improvement in English or Chinese. 欢迎用中文提出建议。
+body:
+  - type: markdown
+    attributes:
+      value: Search existing issues first. Please leave out credentials, private conversations and customer data.
+  - type: textarea
+    id: problem
+    attributes:
+      label: What are you trying to do?
+      description: Tell us who is affected, which client you use and where the current workflow falls short.
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: What would a good outcome look like?
+      description: A short example can help contributors understand the change.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives or workarounds
+      description: What have you already tried?

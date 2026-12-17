@@ -1,0 +1,36 @@
+{
+  "name": "@synbeat/core",
+  "version": "0.1.0",
+  "license": "Apache-2.0",
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./postgres": {
+      "types": "./dist/db/postgres/index.d.ts",
+      "import": "./dist/db/postgres/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@synbeat/types": "workspace:*",
+    "bcryptjs": "^2.4.3",
+    "better-sqlite3": "^13.0.3",
+    "drizzle-orm": "^0.38.0",
+    "jose": "^6.0.0",
+    "pg": "8.23.1"
+  },
+  "devDependencies": {
+    "@types/bcryptjs": "^2.4.6",
+    "@types/better-sqlite3": "^9.6.0",
+    "@types/pg": "8.23.1",
+    "embedded-postgres": "18.7.0-beta.19"
+  }
+}

@@ -1,0 +1,33 @@
+node_modules/
+.pnpm-store/
+dist/
+*.tsbuildinfo
+.DS_Store
+data/
+test-results/
+test_results/
+.claude/settings.local.json
+/packages/desktop/trusted-hubs.json
+*.keystore
+*.jks
+/test-plan.md
+
+# Release signing secrets
+*.p12
+*.pfx
+*.pem
+*.password
+
+# Local configuration and signing material
+.env
+.env.*
+!.env.example
+!.env.*.example
+*.key
+*.p8
+*.mobileprovision
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+/design/

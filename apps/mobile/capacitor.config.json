@@ -1,0 +1,26 @@
+{
+  "appId": "app.synbeat.team.preview",
+  "appName": "SynBeat",
+  "webDir": "www",
+  "loggingBehavior": "debug",
+  "server": {
+    "hostname": "localhost",
+    "androidScheme": "https",
+    "cleartext": false
+  },
+  "android": {
+    "allowMixedContent": false,
+    "backgroundColor": "#fafafb",
+    "zoomEnabled": true,
+    "minWebViewVersion": 116
+  },
+  "plugins": {
+    "CapacitorHttp": {
+      "enabled": false
+    },
+    "SystemBars": {
+      "insetsHandling": "css",
+      "initialViewportFitValueHint": "cover"
+    }
+  }
+}
