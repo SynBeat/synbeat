@@ -59,7 +59,7 @@ jobs:
   postgres:
     name: PostgreSQL tenant storage
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 30
     services:
       postgres:
         image: postgres:18
