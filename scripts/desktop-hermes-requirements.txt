@@ -30,7 +30,7 @@ opentelemetry-api==1.45.2
 packaging==26.0
 pathspec==1.1.1
 pillow==12.2.0
-pip @ file:///private/var/folders/1r/b8l6nzhj4zdbz5jmjdhqbprw0000gn/T/tmp4v81i110/pip-26.1.1-py3-none-any.whl
+pip==26.1.1
 prompt-toolkit==3.0.52
 psutil==7.2.2
 ptyprocess==0.7.0

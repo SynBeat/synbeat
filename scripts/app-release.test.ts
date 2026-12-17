@@ -1,10 +1,18 @@
 import { expect, it } from 'vitest'
-import { mkdtemp, writeFile, rm } from 'node:fs/promises'
+import { mkdtemp, readFile, writeFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createHash } from 'node:crypto'
 // @ts-expect-error Release scripts are plain Node modules.
 import { androidManifest, androidVersion, httpsUrl } from './app-release.mjs'
+
+it('pins desktop Hermes dependencies without build-machine paths', async () => {
+  const file = new URL('./desktop-hermes-requirements.txt', import.meta.url)
+  const pins = (await readFile(file, 'utf8')).split(/\r?\n/).map(line => line.trim())
+    .filter(line => line && !line.startsWith('#'))
+  expect(pins.length).toBeGreaterThan(0)
+  for (const pin of pins) expect(pin).toMatch(/^[\w.-]+==[\w.+!-]+$/)
+})
 
 it('rejects invalid versions and update URLs before building or publishing', () => {
   expect(androidVersion({ version: '0.1.6', synbeat: { androidVersionCode: 7 } })).toEqual({ version: '0.1.6', versionCode: 7 })
