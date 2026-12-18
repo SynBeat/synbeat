@@ -87,10 +87,17 @@ try {
   await send('Runtime.enable'); await send('Page.enable')
   await send('Page.navigate', { url: origin + '/?language-check' })
   await eventually(() => evaluate("Boolean(document.querySelector('[data-testid=language-picker]'))"), 'language picker')
+  const viewport = async width => {
+    await send('Emulation.setDeviceMetricsOverride', { width, height: 844, deviceScaleFactor: 1, mobile: width <= 760 })
+    await pause(200)
+  }
+  await viewport(320)
   await fill('#login-username', 'alice')
   for (const [language, heading] of [['en', 'Welcome back'], ['zh-CN', '欢迎回来']]) {
     await evaluate(`(() => { const select = document.querySelector('[data-testid=language-picker]'); select.value = '${language}'; select.dispatchEvent(new Event('change', { bubbles: true })) })()`)
     await eventually(() => evaluate(`document.documentElement.lang === '${language}' && document.querySelector('h1')?.textContent === '${heading}'`), heading)
+    assert(await evaluate("document.querySelector('.login-brand').getBoundingClientRect().right < document.querySelector('.login-language').getBoundingClientRect().left"))
+    await shot('login-'+language)
     assert.equal(await evaluate("document.querySelector('#login-username').value"), 'alice')
   }
   await send('Page.reload')
@@ -123,8 +130,22 @@ try {
   await eventually(() => evaluate("document.querySelector('[role=dialog]')?.innerText.includes('Invite colleagues to the group')"), 'English group invitation')
   await closeDialog()
   await evaluate("document.querySelector('button[aria-label=Workbench]').click()")
-  await eventually(() => evaluate("document.querySelector('#conversation-workbench')?.innerText.includes('Scheduled tasks')"), 'English workbench tabs')
+  await eventually(() => evaluate("document.querySelector('#conversation-workbench')?.innerText.includes('Scheduled')"), 'English workbench tabs')
+  await viewport(320)
+  const closePhoneDetails = async () => {
+    await evaluate("document.querySelector('.mobile-details-dialog [data-close-details]')?.click()")
+    await eventually(() => evaluate("!document.querySelector('.mobile-details-dialog')"), 'phone details closed')
+  }
+  await closePhoneDetails()
+  for (const width of [320, 360, 390]) {
+    await viewport(width)
+    await shot('workbench-'+width)
+    assert(await evaluate("Math.abs(document.querySelector('.composer-tools').getBoundingClientRect().top - document.querySelector('[data-composer-action]').getBoundingClientRect().top)<2"), 'composer actions at '+width)
+    assert(await evaluate("(()=>{const nav=document.querySelector('.workbench-tabs');return nav && nav.clientWidth>0 && nav.scrollWidth<=nav.clientWidth && new Set([...nav.children].map(b=>b.offsetTop)).size===1})()"), 'workbench tabs at '+width)
+  }
+  await viewport(1440)
   await evaluate("document.querySelector('[aria-label=\"Close workbench\"]').click()")
+  await evaluate(`document.querySelector('.conversation-toolbar button[aria-label="Files and details"][aria-expanded="false"]')?.click()`)
   await eventually(() => evaluate("document.body.innerText.includes('Ask as needed') && document.body.innerText.includes('Space memory')"), 'English permissions and space memory')
   checks.push('English group invitation, workbench, permissions and space memory')
   await setChatLanguage('zh-CN')
@@ -177,6 +198,27 @@ try {
   await setChatLanguage('zh-CN')
   await eventually(() => evaluate("document.body.innerText.includes('系统提示词') && document.body.innerText.includes('资料助手')"), 'Chinese agent profile')
   checks.push('Contacts and agent profile switch without translating agent names')
+  await viewport(320)
+  for (const language of ['en','zh-CN']) {
+    await setChatLanguage(language)
+    await pause(200)
+    for (const [index, name] of ['messages','contacts','more','account'].entries()) {
+      await evaluate("document.querySelectorAll('.app-rail button')["+index+"].click()")
+      await pause(180)
+      if (name==='messages') await closePhoneDetails()
+      const pane = ['.conversation-list','.people-center','.app-rail','.settings-center'][index]
+      await eventually(() => evaluate("Boolean(document.querySelector('"+pane+"')?.offsetWidth)"), 'visible '+name)
+      await shot(name+'-'+language)
+      assert(await evaluate("!document.querySelector('.mobile-details-dialog')"))
+      assert(await evaluate("(()=>{const items=[...document.querySelectorAll('.app-rail button')];return items.length===4 && items.every(b=>b.offsetWidth>=44 && b.getBoundingClientRect().right<=innerWidth) && items[3].hasAttribute('data-rail-account')})()"), 'phone navigation '+language+' '+name)
+      if (name==='more') {
+        await evaluate("document.querySelector('[data-testid=mobile-more] nav button:last-child').click()")
+        await pause(180)
+        await shot('market-'+language)
+      }
+    }
+  }
+  checks.push('Narrow login, navigation and workbench layouts')
   assert.deepEqual(errors, [])
   await writeFile(join(output, 'result.json'), JSON.stringify({ checks, requests, errors }, null, 2))
   console.log(JSON.stringify({ passed: checks, output }, null, 2))

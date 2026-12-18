@@ -120,7 +120,7 @@
   transition: border-color 160ms, box-shadow 160ms;
 }
 .chat-composer:focus-within { border-color: color-mix(in srgb, var(--ring) 45%, transparent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--ring) 10%, transparent), var(--shadow-panel); }
-.chat-composer button[aria-label='发送'] { border-radius: 999px; color: var(--primary-foreground); background: var(--primary); }
+.chat-composer button[data-composer-action="send"] { border-radius: 999px; color: var(--primary-foreground); background: var(--primary); }
 .ui-field { background: var(--field-surface); }
 .glass-surface { background: var(--popover); border-color: var(--border); }
 .workbench-panel > header { background: linear-gradient(var(--glass-highlight), transparent); border-color: var(--sidebar-border); }

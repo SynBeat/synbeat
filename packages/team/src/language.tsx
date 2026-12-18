@@ -1,3 +1,4 @@
+import { Languages } from 'lucide-react'
 import { useSyncExternalStore } from 'react'
 
 export type Language = 'en' | 'zh-CN'
@@ -61,14 +62,19 @@ export function setLanguage(value: Preference) {
   notify()
 }
 
-export function LanguagePicker() {
+export function LanguagePicker({ compact = false }: { compact?: boolean }) {
   const value = useSyncExternalStore(subscribe, () => choice)
   const zh = useLanguage() === 'zh-CN'
-  return <select value={value} aria-label={zh ? '语言' : 'Language'} data-testid="language-picker"
+  const picker = <select value={value} aria-label={zh ? '语言' : 'Language'} data-testid="language-picker"
     className="ml-auto min-h-9 max-w-full rounded-lg border border-border bg-card px-2 text-xs text-foreground"
     onChange={event => setLanguage(parsePreference(event.target.value))}>
     <option value="system">{zh ? '跟随系统' : 'System default'}</option>
     <option value="en" lang="en">English</option>
     <option value="zh-CN" lang="zh-CN">简体中文</option>
   </select>
+  if (!compact) return picker
+  return <label className="login-language relative ml-auto grid shrink-0 place-items-center">
+    <Languages aria-hidden="true" className="hidden size-5" />
+    {picker}
+  </label>
 }
