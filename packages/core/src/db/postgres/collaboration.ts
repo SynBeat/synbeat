@@ -413,6 +413,15 @@ export class PostgresCollaborationStore {
         if (!await lookup()) {
           const first=(await c.query('SELECT conversation_kind,steward_agent_id,workspace_id FROM public.team_rooms WHERE id=$1',[id])).rows[0]
           if (!first) throw missing()
+          if (!input.recipient&&input.text.includes('@')) {
+            // Scope the roster read for RLS without taking the workspace lock.
+            // room() rechecks write access after the identity and agent locks.
+            const member=(await c.query<{role:WorkspaceRole}>(`SELECT role FROM public.workspace_members
+              WHERE organization_id=$1 AND workspace_id=$2 AND user_id=$3 AND status='active'`,
+              [this.scope.organizationId,first.workspace_id,this.scope.userId])).rows[0]
+            if (!member) throw missing()
+            await this.claim(c,first.workspace_id,member.role)
+          }
           targets=await this.chatTargets(c,id,input.text,first,input.recipient,input.mentions)
         }
         // Match task admission: identities and agent sources before the room.

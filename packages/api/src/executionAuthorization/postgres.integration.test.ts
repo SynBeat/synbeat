@@ -7331,6 +7331,19 @@ describe('PostgreSQL public room cloud execution',()=>{
     expect(JSON.stringify(driver.request.history)).toContain('/team/'+earlierAttachment.path.replace(/^shared\//,''))
     expect((await rooms().chatMessages(f.room!.id)).items.at(-1)).toMatchObject({reply_to_message_id:message.id})
   })
+  it('persists a structured room mention of another human member',async()=>{
+    const room=await rooms().createRoom({name:'Planning'}),path='/hub/rooms/'+room.id+'/messages'
+    taskAdmissionAvailable=true
+    const pick={start:4,kind:'user',id:bob.publicId}
+    const body={text:'大家好 @'+bob.username+' 请看一下',request_id:'picked-colleague',mentions:[pick]}
+    expect((await request(path,body)).status).toBe(422)
+    await rooms().addMember(room.workspace_id,bob.id)
+    const response=await request(path,body)
+    expect(response.status).toBe(201)
+    const saved=await response.json()
+    expect(saved.mentions).toMatchObject([pick])
+    expect((await (await request(path+'/'+saved.id)).json()).mentions).toEqual(saved.mentions)
+  })
   it('validates structured room mentions against the roster and reports unknown names',async()=>{
     const f=await configured(),path='/hub/rooms/'+f.room!.id+'/messages'
     taskAdmissionAvailable=true
