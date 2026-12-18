@@ -66,6 +66,7 @@ export function LanguagePicker({ compact = false }: { compact?: boolean }) {
   const value = useSyncExternalStore(subscribe, () => choice)
   const zh = useLanguage() === 'zh-CN'
   const picker = <select value={value} aria-label={zh ? '语言' : 'Language'} data-testid="language-picker"
+    title={compact ? (zh ? '切换语言' : 'Change language') : undefined}
     className="ml-auto min-h-9 max-w-full rounded-lg border border-border bg-card px-2 text-xs text-foreground"
     onChange={event => setLanguage(parsePreference(event.target.value))}>
     <option value="system">{zh ? '跟随系统' : 'System default'}</option>
@@ -74,7 +75,7 @@ export function LanguagePicker({ compact = false }: { compact?: boolean }) {
   </select>
   if (!compact) return picker
   return <label className="login-language relative ml-auto grid shrink-0 place-items-center">
-    <Languages aria-hidden="true" className="hidden size-5" />
+    <Languages aria-hidden="true" size={18} />
     {picker}
   </label>
 }

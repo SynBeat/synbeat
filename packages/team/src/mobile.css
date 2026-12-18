@@ -167,15 +167,14 @@
   .workbench-tabs { padding: 2px 4px; gap: 0; }
   .workbench-tabs > button { flex-grow: 1; justify-content: center; min-height: 40px; padding-inline: 4px; }
 }
+.login-language { width: 44px; height: 44px; border-radius: 10px; color: var(--muted-foreground); }
+@media (hover: hover) {
+  .login-language:hover { background: var(--row-hover); }
+}
+.login-language:active { background: var(--row-hover); }
+.login-language:has(select:focus-visible) { outline: 2px solid var(--ring); }
+.login-language select { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; }
 @media (max-width: 480px) {
-  .login-language { width: 44px; height: 44px; border-radius: 10px; color: var(--muted-foreground); }
-  @media (hover: hover) {
-    .login-language:hover { background: var(--row-hover); }
-  }
-  .login-language:active { background: var(--row-hover); }
-  .login-language:has(select:focus-visible) { outline: 2px solid var(--ring); }
-  .login-language svg { display: block; width: 18px; height: 18px; }
-  .login-language select { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; }
   .login-screen [data-testid='login-form'] { padding-inline: 16px; }
   .app-rail > nav > button, .app-rail > div:last-child > button { min-width: 0; }
 }

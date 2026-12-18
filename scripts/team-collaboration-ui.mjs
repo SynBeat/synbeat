@@ -96,8 +96,12 @@ try {
   for (const [language, heading] of [['en', 'Welcome back'], ['zh-CN', '欢迎回来']]) {
     await evaluate(`(() => { const select = document.querySelector('[data-testid=language-picker]'); select.value = '${language}'; select.dispatchEvent(new Event('change', { bubbles: true })) })()`)
     await eventually(() => evaluate(`document.documentElement.lang === '${language}' && document.querySelector('h1')?.textContent === '${heading}'`), heading)
-    assert(await evaluate("document.querySelector('.login-brand').getBoundingClientRect().right < document.querySelector('.login-language').getBoundingClientRect().left"))
-    await shot('login-'+language)
+    for (const width of [320, 768, 1440]) {
+      await viewport(width)
+      assert(await evaluate("document.querySelector('.login-brand').getBoundingClientRect().right < document.querySelector('.login-language').getBoundingClientRect().left"))
+      assert.deepEqual(await evaluate("(() => {const el=document.querySelector('.login-language');return [el.offsetWidth,el.offsetHeight,el.querySelector('svg').getBoundingClientRect().width,getComputedStyle(el.querySelector('select')).opacity]})()"), [44,44,18,'0'])
+      await shot('login-'+language+'-'+width)
+    }
     assert.equal(await evaluate("document.querySelector('#login-username').value"), 'alice')
   }
   await send('Page.reload')
