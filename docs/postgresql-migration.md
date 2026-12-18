@@ -8,6 +8,8 @@ Use a dedicated database and schema owned by a migration account. Create four se
 
 Use PostgreSQL 18. On a fresh database, one command creates the current tables, indexes, functions, and access policies. The first version is `1 initial_schema`. Run the same command after upgrades. It checks the recorded checksums and applies only pending versions.
 
+Migration 2 revokes `USAGE` on the `public` schema from `PUBLIC`. The migration command grants schema access explicitly to the configured runtime roles.
+
 Before upgrading, back up the database and Hub files and test the restore in isolation. Install the locked dependencies. Set `SYNBEAT_PG_MIGRATION_URL` to the migration account connection string and map the following variables to the roles you created.
 
 | Environment variable | Example role |

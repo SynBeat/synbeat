@@ -11,6 +11,7 @@ export interface PostgresMigration {
 
 export const postgresMigrations: readonly PostgresMigration[] = [
   { version: 1, name: 'initial_schema', sql: initialSchema },
+  { version: 2, name: 'restrict_public_schema_usage', sql: 'REVOKE USAGE ON SCHEMA public FROM PUBLIC;' },
 ]
 
 export const migrationChecksum = (migration: PostgresMigration) => createHash('sha256').update(migration.name + '\n' + migration.sql).digest('hex')

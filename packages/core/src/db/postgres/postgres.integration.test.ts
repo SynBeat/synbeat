@@ -34,7 +34,12 @@ beforeAll(async () => {
   const results = await Promise.all([migratePostgres(owner),migratePostgres(owner)])
   expect(results.flat()).toEqual(postgresMigrations.map(m => m.version))
   await assertPostgresSchemaCurrent(owner)
+  const schemaUsage = async () => (await owner.query(
+    "SELECT has_schema_privilege($1, 'public', 'USAGE') AS allowed", [role]
+  )).rows[0].allowed
+  expect(await schemaUsage()).toBe(false)
   await grantPostgresKnowledgeRole(owner,role)
+  expect(await schemaUsage()).toBe(true)
   await owner.query(`INSERT INTO public.users(id,public_id,username,password_hash) VALUES
     (1,'alice','alice','test-only'),(2,'bob','bob','test-only'),(3,'charlie','charlie','test-only');
     INSERT INTO public.organizations(id,slug,name) VALUES ('org-a','a','A'),('org-b','b','B');
