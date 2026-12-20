@@ -22,7 +22,7 @@ export interface ExecutionNodeRegistration {
   /** Authenticated registration identity; never inferred from a task payload. */
   nativeIdentity?: { organizationId: string; ownerUserId: number; publicUserId: string }
   /** Explicit control capabilities; omitted by older servers. */
-  control?: { managedTasks: boolean; nativeTasks: boolean; deviceFiles?:boolean; sqlManagedTasks?:boolean; sqlCloudTools?:boolean; workspaceConsentVersion: 2 }
+  control?: { managedTasks: boolean; nativeTasks: boolean; deviceFiles?:boolean; sqlManagedTasks?:boolean; sqlCloudTools?:boolean; workspaceResume?:boolean; workspaceConsentVersion: 2 }
 }
 export interface NodePollResponse {
   file_requests?: import('./deviceFiles.js').DeviceFileRequest[]

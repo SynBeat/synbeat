@@ -436,6 +436,8 @@ export interface RoomMember {
 export interface Agent {
   sourceAgentId?: string
   nativeRuntimeConnectionId?: string | null
+  nativeRuntimeRevision?: number
+  nativeHarness?: 'codex' | 'claude-code' | null
   summary?: boolean
   avatarAsset?: string
   id: string
@@ -1073,6 +1075,8 @@ export interface WorkspaceFile {
 
 export interface AgentSession {
   id: string
+  native_connection_id?: string
+  has_managed_history?: boolean
   version?: number
   agent_id: string
   title: string | null
@@ -1197,8 +1201,12 @@ export const api = {
   reportMobileDevice: (id: string, platform: ExecutionDeviceList['phones'][number]['platform']) => request('/api/hub/runtime/devices/mobile-presence', { method: 'POST', body: { id, platform } }),
   agentDeviceWorkspaces: (agent: string, signal?: AbortSignal,after?:string) => request<{ items: AgentDeviceWorkspaceGrant[];next_cursor?:string|null }>(`/api/agents/${encodeURIComponent(agent)}/device-workspaces`, { signal,params:{after} }),
   revokeAgentWorkspace: (agent: string, grant: string,consent?:Pick<AgentDeviceWorkspaceGrant,'version'|'grant_id'>) => request(`/api/agents/${encodeURIComponent(agent)}/device-workspaces/${encodeURIComponent(grant)}`, { method: 'DELETE',...(consent?.version!==undefined?{body:consent}:{}) }),
-  localAgentWorkspaces: (agent: string, signal?: AbortSignal) => request<ConversationWorkspaceView & { node_id?: string; connected: boolean; can_pick: boolean; file_access_available?: boolean; hub_device_file_access?: boolean }>(`/api/desktop/private/agents/${encodeURIComponent(agent)}/workspace-grants`, { signal }),
-  pickAgentWorkspace: (agent: string) => request<{ workspace_id: string; name: string; location: string } | { cancelled: true }>(`/api/desktop/private/agents/${encodeURIComponent(agent)}/workspace-grants/pick`, { method: 'POST', timeoutMs: 180000 }),
+  retryFolderRestore:()=>request<{ok:boolean}>('/api/desktop/private/local-folders/restore',{method:'POST',body:{}}),
+  localFolderStatus:(signal:AbortSignal)=>request<{native?:boolean;nativeStage?:'verifying'|'registering'|'ready'|'failed'|'unavailable';stage:'verifying'|'registering'|'restoring'|'ready'|'disconnected'|'unavailable'|'failed'}>('/api/desktop/private/local-folders/status',{signal}),
+  localFolders: (signal?:AbortSignal)=>request<{node_id?:string;local_node_id?:string;restore_issue?:'unavailable'|'retry';can_pick:boolean;file_access_available:boolean;items:Array<{workspace_id:string;workspace_name:string;location:string;pending:boolean;available?:boolean;read_only:boolean;project_memory:boolean;file_access:boolean}>}>('/api/desktop/private/local-folders',{signal}),
+  pickLocalFolder: ()=>request<{workspace_id:string;name:string;location:string}|{cancelled:true}>('/api/desktop/private/local-folders/pick',{method:'POST',timeoutMs:180000}),
+  saveLocalFolder: (input:{workspace_id:string}&({remove:true}|{read_only:boolean;project_memory:boolean;file_access:boolean}))=>request<{ok:true}>('/api/desktop/private/local-folders',{method:'POST',body:input}),
+  localAgentWorkspaces: (agent: string, signal?: AbortSignal) => request<ConversationWorkspaceView & { native_node_id?:string; node_id?: string; connected: boolean; can_pick: boolean; file_access_available?: boolean; hub_device_file_access?: boolean }>(`/api/desktop/private/agents/${encodeURIComponent(agent)}/workspace-grants`, { signal }),
   authorizeAgentWorkspace: (agent: string, input: ({ workspace_id: string } | { pick_directory: true }) & { read_only: boolean; project_memory: boolean; file_access?: boolean }) => request<{ id: string } | { cancelled: true }>(`/api/desktop/private/agents/${encodeURIComponent(agent)}/workspace-grants`, { method: 'POST', body: input }),
   selectAgentWorkspace: (agent: string, session: string, grant: string, mode: PrivateExecutionMode, cloud_config?: { provider_id: string; model: string } | null, observed?: {version:number;grant_version:number;expected_grant_id:string}) => request<PrivateExecutionView>(`/api/agents/${encodeURIComponent(agent)}/sessions/${encodeURIComponent(session)}/execution/device-workspace`, { method: 'POST', body: { grant_id: grant, mode, ...(cloud_config !== undefined ? { cloud_config } : {}), ...observed } }),
   registration: () => request<{ mode: 'open' | 'invite-only' }>('/api/hub/auth/registration'),
@@ -1242,27 +1250,43 @@ export const api = {
   agent: (id: string, signal?: AbortSignal) => request<Agent>(privateAgentPath(id), { signal }).then(withAgentAvatar),
   localNativePermission:(agent:string,session:string,signal?:AbortSignal)=>request<{mode:'request'|'full'}>(`/api/desktop/private/agents/${encodeURIComponent(agent)}/sessions/${encodeURIComponent(session)}/native-permission`,{signal}),
   setLocalNativePermission:(agent:string,session:string,mode:'request'|'full')=>request<{mode:'request'|'full'}>(`/api/desktop/private/agents/${encodeURIComponent(agent)}/sessions/${encodeURIComponent(session)}/native-permission`,{method:'PUT',body:{mode}}),
+  warmNativeRuntime: (agent:string,session:string,connection_id:string,revision:number,workspace_grant_id:string,signal:AbortSignal,publish=false) => request(`/api/desktop/private/agents/${encodeURIComponent(agent)}/sessions/${encodeURIComponent(session)}/native-tasks?warm=1`,{method:'POST',body:{connection_id,revision,workspace_grant_id,publish},signal,timeoutMs:50000}),
+  nativeWorking:(signal:AbortSignal)=>request<{agents:string[]}>('/api/desktop/private/native-working',{signal}),
+  nativeProjectAccess:(connection_id:string,kind:'codex'|'claude-code',enabled:boolean)=>request<{enabled:boolean;cancelled?:boolean}>('/api/desktop/private/native-runtimes/projects',{method:'POST',body:{connection_id,kind,enabled},timeoutMs:95000}),
+  nativeProjects:<T extends 'list'|'select'|'restore'>(agent:string,connection_id:string,revision:number,action:T,project_id?:string,signal?:AbortSignal)=>
+    request<T extends 'list'?import('@synbeat/types').NativeProjectList:import('@synbeat/types').AgentDeviceWorkspaceGrant&{location:string}>(
+      '/api/desktop/private/agents/'+encodeURIComponent(agent)+'/native-projects',{method:'POST',body:{connection_id,revision,action,project_id},signal,timeoutMs:95000}),
+  nativeHistory:(selection:import('@synbeat/types').NativeRuntimeSelection,action:'list'|'preview'|'resume'|'fork'|'current'|'show'|'link'|'handoff',id?:string,signal?:AbortSignal)=>
+    request<import('@synbeat/types').NativeHistoryResponse>('/api/desktop/private/agents/'+encodeURIComponent(selection.agentId)+'/sessions/'+encodeURIComponent(selection.sessionId)+'/native-history',
+      {method:'POST',body:{connection_id:selection.connectionId,revision:selection.bindingRevision,workspace_grant_id:selection.workspaceGrantId,action,id},signal,timeoutMs:95000}),
+  nativeFolderHistory:(agent:string,signal?:AbortSignal)=>request<{items:Array<{historyMode?:'resume'|'fork';sessionId:string;workspaceRef:string;connectionId:string;nodeId:string}>}>('/api/desktop/private/agents/'+encodeURIComponent(agent)+'/native-folder-history',{signal}),
+  nativeActivityPage: (agent:string,session:string,signal:AbortSignal,params:{follow?:string;cursor?:string;before?:string})=>request<{items:import('@synbeat/types').NativeRuntimeTaskView[];delta?:undefined}|{delta:import('@synbeat/types').NativeTaskDelta}>(`/api/desktop/private/agents/${encodeURIComponent(agent)}/sessions/${encodeURIComponent(session)}/native-tasks`,{signal,params}),
   localNativeTasks: (agent: string, session: string, signal?: AbortSignal) => request<{ items: import('@synbeat/types').NativeRuntimeTaskView[] }>(`/api/desktop/private/agents/${encodeURIComponent(agent)}/sessions/${encodeURIComponent(session)}/native-tasks`, { signal }),
-  submitLocalNativeTask: (agent: string, session: string, message: string, requestId: string, workspaceGrantId: string) => request<import('@synbeat/types').NativeRuntimeTask>(`/api/desktop/private/agents/${encodeURIComponent(agent)}/sessions/${encodeURIComponent(session)}/native-tasks`, { method: 'POST', body: { message, request_id: requestId, workspace_grant_id: workspaceGrantId }, timeoutMs: 30000 }),
+  submitLocalNativeTask: (agent: string, session: string, message: string, requestId: string, workspaceGrantId: string, connectionId: string, revision?:number|null) => request<import('@synbeat/types').NativeRuntimeTask>(`/api/desktop/private/agents/${encodeURIComponent(agent)}/sessions/${encodeURIComponent(session)}/native-tasks`, { method: 'POST', body: { message, request_id: requestId, workspace_grant_id: workspaceGrantId, expected_connection_id:connectionId,expected_revision:revision??undefined }, timeoutMs: 60000 }),
   cancelLocalNativeTask: (agent: string, session: string, task: string) => request(`/api/desktop/private/agents/${encodeURIComponent(agent)}/sessions/${encodeURIComponent(session)}/native-tasks/${encodeURIComponent(task)}/cancel`, { method: 'POST', body: {} }),
-  reviewLocalNativeTask: (agent: string, session: string, task: string) => request(`/api/desktop/private/agents/${encodeURIComponent(agent)}/sessions/${encodeURIComponent(session)}/native-tasks/${encodeURIComponent(task)}/review`, { method: 'POST', body: {version:1,process_stopped:true,files_checked:true} }),
+  reviewLocalNativeTask: (agent: string, session: string, task: string) => request<{ok:true}|{waitingForLease:true}>(`/api/desktop/private/agents/${encodeURIComponent(agent)}/sessions/${encodeURIComponent(session)}/native-tasks/${encodeURIComponent(task)}/review`, { method: 'POST', body: {version:1,process_stopped:true,files_checked:true} }),
   decideLocalNativeTask: (agent: string, session: string, task: string, approval: string, digest: string, decision: 'approved' | 'rejected') => request(`/api/desktop/private/agents/${encodeURIComponent(agent)}/sessions/${encodeURIComponent(session)}/native-tasks/${encodeURIComponent(task)}/approvals/${encodeURIComponent(approval)}`, { method: 'POST', body: { action_digest: digest, decision } }),
-  nativeCodexSetup: (signal?: AbortSignal) => request<{ probe: import('@synbeat/types').NativeRuntimeProbe | null; action: import('@synbeat/types').NativeRuntimeSetupAction | null }>('/api/desktop/private/native-runtimes/codex', { signal }),
+  nativeCodexSetup: (signal?: AbortSignal) => request<{ probe: import('@synbeat/types').NativeRuntimeProbe | null; action: import('@synbeat/types').NativeRuntimeSetupAction | null }>('/api/desktop/private/native-runtimes/codex', { signal, timeoutMs:75000 }),
   startNativeCodexSetup: (kind: 'login' | 'windows_sandbox') => request<{ action: import('@synbeat/types').NativeRuntimeSetupAction }>('/api/desktop/private/native-runtimes/codex/' + (kind === 'login' ? 'login' : 'windows-sandbox'), { method: 'POST', body: {}, timeoutMs: 25000 }),
   cancelNativeCodexLogin: (id: string) => request<{ action: import('@synbeat/types').NativeRuntimeSetupAction }>('/api/desktop/private/native-runtimes/codex/cancel-setup', { method: 'POST', body: { action_id: id }, timeoutMs: 15000 }),
   openNativeCodexLogin: (id: string) => request('/api/desktop/private/native-runtimes/codex/open-login', { method: 'POST', body: { action_id: id } }),
-  registerNativeCodex: () => request<{ probe: import('@synbeat/types').NativeRuntimeProbe; connection: import('@synbeat/types').NativeRuntimeConnection }>('/api/desktop/private/native-runtimes/codex/register', { method: 'POST', body: {}, timeoutMs: 25000 }),
-  authorizeNativeCodex: (connectionId: string) => request('/api/desktop/private/native-runtimes/codex/authorize', { method: 'POST', body: { connection_id: connectionId, policy: 'codex-native-v1' } }),
+  nativeAccess:(signal:AbortSignal)=>request<{nodeId?:string;approvals:{id:string;kind:'codex'|'claude-code';projects?:boolean}[];starting:boolean}>('/api/desktop/private/native-runtimes/access',{signal}),
+  nativeReadiness: (signal:AbortSignal) => request<{ready:boolean}>('/api/desktop/private/native-runtimes/readiness',{signal}),
+  registerNativeCodex: () => request<{ probe: import('@synbeat/types').NativeRuntimeProbe; connection: import('@synbeat/types').NativeRuntimeConnection }>('/api/desktop/private/native-runtimes/codex/register', { method: 'POST', body: {policy:'codex-native-v1'}, timeoutMs: 90000 }),
   nativeRuntimeConnections: (signal?: AbortSignal, after?: string) => request<{ items: import('@synbeat/types').NativeRuntimeConnection[]; next_cursor?: string | null }>('/api/hub/runtime/native-connections', { signal, params: { after } }),
   revokeNativeRuntimeConnection: (id: string) => request<import('@synbeat/types').NativeRuntimeConnection>('/api/hub/runtime/native-connections/' + encodeURIComponent(id), { method: 'DELETE' }),
   agentRuntimeBinding: (id: string, signal?: AbortSignal) => request<import('@synbeat/types').AgentRuntimeBinding>('/api/agents/' + encodeURIComponent(id) + '/runtime-binding', { signal }),
   setAgentRuntimeBinding: (id: string, connectionId: string | null, revision: number) => request<import('@synbeat/types').AgentRuntimeBinding>('/api/agents/' + encodeURIComponent(id) + '/runtime-binding', { method: 'PUT', body: { connection_id: connectionId, expected_revision: revision } }),
-  probeNativeCodex: () => request<{ probe: import('@synbeat/types').NativeRuntimeProbe }>('/api/desktop/private/native-runtimes/codex/probe', { method: 'POST', body: {}, timeoutMs: 20000 }),
+  nativeClaudeSetup: (signal:AbortSignal)=>request<{probe:import('@synbeat/types').NativeRuntimeProbe|null}>('/api/desktop/private/native-runtimes/claude-code',{signal,timeoutMs:70000}),
+  probeNativeClaude: (signal?:AbortSignal) => request<{probe: import('@synbeat/types').NativeRuntimeProbe}>('/api/desktop/private/native-runtimes/claude-code/probe',{method:'POST',body:{},signal,timeoutMs:70000}),
+  registerNativeClaude: () => request<{probe:import('@synbeat/types').NativeRuntimeProbe;connection: import('@synbeat/types').NativeRuntimeConnection}>('/api/desktop/private/native-runtimes/claude-code/register',{method:'POST',body:{policy:'claude-stream-v2'},timeoutMs:90000}),
+  probeNativeCodex: (signal?:AbortSignal) => request<{ probe: import('@synbeat/types').NativeRuntimeProbe }>('/api/desktop/private/native-runtimes/codex/probe', { method: 'POST', body: {}, signal, timeoutMs: 75000 }),
   officialTemplates: () => request<{ items: OfficialTemplateCard[]; model: OfficialModel }>('/api/hub/catalog/official'),
   officialModel: ( organization?: string) => request<OfficialModel>('/api/hub/catalog/official-model', {params:{organization_context:organization}}),
   applyOfficialModel: (id: string) => request<{ provider_id: string; model: string }>(`/api/hub/catalog/official/agents/${encodeURIComponent(id)}/model`, { method: 'POST' }),
   configureOfficialModel: (body: { version?:number; provider_id: string; model: string; models?: string[]; user_daily_requests: number; org_daily_requests: number; concurrent_requests: number; task_requests: number; max_output_tokens: number }, organization?: string) => request<OfficialModel>('/api/hub/catalog/official-model', { params: {organization_context:organization}, method: 'PUT', body }),
   installOfficialTemplate: (id: string) => request<OfficialInstallation>(`/api/hub/catalog/official/${encodeURIComponent(id)}/install`, { method: 'POST' }),
+  saveHubRuntime: (id:string | undefined, body:Record<string,unknown>) => request<Agent>(id ? '/api/agents/'+encodeURIComponent(id) : '/api/agents', {method:id?'PATCH':'POST',body}).then(withAgentAvatar),
   createAgent: (body: { name: string; harness_kind?: string; harness_config?: Record<string, unknown>; llm_provider?: string; llm_model?: string; avatar_data_url?: string | null }) => request<Agent>(privateAgentsPath(), { method: 'POST', body }).then(withAgentAvatar),
   updateAgent: (agentId: string, patch: { expected_revision?: number; name?: string; harness_kind?: string; harness_config?: Record<string, unknown>; llm_provider?: string; llm_model?: string; avatar_data_url?: string | null }) => request<Agent>(privateAgentPath(agentId), { method: 'PATCH', body: patch }).then(withAgentAvatar),
   removeAgent: (agentId: string) => request<void>(privateAgentPath(agentId), { method: 'DELETE' }),

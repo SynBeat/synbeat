@@ -68,7 +68,7 @@ The **Hub** keeps conversations, membership, work records, and approvals in sync
 | [Linux sandbox](docs/linux-sandbox-beta.md) | Enable isolated execution with Docker and gVisor. Set [outbound network access](docs/cloud-network-egress.md) for tools. |
 | [Authorized computer](docs/desktop-client.md) | The device owner chooses which local directories and tools an agent may use. The device must be online. |
 
-SynBeat includes adapters for Pi, DeepSeek Harness, OpenCode, Hermes, and Codex. Available tools and features depend on the adapter, host platform, and configuration. Explore the [runtime adapters](packages/harness/src/index.ts) and [execution service](packages/runtime-executor/src/index.ts).
+SynBeat includes adapters for Pi, DeepSeek Harness, OpenCode, and Hermes. On Windows and macOS, open **Connectors** to use your local Codex or Claude Code account in private chats. Choose a project to continue a CLI chat or start a separate branch. Available tools and features depend on the adapter, host platform, and configuration. Explore the [runtime adapters](packages/harness/src/index.ts) and [execution service](packages/runtime-executor/src/index.ts).
 
 ## Choose a client
 

@@ -2,6 +2,22 @@ import { currentLanguage } from './language'
 
 // Only translate known service messages. Third-party diagnostics and user content stay intact.
 const messages = new Map<string, string>([
+  ["请先确认该连接的原生权限范围。","Confirm local permissions for the connection first."],
+  ["本机目录授权已失效。","Local folder access has expired."],
+  ["项目列表已变化，请重新打开执行环境并选择项目。","The project list changed. Reopen Execution environment and select your project again."],
+  ["请使用已授权的只读目录。","Use an authorized read-only folder."],
+  ["项目与工具连接不匹配。","The project does not match the tool connection."],
+  ["请先结束当前任务或核对待确认的结果。","Finish the current task or review its result first."],
+  ["当前会话暂无可用的接续命令。","No resume command is available for this chat yet."],
+  ["无法确认本机工作进程已退出，暂时无法交还会话。请确认进程已退出，再重启 SynBeat。","SynBeat could not confirm the local worker stopped. Check that the process exited, then restart SynBeat to hand off this chat."],
+  ["此会话仍在 Claude Code 中打开，请关闭原会话后重试。","This chat is still open in Claude Code. Close it there and try again."],
+  ["暂时无法确认会话是否仍在使用，请重新检查。","Could not confirm whether the chat is in use. Check again."],
+  ["暂时无法启用此工具的专属项目。可以选择已授权目录。","This tool’s project could not be activated. You can select an authorized folder."],
+  ["账号或工作目录已变化，请重新选择执行环境。","Your account or folder changed. Select the execution environment again."],
+  ["所选会话已移动或不存在，请刷新本机会话列表。","The session has moved or is missing. Refresh local sessions."],
+  ["此会话正在原工具中运行，请等待本轮结束后重试。","This session is running in the original tool. Wait for it to finish and try again."],
+  ["此智能体或目录有运行中或待核对的任务，请先处理该任务。","An active task or a task awaiting review is using this agent or folder. Resolve it first."],
+  ["当前聊天已有内容，请新建会话后再接入。","This chat is already in use. Create a new chat to link this session."],
   ['本轮模型授权无效。', 'Invalid model authorization for this turn.'],
   ['不是该组织的成员。', 'You are not a member of this organization.'],
   ['不支持此模型操作。', 'This model operation is unsupported.'],

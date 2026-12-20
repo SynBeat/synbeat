@@ -5,7 +5,7 @@ import { organizationIdForUser } from '../middleware/auth.js'
 
 interface ConnectionRow {
   id: string; organization_id: string; owner_user_id: number; node_id: string
-  harness_kind: 'codex'; created_at: string; revoked_at: string | null
+  harness_kind: 'codex' | 'claude-code'; created_at: string; revoked_at: string | null
 }
 interface BindingRow { connection_id: string | null; revision: number }
 const record = (value: unknown): value is Record<string, unknown> => Boolean(value && typeof value === 'object' && !Array.isArray(value))
@@ -35,7 +35,7 @@ export class NativeRuntimeConnectionService {
     const online = Boolean(node && !node.revoked && Date.parse(node.heartbeat_at) > this.now() - 45_000)
     return { id: row.id, organizationId: row.organization_id, ownerUserId: row.owner_user_id, harnessKind: row.harness_kind,
       host: { kind: 'device', nodeId: row.node_id, name: node?.name || '原设备不可用', online },
-      status: row.revoked_at ? 'revoked' : online ? 'needs_setup' : 'offline', execution: 'unsupported',
+      status: row.revoked_at ? 'revoked' : online ? 'online' : 'offline',
       createdAt: row.created_at, revokedAt: row.revoked_at }
   }
   list(user: AuthUserRow) {
@@ -45,16 +45,16 @@ export class NativeRuntimeConnectionService {
   register(user: AuthUserRow, input: unknown) {
     const org = this.account(user)
     if (!record(input) || Object.keys(input).some(key => !['device_id', 'harness_kind'].includes(key))
-      || typeof input.device_id !== 'string' || !/^desktop-[a-f0-9-]{36}$/.test(input.device_id) || input.harness_kind !== 'codex') throw new HttpError(422, '请选择已登记的电脑和 Codex。')
+      || typeof input.device_id !== 'string' || !/^desktop-[a-f0-9-]{36}$/.test(input.device_id) || (input.harness_kind !== 'codex' && input.harness_kind !== 'claude-code')) throw new HttpError(422, '请选择已登记的电脑和支持的原生工具。')
     return this.db.transaction(() => {
       const node = this.db.prepare('SELECT id FROM desktop_execution_nodes WHERE organization_id=? AND user_id=? AND device_id=? AND revoked=0')
         .get(org, user.id, input.device_id) as { id: string } | undefined
       if (!node) throw new HttpError(409, '请先让这台电脑连接 Team 执行服务，再保存原生连接。')
-      const existing = this.db.prepare("SELECT * FROM native_runtime_connections WHERE organization_id=? AND owner_user_id=? AND node_id=? AND harness_kind='codex' AND revoked_at IS NULL")
-        .get(org, user.id, node.id) as ConnectionRow | undefined
+      const existing = this.db.prepare("SELECT * FROM native_runtime_connections WHERE organization_id=? AND owner_user_id=? AND node_id=? AND harness_kind=? AND revoked_at IS NULL")
+        .get(org, user.id, node.id, input.harness_kind) as ConnectionRow | undefined
       if (existing) return this.view(existing)
       const id = randomUUID(), created = new Date(this.now()).toISOString()
-      this.db.prepare("INSERT INTO native_runtime_connections(id,organization_id,owner_user_id,node_id,harness_kind,created_at) VALUES (?,?,?,?,'codex',?)").run(id, org, user.id, node.id, created)
+      this.db.prepare("INSERT INTO native_runtime_connections(id,organization_id,owner_user_id,node_id,harness_kind,created_at) VALUES (?,?,?,?,?,?)").run(id, org, user.id, node.id, input.harness_kind, created)
       return this.view(this.row(user, id))
     }).immediate()
   }

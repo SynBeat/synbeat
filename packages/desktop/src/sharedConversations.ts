@@ -61,7 +61,10 @@ export class SharedConversations {
       return {...s,...(remote||{}),workspace_id:consent?.enabled?s.workspace_id:hub!.workspace_id,shared:true,storage:'hub' as const,execution_kind:hub!.kind}
     })
     const hub = (this.remote.get(agentId) || []).filter(s => !local.some(l => l.id === s.id)).map(s => ({ ...s, storage: 'hub' as const }))
-    return [...local, ...hub].sort((a, b) => b.created_at.localeCompare(a.created_at))
+    // A local transcript can be linked before the first task reaches the Hub.
+    const links=this.store.nativeTasks.linkedConnections(agentId)
+    return [...local, ...hub].map(s=>links.has(s.id)?{...s,native_connection_id:links.get(s.id)}:s)
+      .sort((a, b) => b.created_at.localeCompare(a.created_at))
   }
   pull(agentId:string,sessionId:string,force=false):Promise<void>{
     const old=this.pulls.get(sessionId);if(old)return force?old.catch(()=>undefined).then(()=>this.pull(agentId,sessionId,true)):old

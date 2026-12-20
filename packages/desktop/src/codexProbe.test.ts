@@ -22,7 +22,7 @@ describe('Codex read-only app-server setup', () => {
   it.each(['chatgpt', 'apiKey', 'required', 'custom', 'request'])('checks %s state, closes its process and never returns native secrets', async mode => {
     const deps = fixture(mode)
     const result = await probeCodex(signal(), deps)
-    expect(result).toMatchObject({ installation: 'found', version: '0.130.0', protocol: 'available', execution: 'unsupported',
+    expect(result).toMatchObject({ installation: 'found', version: '0.130.0', protocol: 'available',
       authentication: mode === 'required' ? 'required' : mode === 'custom' ? 'not_required' : 'present' })
     expect(result.issue).toBeUndefined()
     expect(result.windowsSandbox).toBe('ready')
@@ -50,7 +50,7 @@ describe('Codex read-only app-server setup', () => {
     ['sandbox-malformed', 'check_unavailable'], ['sandbox-exit', 'check_unavailable'],
   ])('reports %s without losing account state or granting execution', async (mode, windowsSandbox) => {
     const result = await probeCodex(signal(), fixture(mode))
-    expect(result).toMatchObject({ protocol: 'available', authentication: 'present', windowsSandbox, execution: 'unsupported' })
+    expect(result).toMatchObject({ protocol: 'available', authentication: 'present', windowsSandbox })
     expect(result.issue).toBeUndefined()
     expect(JSON.stringify(result)).not.toMatch(/PRIVATE_TOKEN|private@example|ignored/)
     const child = processes.at(-1)!
@@ -58,13 +58,13 @@ describe('Codex read-only app-server setup', () => {
   })
   it('times out sandbox readiness without reporting it as ready', async () => {
     const result = await probeCodex(signal(), { ...fixture('sandbox-hang'), timeoutMs: 600 })
-    expect(result).toMatchObject({ issue: 'timeout', windowsSandbox: 'check_unavailable', execution: 'unsupported' })
+    expect(result).toMatchObject({ issue: 'timeout', windowsSandbox: 'check_unavailable' })
     const child = processes.at(-1)!
     expect(child.exitCode !== null || child.signalCode !== null).toBe(true)
   })
   it.each(['darwin', 'linux'] as const)('skips Windows readiness on %s', async platform => {
     const result = await probeCodex(signal(), { ...fixture('non-windows'), platform })
-    expect(result).toMatchObject({ protocol: 'available', authentication: 'present', execution: 'unsupported' })
+    expect(result).toMatchObject({ protocol: 'available', authentication: 'present' })
     expect(result.windowsSandbox).toBeUndefined()
     expect(processes.at(-1)!.exitCode).toBe(0)
   })
@@ -74,6 +74,24 @@ describe('Codex read-only app-server setup', () => {
     expect(await probeCodex(signal(), { ...deps, version: async () => 'PRIVATE_TOKEN' })).toMatchObject({ issue: 'version_failed' })
     expect(deps.launch).not.toHaveBeenCalled()
   })
+  it('keeps a shared probe alive until the last caller cancels and ignores late results',async()=>{
+    const a=new AbortController(),b=new AbortController()
+    let observed!:AbortSignal,finish!:()=>void
+    const setup=new NativeRuntimeSetup(signal=>{
+      observed=signal
+      return new Promise(resolve=>{finish=()=>resolve({harnessKind:'codex',checkedAt:'',installation:'found',protocol:'available',authentication:'present'})})
+    })
+    const first=setup.check(a.signal),second=setup.check(b.signal)
+    a.abort()
+    await expect(first).rejects.toMatchObject({name:'AbortError'})
+    expect(observed.aborted).toBe(false)
+    b.abort()
+    await expect(second).rejects.toMatchObject({name:'AbortError'})
+    expect(observed.aborted).toBe(true)
+    finish()
+    await Promise.resolve()
+    expect(setup.snapshot()).toBeNull()
+  })
   it('deduplicates checks and clears observations when the desktop account closes', async () => {
     let finish!: (value: NativeRuntimeProbe) => void, observed!: AbortSignal
     const probe = vi.fn((signal: AbortSignal) => { observed = signal; return new Promise<NativeRuntimeProbe>(resolve => { finish = resolve }) })
@@ -81,7 +99,7 @@ describe('Codex read-only app-server setup', () => {
     const a = setup.check(), b = setup.check()
     expect(a).toBe(b); expect(probe).toHaveBeenCalledTimes(1)
     setup.close(); expect(observed.aborted).toBe(true)
-    finish({ harnessKind: 'codex', checkedAt: '', installation: 'found', protocol: 'available', authentication: 'present', execution: 'unsupported' })
+    finish({ harnessKind: 'codex', checkedAt: '', installation: 'found', protocol: 'available', authentication: 'present' })
     await a
     expect(setup.snapshot()).toBeNull()
     await expect(setup.check()).rejects.toThrow('closed')

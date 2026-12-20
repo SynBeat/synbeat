@@ -2,7 +2,7 @@ import { localText, currentLanguage } from './language'
 import { roomToolDescription } from './roomJobPresentation'
 import type { RoomAgentJob } from './api'
 import { isLiveRoomJob } from './roomWorkbench'
-import type { PrivateTaskSnapshot } from '@synbeat/types'
+import type { NativeRuntimeTaskContent,PrivateTaskSnapshot } from '@synbeat/types'
 export type AgentBlock =
   | { kind: 'text'; text: string }
   | { kind: 'thinking'; text: string }
@@ -18,7 +18,47 @@ export function finishAgentTools(blocks:AgentBlock[], state:string, now=Date.now
     : block)
 }
 
+const renderedNative=new WeakMap<NativeRuntimeTaskContent,{state:string;language:string;blocks:AgentBlock[]}>()
 /** Execution adapters feed the same ordered event renderer. */
+export function nativeTaskBlocks(content:NativeRuntimeTaskContent,state:string):AgentBlock[]{
+  const cached=renderedNative.get(content)
+  if(cached&&cached.state===state&&cached.language===currentLanguage())return cached.blocks
+  const blocks:AgentBlock[]=[]
+  function addTool(tool:NativeRuntimeTaskContent['tools'][number]){
+    const result=tool.state==='failed'&&tool.result==='Could not confirm authorization. The tool stopped.'
+      ?localText(tool.result,'未能确认当前授权，工具已停止。'):tool.result
+    blocks.push({kind:'tool',id:tool.id,name:tool.name.replace(/^Claude Code · /,''),input:tool.arguments,
+      result,startedAt:tool.startedAt,endedAt:tool.endedAt,
+      state:tool.state==='running'?'running':toolResultState(tool.state==='failed',tool.result)})
+  }
+  if(content.timeline){
+    const offsets={text:0,thinking:0}
+    for(const part of content.timeline){
+      if(part.kind==='tool'){const tool=content.tools[part.index];if(tool)addTool(tool);continue}
+      const source=part.kind==='text'?content.streamText??content.outputText:content.reasoningSummary
+      const text=source.slice(offsets[part.kind],part.end)
+      offsets[part.kind]=part.end
+      if(text)blocks.push({kind:part.kind,text})
+    }
+    if(content.streamText!==undefined&&content.outputText){
+      const last=blocks.at(-1)
+      const texts=blocks.flatMap(b=>b.kind==='text'?[b.text]:[])
+      if(last?.kind==='text'&&content.outputText.startsWith(last.text))last.text=content.outputText
+      else if(!(last?.kind==='text'&&last.text.trimEnd().endsWith(content.outputText.trim()))&&
+          texts.join('')!==content.outputText&&texts.join('\n')!==content.outputText)
+        blocks.push({kind:'text',text:content.outputText})
+    }
+  }else{
+    if(content.reasoningSummary)blocks.push({kind:'thinking',text:content.reasoningSummary})
+    for(const tool of content.tools)addTool(tool)
+    if(content.outputText)blocks.push({kind:'text',text:content.outputText})
+  }
+  if(['queued','running','cancelling'].includes(state))return blocks
+  const result=finishAgentTools(blocks,state,content.endedAt)
+  renderedNative.set(content,{state,language:currentLanguage(),blocks:result})
+  return result
+}
+
 export function privateTaskBlocks(snapshot:PrivateTaskSnapshot):AgentBlock[]{
   if(snapshot.events?.length)return snapshot.events.map(event=>event.kind==='tool'
     ? {...event,state:event.state==='running'?'running':toolResultState(event.state==='failed',event.result||'')}

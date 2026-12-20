@@ -2684,7 +2684,26 @@ describe('PostgreSQL device identity and workspace consent',()=>{
       expect((await database.withScope(otherScope,c=>c.query('SELECT * FROM public.'+table))).rows).toEqual([])
     }
   })
-  it('invalidates workspace consent after reconnect and requires explicit versioned reauthorization',async()=>{
+  it('renews only matching local folders and respects folder and device revocation',async()=>{
+    const f=await settingsFixture(),id='desktop-'+randomUUID(),connect=()=>devices().register(id,'Laptop',caps())
+    const first=await connect(),input={...consent(f.agent.id),workspaceRef:'local-space:'+randomUUID()}
+    const grant=await devices().authorize(first,input)
+    const item={id:grant.id,agent_id:f.agent.id,workspace_ref:input.workspaceRef,read_only:true,project_memory:false,file_access:true}
+    await devices().revokeAuthenticated(first)
+    const next=await connect()
+    await expect(devices().restoreWorkspaces(next,[{...item,read_only:false}])).resolves.toEqual({restored:0})
+    await expect(devices().restoreWorkspaces(next,[item])).resolves.toEqual({restored:1})
+    expect((await devices().grants(f.agent.id)).items[0]).toMatchObject({usable:true,version:grant.version,grant_id:grant.grant_id})
+    await devices().revokeWorkspace(f.agent.id,grant.id,grant.version,grant.grant_id)
+    const third=await connect()
+    await expect(devices().restoreWorkspaces(third,[item])).resolves.toEqual({restored:0})
+    const disabled=(await devices().grants(f.agent.id)).items[0]
+    await devices().authorize(third,{...input,version:disabled.version,grantId:disabled.grant_id})
+    await devices().revoke(third.nodeId,third.epoch)
+    const fourth=await connect()
+    await expect(devices().restoreWorkspaces(fourth,[item])).resolves.toEqual({restored:0})
+  })
+  it('keeps workspace consent inactive on registration alone',async()=>{
     const f=await settingsFixture(),id='desktop-'+randomUUID(),node=await devices().register(id,'Laptop',caps()),input=consent(f.agent.id)
     const first=await devices().authorize(node,input),next=await devices().register(id,'Laptop',caps())
     expect((await devices().grants(f.agent.id)).items[0].usable).toBe(false)
@@ -2747,7 +2766,7 @@ describe('PostgreSQL native runtime source selection',()=>{
   }
   it('registers idempotently and exposes only the current owner and organization connections',async()=>{
     const f=await connected(),second=await native().register(f.deviceId,'codex')
-    expect(second.id).toBe(f.connection.id);expect(second).toMatchObject({execution:'unsupported',status:'needs_setup'})
+    expect(second.id).toBe(f.connection.id);expect(second).toMatchObject({status:'online'})
     expect((await native(bobScope).list()).items).toEqual([]);expect((await native(otherScope).list()).items).toEqual([])
     await expect(native(bobScope).revoke(f.connection.id)).rejects.toMatchObject({statusCode:404})
     const rows=(await database.withScope(bobScope,c=>c.query('SELECT * FROM public.native_runtime_connections'))).rows
@@ -2755,6 +2774,24 @@ describe('PostgreSQL native runtime source selection',()=>{
     await f.devices.revoke(f.node.nodeId,f.node.epoch)
     expect((await native().list()).items[0].host.online).toBe(false)
     await expect(native().register(f.deviceId,'codex')).rejects.toMatchObject({statusCode:409})
+  })
+  it('creates and edits a native agent atomically and exposes its runtime in summary and detail',async()=>{
+    const n=await connected(),name='Connector '+randomUUID()
+    const runtime_binding={connection_id:n.connection.id,expected_revision:0}
+    const created=await request('/agents',{name,runtime_binding})
+    expect(created.status).toBe(201)
+    const agent=await created.json() as any
+    const expected={id:agent.id,nativeRuntimeConnectionId:n.connection.id,nativeRuntimeRevision:1,nativeHarness:'codex'}
+    expect(agent).toMatchObject(expected)
+    const list=await (await request('/agents?view=summary',undefined,'GET')).json() as any
+    expect(list.items).toEqual(expect.arrayContaining([expect.objectContaining(expected)]))
+    const path='/agents/'+agent.id
+    const patch={expected_revision:agent.revision,name:'Changed',runtime_binding:{connection_id:null,expected_revision:1}}
+    expect((await request(path,{...patch,expected_revision:agent.revision+1},'PATCH')).status).toBe(409)
+    expect(await (await request(path,undefined,'GET')).json()).toMatchObject({...expected,name})
+    const updated=await request(path,patch,'PATCH')
+    expect(updated.status).toBe(200)
+    expect(await updated.json()).toMatchObject({nativeRuntimeConnectionId:null,nativeRuntimeRevision:2,nativeHarness:null})
   })
   it('keeps the agent native binding when creating a conversation instead of selecting cloud',async()=>{
     const f=await settingsFixture(),n=await connected()
@@ -3032,10 +3069,16 @@ describe('PostgreSQL durable native task control',()=>{
     if(savedPublic===undefined)delete process.env.SYNBEAT_RUN_GRANT_PUBLIC_KEY;else process.env.SYNBEAT_RUN_GRANT_PUBLIC_KEY=savedPublic
   })
   const service=(scope=aliceScope)=>new PostgresNativeTaskService(database,scope)
-  async function nativeFixture(){
-    const f=await settingsFixture(),deviceId='desktop-'+randomUUID(),devices=new PostgresDeviceStore(database,aliceScope)
+  async function nativeFixture(kind='codex',withHistory=false){
+    const managed=await settingsFixture()
+    if(withHistory){
+      const prior=await selectedJob(managed)
+      await jobs().start(prior.claim.lease)
+      await jobs().publish(prior.claim.lease,{state:'completed',messages:[{role:'assistant',content:'Managed response'}]})
+    }
+    const f={...managed,previous:managed.session!,session:await conversations().createSession(managed.agent.id)},deviceId='desktop-'+randomUUID(),devices=new PostgresDeviceStore(database,aliceScope)
     const node=await devices.register(deviceId,'Native task host',desktopNodeCapabilities(['pi'],'win32',true,true,true,true))
-    const connections=new PostgresNativeRuntimeStore(database,aliceScope),connection=await connections.register(deviceId,'codex')
+    const connections=new PostgresNativeRuntimeStore(database,aliceScope),connection=await connections.register(deviceId,kind)
     const binding=await connections.bind(f.agent.id,connection.id,0),grant=await devices.authorize(node,{agentId:f.agent.id,workspaceRef:'workspace',workspaceName:'Project',readOnly:true,projectMemory:false,fileAccess:false,enabled:true,version:0})
     const configuration={credentialGeneration:1,runtimeVersion:'0.163.0-alpha.10.2',binaryDigest:'a'.repeat(64),permissionProfileId:'synbeat_project',permissionProfileDigest:'b'.repeat(64),nativeModelId:'native-model',instructionsDigest:'c'.repeat(64)}
     const preparation={version:1,agentId:f.agent.id,sessionId:f.session!.id,connectionId:connection.id,bindingRevision:binding.revision,workspaceGrantId:grant.id,configuration}
@@ -3045,6 +3088,50 @@ describe('PostgreSQL durable native task control',()=>{
     return {...f,devices,deviceId,node,connections,connection,grant,preparation,body,path}
   }
   const submit=(f:Awaited<ReturnType<typeof nativeFixture>>)=>service().submit(f.agent.id,f.session!.id,f.body)
+  it('keeps managed and native history readable but rejects sending from a different runtime',async()=>{
+    const f=await nativeFixture('codex',true)
+    const old=f.previous.id,current=f.session.id
+    await expect(service().submit(f.agent.id,old,{...f.body,request_id:randomUUID()})).rejects.toMatchObject({statusCode:409})
+    const task=await submit(f)
+    await service().cancel(f.agent.id,current,task.id)
+    await f.connections.bind(f.agent.id,null,f.preparation.bindingRevision)
+    const list=await fetch(origin+'/api/agents/'+f.agent.id+'/sessions',{headers:{Authorization:'Bearer '+aliceToken}})
+    expect(list.status).toBe(200)
+    const {items}=await list.json()
+    expect(items).toContainEqual(expect.objectContaining({id:current,native_connection_id:f.connection.id}))
+    expect(items).toContainEqual(expect.objectContaining({id:old,has_managed_history:true}))
+    await expect(jobs().enqueue({requestId:randomUUID(),prompt:'wrong chat',target:{sessionId:current}})).rejects.toMatchObject({statusCode:409})
+    const resumed=await jobs().enqueue({requestId:randomUUID(),prompt:'continue',target:{sessionId:old}})
+    await jobs().cancel(resumed.id)
+  })
+  it('isolates CLI projects from shared grants and signs them only for the bound connection',async()=>{
+    const f=await nativeFixture()
+    const project={agentId:f.agent.id,connectionId:f.connection.id,bindingRevision:f.preparation.bindingRevision,projectId:randomUUID(),restore:false}
+    await expect(service().project(f.node,{...project,restore:true})).rejects.toMatchObject({statusCode:409})
+    // Exercise the exact endpoint and device headers used by the desktop.
+    const select=(restore:boolean)=>fetch(origin+'/api/hub/runtime/nodes/'+f.node.nodeId+'/native-projects',{
+      method:'POST',headers:{Authorization:'Bearer '+aliceToken,'Content-Type':'application/json',
+        'x-synbeat-node-epoch':f.node.epoch,'x-synbeat-node-token':f.node.token},
+      body:JSON.stringify({...project,restore})})
+    const selected=await select(false)
+    expect(selected.status).toBe(200)
+    expect(selected.headers.get('cache-control')).toBe('no-store')
+    const p=await selected.json()
+    expect(p).toMatchObject({agentId:f.agent.id,nodeId:f.node.nodeId})
+    expect(p.workspaceRef).toBe('native-project:'+f.connection.id+':'+project.projectId)
+    const restored=await select(true)
+    expect(restored.status).toBe(200)
+    expect(await restored.json()).toEqual(p)
+    expect((await f.devices.grants(f.agent.id,100)).items.map(g=>g.id)).toEqual([f.grant.id])
+    const other=await f.connections.register(f.deviceId,'claude-code')
+    await expect(service().project(f.node,{...project,connectionId:other.id})).rejects.toMatchObject({statusCode:409})
+    await service().prepare(f.node,{...f.preparation,workspaceGrantId:p.id})
+    const task=await service().submit(f.agent.id,f.session!.id,{...f.body,workspace_grant_id:p.id})
+    expect(task.workspaceRef).toBe(p.workspaceRef)
+    const [delivery]=await service().poll(f.node,{version:1,active:[]})
+    expect(delivery.start?.grant.payload.workspaceRef).toBe(p.workspaceRef)
+    await service().report(f.node,task.id,{version:1,outcome:'completed'})
+  })
   it('queues native compaction only for an existing authorized thread and a capable peer',async()=>{
     const f=await nativeFixture(),base=f.path.replace('/native-tasks','/compact')
     expect((await request(base,{})).status).toBe(409)
@@ -3062,6 +3149,19 @@ describe('PostgreSQL durable native task control',()=>{
     const legacy=await service().compactIfNative(f.agent.id,f.session!.id,randomUUID())
     expect(await service().poll(f.node,{version:1,active:[]})).toEqual([])
     expect((await service().get(f.agent.id,f.session!.id,legacy!.id)).state).toBe('failed')
+  })
+  it('separates Claude Code from Codex in bindings, policies and signed tasks',async()=>{
+    const f=await nativeFixture('claude-code')
+    const other=await f.connections.register(f.deviceId,'codex')
+    expect(other.id).not.toBe(f.connection.id)
+    expect(f.connection.harnessKind).toBe('claude-code')
+    const policy='/hub/organizations/current/policy'
+    expect((await request(policy,{allowed_harnesses:['codex']},'PATCH')).status).toBe(200)
+    await expect(submit(f)).rejects.toMatchObject({statusCode:409})
+    expect((await request(policy,{allowed_harnesses:[]},'PATCH')).status).toBe(200)
+    await submit(f)
+    const [delivery]=await service().poll(f.node,{version:1,active:[]})
+    expect(delivery.start!.grant.payload.harness).toBe('claude-code')
   })
   it('enforces the native Codex selection against the shared execution policy',async()=>{
     const f=await nativeFixture(),policy='/hub/organizations/current/policy'

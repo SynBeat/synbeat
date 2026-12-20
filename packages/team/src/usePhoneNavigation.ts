@@ -1,10 +1,10 @@
 import { useEffect, useRef } from 'react'
 
-export type PhoneView = 'messages' | 'contacts' | 'files' | 'market' | 'settings' | 'more'
+export type PhoneView = 'messages' | 'contacts' | 'files' | 'connectors' | 'market' | 'settings' | 'more'
 export type SettingsSection = 'organization' | 'llm' | 'usage' | 'appearance' | 'account' | 'devices' | 'archive' | 'runtime'
 const settingsSections: SettingsSection[] = ['organization', 'llm', 'usage', 'appearance', 'account', 'devices', 'archive','runtime']
 export type PhoneRoute = { view: PhoneView; subjectId: string; sessionId?: string; settingsSection?: SettingsSection; page: 'list' | 'chat' | 'details' | 'workbench' }
-const views: PhoneView[] = ['messages', 'contacts', 'files', 'market', 'settings', 'more']
+const views: PhoneView[] = ['messages', 'contacts', 'files', 'connectors', 'market', 'settings', 'more']
 const storageKey = (account: string) => `synbeat-phone-navigation:${account}`
 function valid(value: unknown): value is PhoneRoute {
   if (!value || typeof value !== 'object') return false

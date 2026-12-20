@@ -3,8 +3,10 @@ import { DatabaseSync } from 'node:sqlite'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { ExecutionNodeRegistration, NativeRuntimeRunGrant, NativeRuntimeTaskDelivery } from '@synbeat/types'
 import { nativeRuntimeInstructionsDigest, nativeRuntimeRequestDigest, signNativeRuntimeRunGrant } from '@synbeat/security'
+import { NativeCodexHost, NativeCodexJournal } from '../../runtime-executor/src/native-codex.js'
+import { LocalRuntimeApprovals } from './localToolApprovals.js'
 import { NativeTaskReceipts, type NativeTaskOutcome } from './nativeTaskReceipts.js'
-import { DesktopNativeTaskPeer, type NativeTaskHost } from './nativeTaskPeer.js'
+import { waitForNativeDelivery, DesktopNativeTaskPeer, type NativeTaskHost } from './nativeTaskPeer.js'
 
 const pair = generateKeyPairSync('ed25519')
 const privateKey = pair.privateKey.export({ type: 'pkcs8', format: 'pem' }).toString()
@@ -57,14 +59,65 @@ function fixture(options: { host?: Partial<NativeTaskHost>; timeout?: number; bu
 }
 
 describe('desktop native task consumer', () => {
+  it('lets a new message through after a confirmed preflight rejection, without reviewing or replaying the old one',async()=>{
+    const f=fixture(),journal=new NativeCodexJournal(f.db)
+    const claude=vi.fn(async()=> 'new reply')
+    const host=new NativeCodexHost({
+      publicKey,journal,approvals:new LocalRuntimeApprovals('session'),claude,
+      identity:{organizationId:'org',ownerUserId:7,nodeId:'node',nodeEpoch:'epoch'},
+      binding:async grant=>({...grant,enabled:grant.runId!=='first',workspace:process.cwd(),instructions:'instructions'}),
+      launch:async()=>{throw Error('Unexpected Codex launch')},
+    })
+    f.host.start=input=>host.start(input)
+    f.host.outcome=id=>journal.state(id) as NativeTaskOutcome|undefined
+    f.host.close=()=>host.close()
+    await f.connect()
+    const first=f.delivery({harness:'claude-code',runId:'first'})
+    f.peer.accept([first])
+    await vi.waitFor(()=>expect(f.receipts.get('first')?.reported).toBe(1))
+    expect(f.receipts.views('agent','session')[0]).toMatchObject({
+      task:{state:'failed',requiresReview:false},content:{error:'Native preflight failed: access'},
+    })
+    expect(f.receipts.blocks('agent','workspace')).toBe(false)
+    expect(claude).not.toHaveBeenCalled()
+    f.peer.accept([first,f.delivery({harness:'claude-code',runId:'second'})])
+    await vi.waitFor(()=>expect(f.receipts.get('second')?.state).toBe('completed'))
+    expect(claude).toHaveBeenCalledTimes(1)
+  })
+  it.each(['codex','claude-code'] as const)('waits for a %s lease issued 3.5s ahead without accepting early', async harness=>{
+    const f=fixture()
+    await f.connect()
+    let clock=Date.parse(f.grant().issuedAt)
+    const item=f.delivery({harness,issuedAt:new Date(clock+3500).toISOString(),expiresAt:new Date(clock+48500).toISOString()})
+    expect(()=>f.peer.accept([item])).toThrow('Invalid native task lease')
+    expect(f.receipts.get('run')).toBeUndefined()
+    await waitForNativeDelivery([item],()=>clock,async ms=>{expect(ms).toBe(3510);f.advance(ms);clock+=ms})
+    f.peer.accept([item])
+    expect(f.start).toHaveBeenCalledOnce()
+    f.complete('run','completed')
+  })
+  it('does not wait indefinitely for an invalid future lease', async()=>{
+    const f=fixture(),sleep=vi.fn(async()=>{})
+    await waitForNativeDelivery([f.delivery()],()=>0,sleep)
+    expect(sleep).not.toHaveBeenCalled()
+  })
   it('closes reviewed uncertainty without erasing the local outcome or replaying the task', async () => {
     const f = fixture(); await f.connect(); const delivery = f.delivery(); f.peer.accept([delivery])
     expect(() => f.peer.assertReviewable('run')).toThrow()
     f.complete('run','unknown'); await vi.waitFor(() => expect(f.receipts.get('run')?.state).toBe('unknown'))
     expect(f.receipts.blocks('agent','workspace')).toBe(true)
+    expect(f.peer.workingAgents()).toEqual([])
     const reviewed = {...delivery.task,state:'cancelled' as const,requiresReview:false,reviewedAt:new Date().toISOString()}
     expect(() => f.receipts.reviewed({...reviewed,sessionId:'other'})).toThrow()
     expect(() => f.receipts.reviewed({...reviewed,reviewedAt:'invalid'})).toThrow()
+    expect(()=>f.receipts.reviewed(reviewed,()=>{throw Error('release failed')})).toThrow('release failed')
+    expect(f.receipts.blocks('agent','workspace')).toBe(true)
+    expect(f.receipts.views('agent','session')[0].task.requiresReview).toBe(true)
+    f.db.exec("CREATE TRIGGER block_review BEFORE UPDATE ON native_task_receipts BEGIN SELECT RAISE(ABORT,'write failed'); END")
+    const release=vi.fn()
+    expect(()=>f.receipts.reviewed(reviewed,release)).toThrow('write failed')
+    expect(release).not.toHaveBeenCalled()
+    f.db.exec('DROP TRIGGER block_review')
     f.peer.assertReviewable('run'); f.receipts.reviewed(reviewed); f.receipts.reviewed(reviewed)
     f.receipts.requireReview('run'); f.receipts.acknowledge('run','unknown')
     expect(f.receipts.get('run')?.state).toBe('unknown')
@@ -86,6 +139,51 @@ describe('desktop native task consumer', () => {
     expect((await approvals.getPendingRequests('session')).map(item=>item.id)).toEqual([pending.id])
     expect(f.cancel).not.toHaveBeenCalled()
   })
+  it('only reuses a confirmed configuration for the same selection and configuration within the short window',async()=>{
+    const config={credentialGeneration:1,runtimeVersion:'1',binaryDigest:'a',permissionProfileId:'p',permissionProfileDigest:'b',nativeModelId:'m',instructionsDigest:'c'}
+    const f=fixture({host:{warm:async()=>({harness:'codex',configuration:config}),prepare:async()=>({...config})}})
+    const send=vi.fn(async()=>({}))
+    await f.peer.connected(f.registration,send)
+    const s={agentId:'agent',sessionId:'session',workspaceGrantId:'folder',connectionId:'tool',bindingRevision:1}
+    await f.peer.warm(s)
+    expect(send).not.toHaveBeenCalled()
+    await f.peer.warm(s,true)
+    expect(f.peer.recentHarness(s)).toBe('codex')
+    for(const change of [{bindingRevision:2},{connectionId:'other'},{workspaceGrantId:'other'},{agentId:'other'},{sessionId:'other'}])
+      expect(f.peer.recentHarness({...s,...change})).toBeUndefined()
+    await f.peer.prepare(s,'codex')
+    expect(send).toHaveBeenCalledTimes(1)
+    config.credentialGeneration++
+    await f.peer.prepare(s,'codex')
+    expect(send).toHaveBeenCalledTimes(2)
+    f.advance(12001)
+    expect(f.peer.recentHarness(s)).toBeUndefined()
+    await f.peer.prepare(s,'codex')
+    expect(send).toHaveBeenCalledTimes(3)
+  })
+  it('streams a small suffix without loading history and recovers a missed cursor',async()=>{
+    const f=fixture();await f.connect();f.peer.accept([f.delivery()])
+    expect(f.peer.workingAgents()).toEqual(['agent'])
+    const emit=f.start.mock.calls[0][0].emit
+    emit({type:'text_delta',runId:'run',source:'codex',delta:'a'.repeat(128000)})
+    emit({type:'tool_call',runId:'run',source:'codex',toolCallId:'one',toolName:'read',arguments:'t'.repeat(16000)})
+    const spy=vi.spyOn(f.receipts,'views')
+    const initial=await f.peer.delta('agent','session','run',0)
+    expect(initial?.output).toHaveLength(128000)
+    expect(initial?.tools).toHaveLength(1)
+    emit({type:'text_delta',runId:'run',source:'codex',delta:'hello'})
+    const patch=await f.peer.delta('agent','session','run',initial!.cursor)
+    expect(patch).toMatchObject({append:true,output:'hello'})
+    expect(patch?.tools).toBeUndefined()
+    expect(JSON.stringify(patch).length).toBeLessThan(500)
+    expect(JSON.stringify(initial).length).toBeGreaterThan(144000)
+    expect(await f.peer.delta('agent','other','run',0)).toBeUndefined()
+    const resync=await f.peer.delta('agent','session','run',initial!.cursor)
+    expect(resync?.append).toBe(false)
+    expect(resync?.output).toHaveLength(128005)
+    expect(spy).not.toHaveBeenCalled()
+    f.complete('run','completed')
+  })
   it('shows bounded local output without trusting completion events or uploading content', async () => {
     const f = fixture(); await f.connect(); f.peer.accept([f.delivery()])
     const input = f.start.mock.calls[0][0]
@@ -105,7 +203,10 @@ describe('desktop native task consumer', () => {
     input.emit({ type: 'text_delta', runId: 'run', source: 'codex', delta: 'late' })
     const saved = f.receipts.views('agent', 'session')[0]
     expect(saved.task).toMatchObject({ state: 'unknown', requiresReview: true })
+    expect(saved.content.reviewAfter).toBe(Date.parse(f.grant().expiresAt))
     expect(saved.content.outputText).toBe('final local answer')
+    expect(saved.content.streamText).toBe('local only')
+    expect(saved.content.timeline).toEqual([{kind:'text',end:10},{kind:'thinking',end:7},{kind:'tool',index:0}])
     expect(f.send.mock.calls[0][1]).toEqual({ version: 1, outcome: 'unknown' })
   })
   it.each(['expired', 'stopped', 'completed'])('rejects stale approvals after the task is %s', async reason => {

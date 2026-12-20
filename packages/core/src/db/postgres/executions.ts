@@ -184,7 +184,7 @@ export class PostgresExecutionStore {
         if(!initial)return null
         const node=(await c.query(`SELECT n.*,n.cloud_tool_heartbeat_at>clock_timestamp()-interval '15 seconds' AS cloud_tools_online FROM public.execution_devices n JOIN public.memberships m ON m.organization_id=n.organization_id AND m.user_id=n.user_id
           JOIN public.users u ON u.id=n.user_id WHERE n.id=$1 AND n.revoked_at IS NULL AND n.membership_version=m.access_version AND n.user_token_version=u.token_version FOR UPDATE OF n`,[initial.node_id])).rows[0]
-        device=(await c.query('SELECT * FROM public.device_workspace_grants WHERE id=$1 AND agent_id=$2 AND enabled FOR SHARE',[deviceSettings.device_grant_id,parent.agent_id])).rows[0]
+        device=(await c.query("SELECT * FROM public.device_workspace_grants WHERE id=$1 AND agent_id=$2 AND enabled AND workspace_ref NOT LIKE 'native-project:%' FOR SHARE",[deviceSettings.device_grant_id,parent.agent_id])).rows[0]
         if(!node||!device||device.node_epoch!==node.epoch||deviceSettings.device_node_epoch!==node.epoch||device.version!==deviceSettings.device_grant_version||device.grant_id!==deviceSettings.device_grant_token
           ||deviceSettings.device_mode==='cloud_loop'&&(node.capabilities.remoteToolExecution!==1||!node.cloud_tools_online))return null
       }else if(deviceAdmission===true||deviceJob)return null
@@ -346,6 +346,8 @@ export class PostgresExecutionStore {
       if(previous) {if(previous.payload_hash!==hash) throw conflict();return view(previous)}
       if(cloud) await c.query('SELECT pg_advisory_xact_lock(hashtextextended($1,1937337960))',[this.scope.organizationId+':'+this.scope.userId])
       const a=await this.authorize(c,t,Boolean(cloud),undefined,false,Boolean(input.privateDevice));if(!a) throw missing()
+      if('sessionId' in t && (await c.query('SELECT 1 FROM public.native_runtime_tasks WHERE session_id=$1 LIMIT 1',[t.sessionId])).rowCount)
+        throw new ExecutionStoreError(409,'此会话使用本机工具。请切回原工具，或新建会话。')
       const policy=await executionPolicy(c,a.workspaceId,a.agentId)
       if(policy.reason)throw new ExecutionStoreError(409,'组织或工作空间的运行策略不允许该智能体执行。')
       if(cloud) {

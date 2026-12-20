@@ -34,14 +34,17 @@ const components: Components = {
   td: ({ children }) => <td className="border-b border-border/60 px-2 py-1.5 align-top">{children}</td>,
 }
 
+// A local transcript can contain external tracking images or user-supplied links.
+const localComponents:Components={...components,img:({alt})=><>{alt}</>,a:({children})=><>{children}</>}
+
 /** 智能体输出的 Markdown 渲染：react-markdown 默认转义 HTML，对群内不可信内容安全。 */
-export const ChatMarkdown = memo(function ChatMarkdown({ children, compact = false }: { children: string; compact?: boolean }) {
+export const ChatMarkdown = memo(function ChatMarkdown({ children, compact = false, localOnly = false }: { children: string; compact?: boolean; localOnly?: boolean }) {
   return <div className={cn('w-full min-w-0 max-w-full text-sm leading-[1.7] [overflow-wrap:anywhere] text-foreground',
     '[&_blockquote]:border-l-2 [&_blockquote]:border-border [&_blockquote]:pl-2.5 [&_blockquote]:text-muted-foreground',
     '[&_code]:rounded [&_code]:bg-muted [&_code]:px-1 [&_code]:py-0.5 [&_code]:font-mono [&_code]:text-[0.85em] [&_pre_code]:bg-transparent [&_pre_code]:px-0 [&_pre_code]:py-0 [&_pre_code]:text-inherit',
     '[&_h1]:mt-4 [&_h1]:mb-1.5 [&_h1]:text-lg [&_h1]:leading-snug [&_h1]:font-semibold [&_h2]:mt-3.5 [&_h2]:mb-1 [&_h2]:text-base [&_h2]:font-semibold [&_h3]:mt-2 [&_h3]:mb-1 [&_h3]:font-[620]',
     '[&_ol]:my-1.5 [&_ol]:list-decimal [&_ol]:space-y-0.5 [&_ol]:pl-[18px] [&_p]:my-2 [&_ul]:my-1.5 [&_ul]:list-disc [&_ul]:space-y-0.5 [&_ul]:pl-[18px] [&_li]:pl-0.5',
     compact && '[&_p:first-child]:mt-0 [&_p:last-child]:mb-0 [&_ul:first-child]:mt-0 [&_ol:first-child]:mt-0 [&_ul:last-child]:mb-0 [&_ol:last-child]:mb-0')}>
-    <ReactMarkdown remarkPlugins={[remarkGfm]} components={components}>{children}</ReactMarkdown>
+    <ReactMarkdown remarkPlugins={[remarkGfm]} components={localOnly?localComponents:components}>{children}</ReactMarkdown>
   </div>
 })

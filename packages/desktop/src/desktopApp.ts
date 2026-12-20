@@ -2,13 +2,14 @@ import { localText, setNativeLanguage } from './nativeLanguage.js'
 import { app, BrowserWindow, dialog, protocol, session, Menu, autoUpdater, shell } from 'electron'
 import { createHash } from 'node:crypto'
 import { mkdirSync } from 'node:fs'
-import { realpath, writeFile } from 'node:fs/promises'
+import { readFile, realpath, writeFile, unlink } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { createDesktopNetwork, type DesktopNetwork } from './desktopNetwork.js'
 import { connectHubEvents,connectDurableHubEvents } from './hubEvents.js'
 import { ensurePrivateDirectory } from '@synbeat/local-workspace/privateStorage'
 import { DesktopHubClient, type DesktopIdentity } from './hubClient.js'
 import { loadHubConnection, loadTrustedHttpOrigins, connectionResponse, desktopSupportReport } from './support.js'
+import { currentCodex, discoverCodex, setCodexSelection } from './codexDiscovery.js'
 import { createReleaseMenu } from './releaseMenu.js'
 import { installUpdateControl, isTrustedUpdateDistribution } from './updates.js'
 import { teamContent, TEAM_DOCUMENT } from './content.js'
@@ -44,6 +45,9 @@ export async function startDesktop(createDeviceHost?: (context: DeviceHostContex
   await app.whenReady()
   const dataRoot = await realpath(directory)
   ensurePrivateDirectory(dataRoot)
+  const selectionFile = join(dataRoot, 'codex-selection.txt')
+  try { setCodexSelection(await readFile(selectionFile, 'utf8')) }
+  catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') setCodexSelection('') }
   const trustedHttpOrigins = await loadTrustedHttpOrigins(app.getAppPath())
   const connection = await loadHubConnection(dataRoot,process.env.SYNBEAT_DESKTOP_HUB_URL,trustedHttpOrigins)
   const origin = connection.origin
@@ -105,9 +109,42 @@ export async function startDesktop(createDeviceHost?: (context: DeviceHostContex
     notice:async message=>{await dialog.showMessageBox(window,{type:'info',message})},
     confirmInstall:async()=>(await dialog.showMessageBox(window,{type:'question',message:localText("Update ready. Restart and install?", "更新已准备好，是否重新启动并安装？"),buttons:[localText("Restart and install", "重启并安装"),localText("Later", "稍后")],defaultId:1,cancelId:1})).response===0,
   })
+  async function chooseCodex() {
+    const title = localText('Codex installation', 'Codex 安装位置')
+    const override = process.env.SYNBEAT_CODEX_BINARY
+    const current = await currentCodex()
+    const { response } = await dialog.showMessageBox(window, {
+      message: title,
+      detail: [current.kind === 'found' ? current.executable : localText('No verified executable found.', '未找到通过验证的程序。'),
+        override !== undefined ? localText('Managed by SYNBEAT_CODEX_BINARY.', '由 SYNBEAT_CODEX_BINARY 指定。')
+          : localText('Select the native Codex CLI or restore automatic detection. Check again in SynBeat after changing it.', '选择本机 Codex CLI 或恢复自动检测。更改后请在连接页重新检测。')].join('\n'),
+      buttons: override !== undefined ? [localText('Close', '关闭')] : [localText('Cancel', '取消'), localText('Choose…', '选择程序…'), localText('Use automatic detection', '恢复自动检测')],
+      cancelId: 0, defaultId: 0,
+    })
+    if (!response || override !== undefined) return
+    if (response === 2) {
+      await unlink(selectionFile).catch(error => { if (error.code !== 'ENOENT') throw error })
+      setCodexSelection()
+      return
+    }
+    const selected = await dialog.showOpenDialog(window, { title, properties: ['openFile'] })
+    if (selected.canceled || !selected.filePaths.length) return
+    let executable = selected.filePaths[0]
+    if (process.platform === 'darwin' && executable.endsWith('.app')) executable = join(executable, 'Contents/Resources/codex')
+    const check = await discoverCodex({ executable })
+    if (check.kind !== 'found' || !/[\\/]codex(?:\.exe)?$/i.test(executable)) {
+      await dialog.showMessageBox(window, { type: 'warning', message: check.kind==='unverified'&&check.issue==='timeout'?localText('Signature check timed out. Try again.','签名验证超时，请重试。'):localText('Select a verified codex executable from OpenAI.', '请选择通过安全验证的 OpenAI Codex 程序。') })
+      return
+    }
+    await writeFile(selectionFile, executable, { mode: 0o600 })
+    setCodexSelection(executable)
+  }
   const refreshMenu = () => Menu.setApplicationMenu(Menu.buildFromTemplate([
     ...(process.platform==='darwin'?[{role:'appMenu' as const}]:[{label:localText("File", "文件"),submenu:[...(device?.executionPermission?[{label:localText("Local execution permissions…", "本机执行权限…"),click:async()=>{if(await device.executionPermission?.()){await client.logout();app.relaunch();app.quit()}}}]:[]),{role:'quit' as const}]}]), {role:'editMenu'}, {role:'windowMenu'},
-    {label:localText("Help", "帮助"),submenu:[{id:'export-diagnostics',label:localText("Export diagnostics…", "导出诊断信息…"),click:async()=>{
+    {label:localText("Help", "帮助"),submenu:[{
+      label: localText('Codex installation…', 'Codex 安装位置…'),
+      click: () => { void chooseCodex().catch(() => dialog.showMessageBox(window, { type: 'error', message: localText('Could not change the Codex installation.', '无法更改 Codex 安装位置。') })) },
+    },{id:'export-diagnostics',label:localText("Export diagnostics…", "导出诊断信息…"),click:async()=>{
       const selected=await dialog.showSaveDialog(window,{title:localText("Export diagnostics", "导出诊断信息"),defaultPath:`SynBeat-diagnostics-${new Date().toISOString().slice(0,10)}.json`,filters:[{name:localText("Diagnostics", "诊断信息"),extensions:['json']}]})
       if(selected.canceled||!selected.filePath)return
       const report=desktopSupportReport({appVersion:app.getVersion(),electronVersion:process.versions.electron,nodeVersion:device?.runtime()?.nodeVersion,harnesses:device?.runtime()?.harnesses||[],packaged:app.isPackaged,origin,signedIn:Boolean(client.currentIdentity),diagnostics})

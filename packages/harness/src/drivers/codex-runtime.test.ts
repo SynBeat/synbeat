@@ -77,6 +77,21 @@ describe('Codex native RuntimeDriver', () => {
     f.complete();await consume
     expect(events.at(-1)?.type).toBe('run.completed')
   })
+  it.each(['resume','fork'] as const)('uses a validated on-disk source for %s and keeps the requested permissions',async mode=>{
+    const f=fixture({history:{id:'source',mode}})
+    f.setCall((method,params)=>{
+      if(method==='thread/read')return Promise.resolve({thread:{id:'source',cwd:workspace,status:{type:'idle'}}})
+      if(method==='thread/fork')return Promise.resolve({thread:{id:'branch',status:{type:'idle'}},cwd:workspace,approvalPolicy:params.approvalPolicy,approvalsReviewer:params.approvalsReviewer})
+    })
+    expect((await f.create()).id).toBe(mode==='resume'?'source':'branch')
+    expect(f.calls.at(-1)).toMatchObject({method:'thread/'+mode,params:{threadId:'source',approvalPolicy:'on-request',approvalsReviewer:'user',cwd:workspace}})
+  })
+  it.each(['active','different folder'])('refuses to take over a Codex conversation that is %s',async problem=>{
+    const f=fixture({history:{id:'source',mode:'resume'}})
+    f.setCall(method=>method==='thread/read'?Promise.resolve({thread:{id:'source',cwd:problem==='active'?workspace:resolve('other'),status:{type:problem==='active'?'active':'idle'}}}):undefined)
+    await expect(f.create()).rejects.toThrow('unavailable or active')
+    expect(f.calls.some(call=>call.method==='thread/resume'||call.method==='turn/start')).toBe(false)
+  })
   it('waits for the native compaction item and matching terminal turn on the resumed thread',async()=>{
     const f=fixture(),ref=await f.create()
     f.setCall(method=>method==='thread/compact/start'?Promise.resolve({}):undefined)
@@ -132,6 +147,17 @@ describe('Codex native RuntimeDriver', () => {
     expect(f.client.close).toHaveBeenCalledOnce()
     expect(f.calls.filter(call => call.method === 'thread/start')).toHaveLength(1)
     expect(f.calls.some(call => call.method === 'turn/start')).toBe(false)
+  })
+  it('retains streamed text on empty completion and emits completed-only commentary exactly once',async()=>{
+    const f=fixture()
+    await f.create()
+    const handle=await f.submit(),events=collectRuntimeEvents(handle)
+    f.notify('item/completed',{item:{id:'before',type:'agentMessage',phase:'commentary',text:'Checking'}})
+    f.notify('item/agentMessage/delta',{itemId:'answer',delta:'Answer'})
+    f.notify('item/completed',{item:{id:'answer',type:'agentMessage',phase:'final_answer',text:''}})
+    f.complete()
+    expect((await events).flatMap(e=>e.type==='text_delta'?[e.delta]:[])).toEqual(['Checking','Answer'])
+    expect((await handle.result).outputText).toBe('Answer')
   })
   it('keeps the native model and host separate from the legacy Provider, and maps one terminal event', async () => {
     const f = fixture({ model: 'native-model', instructions: 'native instructions' })

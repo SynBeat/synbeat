@@ -1,6 +1,6 @@
 import type { DesktopDeviceFilePeer } from './deviceFilePeer.js'
 import type { PrivateTaskPeer } from './privateTaskPeer.js'
-import type { NativeTaskPeer } from './nativeTaskPeer.js'
+import { waitForNativeDelivery, type NativeTaskPeer } from './nativeTaskPeer.js'
 import type { DesktopRemoteToolPeer } from './remoteToolPeer.js'
 import { compactExecutorEvent } from '@synbeat/types'
 import { localModelBase } from '@synbeat/types'
@@ -35,6 +35,12 @@ export class DesktopGroupNode {
   private closing=false
   private loop?:Promise<void>
   private wakePoll?:()=>void
+  private nativeSubmitted=false
+  notifyNativeSubmission() {
+    if(this.closing)return
+    if(this.wakePoll)this.wakePoll()
+    else this.nativeSubmitted=true
+  }
   private readonly abortRequests=new AbortController()
   constructor(private readonly input:{stateRoot:string;filesRoot:string;deviceId:string;user:DesktopIdentity;harnesses?:readonly string[];
     request(path:string,init?:RequestInit):Promise<Response>;
@@ -54,10 +60,31 @@ export class DesktopGroupNode {
   }
   private headers(){if(!this.registration)throw new LocalDataError(503,'本机执行尚未连接。');return {'x-synbeat-node-epoch':this.registration.epoch,'x-synbeat-node-token':this.registration.token}}
   private nodePath(path=''){if(!this.registration)throw new LocalDataError(503,'本机执行尚未连接。');return `/nodes/${encodeURIComponent(this.registration.nodeId)}${path}`}
-  async start(){
+  async start(startup?:{
+    tools:boolean; files:boolean
+    resume?(reg:ExecutionNodeRegistration,send:(suffix:string,body:unknown)=>Promise<unknown>):void
+    verified():Promise<{remoteTools?:DesktopRemoteToolPeer;remoteFiles?:DesktopDeviceFilePeer}>
+  }){
     this.registration=await this.json('/nodes/register',{version:2,deviceId:this.input.deviceId,name:hostname(),
-      capabilities:desktopNodeCapabilities(this.input.harnesses||['pi'],process.platform==='win32'?'win32':'darwin',Boolean(this.input.privateTasks),Boolean(this.input.remoteTools),Boolean(this.input.remoteFiles),this.input.windowsNativeExecution)}) as ExecutionNodeRegistration
+      capabilities:desktopNodeCapabilities(this.input.harnesses||['pi'],process.platform==='win32'?'win32':'darwin',Boolean(this.input.privateTasks),startup?.tools??Boolean(this.input.remoteTools),startup?.files??Boolean(this.input.remoteFiles),this.input.windowsNativeExecution)}) as ExecutionNodeRegistration
     if(this.closing)throw new Error('Desktop session ended')
+    // Native registration uses the installed CLI identity, independent of bundled engines.
+    // No poll, sandbox factory or folder/file peer is started before verification.
+    try { await this.input.nativeTasks?.connected(this.registration,(suffix,body)=>this.json(this.nodePath(suffix),body,this.headers())) }
+    catch { this.input.onDiagnostic?.('native-node-start-failed') }
+    if(this.closing)throw new Error('Desktop session ended')
+    if(startup){
+      const heartbeat=setInterval(()=>{
+        if(!this.closing)void this.json(this.nodePath('/heartbeat'),{},this.headers()).catch(()=>undefined)
+      },15000)
+      try{
+        if(startup.tools)startup.resume?.(this.registration,(suffix,body)=>this.json(this.nodePath(suffix),body,this.headers()))
+        const peers=await startup.verified()
+        if(this.closing)throw new Error('Desktop session ended')
+        this.input.remoteTools=peers.remoteTools
+        this.input.remoteFiles=peers.remoteFiles
+      }finally{clearInterval(heartbeat)}
+    }
     if(this.registration.control?.managedTasks!==false)this.factory=this.input.factory(this.registration,async(runId,family,body,signal,modelHeaders)=>this.input.request('/api/hub/runtime'+this.nodePath(`/runs/${encodeURIComponent(runId)}/model/${encodeURIComponent(family)}`),{method:'POST',headers:{...modelHeaders,...this.headers(),'Content-Type':'application/json'},body:new Uint8Array(body),signal:AbortSignal.any([signal,this.abortRequests.signal])}))
     if(this.registration.control?.managedTasks!==false){
       this.input.privateTasks?.connected(this.registration,(suffix,body)=>this.json(this.nodePath(suffix),body,this.headers()))
@@ -69,8 +96,6 @@ export class DesktopGroupNode {
       if(!response.ok)throw new LocalDataError(response.status,'无法读取当前空间授权。')
       return response.json()
     })
-    try { await this.input.nativeTasks?.connected(this.registration,(suffix,body)=>this.json(this.nodePath(suffix),body,this.headers())) }
-    catch { this.input.onDiagnostic?.('native-node-start-failed') }
     if(this.closing)throw new Error('Desktop session ended')
     this.loop=this.registration.control?.managedTasks===false?this.nativePollLoop():this.pollLoop()
   }
@@ -78,6 +103,12 @@ export class DesktopGroupNode {
     while(!this.closing){
       try{
         await this.json(this.nodePath('/heartbeat'),{},this.headers())
+        const input=this.input.nativeTasks?.pollInput()
+        if(input&&this.registration?.control?.nativeTasks){
+          const response=await this.json(this.nodePath('/native-tasks/poll'),input,{...this.headers(),'X-Synbeat-Native-Compaction':'1'})
+          await waitForNativeDelivery(response.items)
+          if(!this.closing)this.input.nativeTasks?.accept(response.items,[])
+        }
         if(this.input.remoteTools&&this.registration?.control?.sqlCloudTools){
           const response=await this.json(this.nodePath('/cloud-tools/poll'),this.input.remoteTools.pollInput(),this.headers())
           if(!this.closing)await this.input.remoteTools.accept(response.items)
@@ -85,11 +116,6 @@ export class DesktopGroupNode {
         if(this.input.remoteFiles&&this.registration?.control?.deviceFiles){
           const response=await this.json(this.nodePath('/files/poll'),this.input.remoteFiles.pollInput(),this.headers())
           if(!this.closing)this.input.remoteFiles.accept(response.items)
-        }
-        const input=this.input.nativeTasks?.pollInput()
-        if(input&&this.registration?.control?.nativeTasks){
-          const response=await this.json(this.nodePath('/native-tasks/poll'),input,{...this.headers(),'X-Synbeat-Native-Compaction':'1'})
-          if(!this.closing)this.input.nativeTasks?.accept(response.items,[])
         }
       }catch(error){
         if(error instanceof LocalDataError&&[401,403,409].includes(error.status)){
@@ -100,7 +126,7 @@ export class DesktopGroupNode {
           return
         }
       }
-      await new Promise<void>(resolve=>{const finish=()=>{clearTimeout(timer);if(this.wakePoll===finish)this.wakePoll=undefined;resolve()};const timer=setTimeout(finish,1000);timer.unref();this.wakePoll=finish;if(this.closing)finish()})
+      await new Promise<void>(resolve=>{const finish=()=>{clearTimeout(timer);if(this.wakePoll===finish)this.wakePoll=undefined;resolve()};const timer=setTimeout(finish,1000);timer.unref();this.wakePoll=finish;if(this.closing||this.nativeSubmitted)finish();this.nativeSubmitted=false})
     }
   }
   private async flush(runId:string){
@@ -153,6 +179,8 @@ export class DesktopGroupNode {
         const response=await this.json(this.nodePath('/poll'),{commandCursors:cursors,private_execution:privateInput,tool_execution:toolInput,file_access:this.input.remoteFiles?.pollInput(),native_execution:this.input.nativeTasks?.pollInput()},this.headers()) as NodePollResponse
         if(this.closing)break
         this.input.remoteFiles?.accept(response.file_requests||[])
+        if(response.native_tasks)await waitForNativeDelivery(response.native_tasks)
+        if(this.closing)break
         this.input.nativeTasks?.accept(response.native_tasks||[],[...groupBusy,...(this.input.remoteTools?.busyAgents()||[])])
         await this.input.remoteTools?.accept(response.tool_execution||[])
         this.input.privateTasks?.accept(response.private_tasks||[])
@@ -170,7 +198,7 @@ export class DesktopGroupNode {
           void this.input.nativeTasks?.close().catch(()=>undefined)
         }
       }
-      await new Promise<void>(resolve=>{const finish=()=>{clearTimeout(timer);if(this.wakePoll===finish)this.wakePoll=undefined;resolve()};const timer=setTimeout(finish,350);timer.unref();this.wakePoll=finish;if(this.closing)finish()})
+      await new Promise<void>(resolve=>{const finish=()=>{clearTimeout(timer);if(this.wakePoll===finish)this.wakePoll=undefined;resolve()};const timer=setTimeout(finish,350);timer.unref();this.wakePoll=finish;if(this.closing||this.nativeSubmitted)finish();this.nativeSubmitted=false})
     }
   }
   private validate(run:NodeRunEnvelope){

@@ -52,7 +52,7 @@ export function assertNativeRuntimeRunGrant(value: unknown): asserts value is Na
   const digest = (key: string) => typeof p[key] === 'string' && /^[a-f0-9]{64}$/.test(p[key] as string)
   const time = (key: string) => typeof p[key] === 'string' && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(p[key] as string) && Number.isFinite(Date.parse(p[key] as string))
   if (Object.keys(p).length !== NATIVE_GRANT_FIELDS.length || Object.keys(p).some(key => !NATIVE_GRANT_FIELDS.includes(key))
-    || p.version !== 1 || p.kind !== 'native-runtime' || p.harness !== 'codex'
+    || p.version !== 1 || p.kind !== 'native-runtime' || (p.harness !== 'codex' && p.harness !== 'claude-code')
     || !['organizationId', 'nodeId', 'nodeEpoch', 'connectionId', 'agentId', 'systemSessionId', 'runId', 'workspaceRef'].every(id)
     || !['binaryDigest', 'permissionProfileDigest', 'instructionsDigest', 'requestDigest'].every(digest)
     || !['ownerUserId', 'bindingRevision', 'credentialGeneration'].every(key => Number.isSafeInteger(p[key]) && Number(p[key]) > 0)

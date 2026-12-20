@@ -112,7 +112,7 @@ export class PostgresExecutionSettingsStore {
         g.enabled AND g.node_epoch=n.epoch AND n.revoked_at IS NULL AND n.membership_version=m.access_version AND n.user_token_version=u.token_version AS usable
         FROM public.device_workspace_grants g JOIN public.execution_devices n ON n.id=g.node_id
         JOIN public.memberships m ON m.organization_id=n.organization_id AND m.user_id=n.user_id JOIN public.users u ON u.id=n.user_id
-        WHERE g.agent_id=$1 ORDER BY (g.id=$2) DESC NULLS LAST,g.id LIMIT 201`,[agentId,row?.device_grant_id??null])).rows
+        WHERE g.agent_id=$1 AND g.workspace_ref NOT LIKE 'native-project:%' ORDER BY (g.id=$2) DESC NULLS LAST,g.id LIMIT 201`,[agentId,row?.device_grant_id??null])).rows
       const selected=devices.find(g=>g.id===row?.device_grant_id)
       const deviceBinding=selected?{node_id:selected.node_id as string,device_name:selected.device_name as string,workspace_ref:selected.workspace_ref as string,
         workspace_name:selected.workspace_name as string,online:Boolean(selected.online&&selected.usable&&selected.version===row.device_grant_version&&selected.grant_id===row.device_grant_token&&selected.node_epoch===row.device_node_epoch)}:null
@@ -153,7 +153,7 @@ export class PostgresExecutionSettingsStore {
           JOIN public.execution_devices n ON n.id=g.node_id
           JOIN public.memberships m ON m.organization_id=n.organization_id AND m.user_id=n.user_id
           JOIN public.users u ON u.id=n.user_id
-          WHERE g.id=$1 AND g.agent_id=$2 AND g.enabled AND g.version=$3 AND g.grant_id=$4 AND g.node_epoch=$5
+          WHERE g.id=$1 AND g.agent_id=$2 AND g.workspace_ref NOT LIKE 'native-project:%' AND g.enabled AND g.version=$3 AND g.grant_id=$4 AND g.node_epoch=$5
           AND n.epoch=g.node_epoch AND n.revoked_at IS NULL AND n.membership_version=m.access_version
           AND n.user_token_version=u.token_version FOR SHARE OF g,n`,
           [old.device_grant_id,agentId,old.device_grant_version,old.device_grant_token,old.device_node_epoch])).rows[0]
@@ -198,7 +198,7 @@ export class PostgresExecutionSettingsStore {
         if(!grant)throw missing()
         const node=(await c.query(`SELECT n.* FROM public.execution_devices n JOIN public.memberships m ON m.organization_id=n.organization_id AND m.user_id=n.user_id
           JOIN public.users u ON u.id=n.user_id WHERE n.id=$1 AND n.revoked_at IS NULL AND n.membership_version=m.access_version AND n.user_token_version=u.token_version FOR UPDATE OF n`,[grant.node_id])).rows[0]
-        device=(await c.query('SELECT * FROM public.device_workspace_grants WHERE id=$1 AND agent_id=$2 AND enabled FOR SHARE',[input.device.grantId,agentId])).rows[0]
+        device=(await c.query("SELECT * FROM public.device_workspace_grants WHERE id=$1 AND agent_id=$2 AND enabled AND workspace_ref NOT LIKE 'native-project:%' FOR SHARE",[input.device.grantId,agentId])).rows[0]
         if(!node||!device||device.node_epoch!==node.epoch||device.version!==input.device.version||device.grant_id!==input.device.token)throw conflict()
         await c.query('SELECT pg_advisory_xact_lock(hashtextextended($1,1937337964))',[this.scope.organizationId+':'+agentId])
         if((await c.query('SELECT public.synbeat_agent_uses_native($1) AS native,public.synbeat_agent_source_busy($1) AS busy',[agentId])).rows.some(r=>r.native||r.busy))throw conflict('智能体仍绑定原生运行时或有未结束的任务，请先释放原执行环境再切换设备。')

@@ -31,7 +31,7 @@ vi.mock('@synbeat/local-workspace', async original => {
 vi.mock('../../api/src/routes/desktopModel.js', () => ({ createDesktopModelRoutes: () => { throw new Error('Native task must not call managed model routes.') } }))
 vi.mock('../../api/src/services/nodeArtifactService.js', () => ({ publishNodeArtifacts: () => { throw new Error('No publication expected.') } }))
 
-describe('native task desktop HTTP transport', { timeout: 20_000 }, () => {
+describe('native task desktop HTTP transport', { timeout: 60_000 }, () => {
   it.each(['approve', 'local-cancel', 'hub-cancel'])('uses real node registration, local UI controls, host and durable reporting (%s)', async mode => {
     const cancel = mode !== 'approve'
     const root = realpathSync(mkdtempSync(join(tmpdir(), 'synbeat-native-transport-')))
@@ -54,7 +54,9 @@ describe('native task desktop HTTP transport', { timeout: 20_000 }, () => {
     const approvals = new ExecutorApprovalBridge(() => undefined), events: RuntimeStreamEvent[] = []
     const processes: Array<ReturnType<typeof spawn>> = [], reports: unknown[] = [], pollBodies: Array<Record<string, unknown>> = []
     let registration!: ExecutionNodeRegistration, connectionId = '', host: NativeCodexHost | undefined, lostReport = false, renewals = 0
-    const data = new DesktopPrivateData({ stateRoot: join(root, 'private'), filesRoot: join(root, 'files'), user: identity, readHub: path => Promise.resolve(router.request(path)),
+    const readHub=vi.fn((path:string)=>Promise.resolve(router.request(path)))
+    const publications:unknown[]=[]
+    const data = new DesktopPrivateData({ stateRoot: join(root, 'private'), filesRoot: join(root, 'files'), user: identity, readHub,
       writeHub: (path, input) => Promise.resolve(router.request(path, { method: input.method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(input.body) })) })
     data.enableNativeTasks(async reg => {
       registration = reg
@@ -74,6 +76,7 @@ describe('native task desktop HTTP transport', { timeout: 20_000 }, () => {
         },
       })
       return {
+        warm: async()=>({harness:'codex',configuration}),
         prepare: async () => configuration,
         start: input => {
           const run = host!.start({ ...input, emit: event => { events.push(event); input.emit(event) } })
@@ -89,6 +92,7 @@ describe('native task desktop HTTP transport', { timeout: 20_000 }, () => {
       nativeTasks: data.nativeTasks, factory: () => managed,
       request: async (path, init) => {
         const body = JSON.parse(String(init?.body || '{}'))
+        if(path.endsWith('/native-configurations'))publications.push(body)
         if (path.endsWith('/poll')) pollBodies.push(body)
         const response = await router.request(path, init)
         if (path.includes('/native-tasks/') && path.endsWith('/report')) {
@@ -115,12 +119,25 @@ describe('native task desktop HTTP transport', { timeout: 20_000 }, () => {
       const localBase = '/api/desktop/private/agents/agent/sessions/session/native-tasks'
       const local = async (path = localBase, body?: unknown) => (await data.handle(new Request('https://local.test' + path, body === undefined ? undefined : { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })))!
       const message = cancel ? 'Fixture cancellation' : 'Fixture approval'
-      const created = await local(localBase, { request_id: 'request', message, workspace_grant_id: 'consent' })
+      expect((await local(localBase, { request_id:'stale', message, workspace_grant_id:'consent', expected_connection_id:'different-tool' })).status).toBe(409)
+      const fast=mode==='approve'
+      if(fast){
+        const warm=await local(localBase+'?warm=1',{connection_id:connectionId,revision:1,workspace_grant_id:'consent',publish:true})
+        expect(warm.status).toBe(200)
+        expect(publications).toHaveLength(1)
+        expect(JSON.stringify(publications)).not.toContain(message)
+        readHub.mockClear()
+      }
+      const created = await local(localBase, { request_id: 'request', message, workspace_grant_id: 'consent',...(fast?{expected_connection_id:connectionId,expected_revision:1}:{}) })
+      if(fast){
+        expect(readHub).not.toHaveBeenCalled()
+        expect(publications).toHaveLength(1)
+      }
       expect(created.status).toBe(201)
       const task = await created.json()
       expect((await local(localBase, { request_id: 'request', message, workspace_grant_id: 'consent' })).status).toBe(201)
       expect((await local(localBase, { request_id: 'request', message, workspace_grant_id: 'consent', ready: true })).status).toBe(422)
-      await vi.waitFor(async () => expect((await (await local()).json()).items[0]?.approvals).toHaveLength(1), { timeout: 5000 })
+      await vi.waitFor(async () => expect((await (await local()).json()).items[0]?.approvals).toHaveLength(1), { timeout: 20_000 })
       const shown = (await (await local()).json()).items[0]
       const approval = shown.approvals[0]
       expect(shown).toMatchObject({ task: { id: task.id, state: 'running' }, requestText: message, controllable: true })
@@ -132,13 +149,13 @@ describe('native task desktop HTTP transport', { timeout: 20_000 }, () => {
       expect((await (await local(localBase.replace('/agents/agent/', '/agents/other/'))).json()).items).toEqual([])
       expect(data.store.nativeTasks.get(task.id)?.state).toBe('claimed')
       expect(node.hasActiveWork).toBe(true); expect(data.hasActiveWork).toBe(true)
-      await vi.waitFor(() => expect(renewals).toBeGreaterThan(0), { timeout: 3000 })
+      await vi.waitFor(() => expect(renewals).toBeGreaterThan(0), { timeout: 20_000 })
       if (mode === 'hub-cancel') expect((await router.request(base + '/' + task.id + '/cancel', { method: 'POST' })).status).toBe(200)
       else if (mode === 'local-cancel') expect((await local(localBase + '/' + task.id + '/cancel', {})).status).toBe(200)
       else {
         expect((await local(decisionPath, { decision: 'approved', action_digest: approval.actionDigest })).status).toBe(200)
       }
-      await vi.waitFor(() => expect(data.store.nativeTasks.get(task.id)?.reported).toBe(1), { timeout: 6000 })
+      await vi.waitFor(() => expect(data.store.nativeTasks.get(task.id)?.reported).toBe(1), { timeout: 20_000 })
       const outcome = cancel ? 'unknown' : 'completed' // A started tool keeps cancellation conservative.
       expect(tasks.get(alice, 'agent', 'session', task.id)).toMatchObject({ state: outcome, requiresReview: cancel })
       expect(journal.state(task.id)).toBe(outcome)

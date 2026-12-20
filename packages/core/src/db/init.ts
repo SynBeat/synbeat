@@ -52,6 +52,14 @@ export function initDatabase(path?: string): DrizzleDB {
   }
 
   const raw = _rawDb;
+  const connectionDDL = raw.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='native_runtime_connections'").get() as {sql:string}
+  if (!connectionDDL.sql.includes("'claude-code'")) raw.transaction(() => {
+    raw.exec(nativeRuntimeConnectionSQL[0].replace('native_runtime_connections', 'native_connections_upgrade'))
+    raw.exec('INSERT INTO native_connections_upgrade SELECT id,organization_id,owner_user_id,node_id,harness_kind,created_at,revoked_at FROM native_runtime_connections')
+    raw.exec('DROP TABLE native_runtime_connections')
+    raw.exec('ALTER TABLE native_connections_upgrade RENAME TO native_runtime_connections')
+    raw.exec(nativeRuntimeConnectionSQL[1])
+  })();
   for (const statement of nativeRuntimeGuardSQL) raw.exec(statement);
   for (const statement of [...nativeRuntimeTaskInvalidationSQL, ...nativeRuntimeTaskGuardSQL]) raw.exec(statement);
   raw.transaction(() => {

@@ -43,13 +43,15 @@ import { emptySubjectSources, loadSubjectSources } from './subjectSources'
 import { SubjectLoadStatus } from './components/SubjectLoadStatus'
 import { AgentConversationWelcome } from './components/AgentConversationWelcome'
 import { OfficialModelSettings } from './components/OfficialModelSettings'
-import { NativeRuntimeSetup } from './components/NativeRuntimeSetup'
-import { AgentRuntimeBinding } from './components/AgentRuntimeBinding'
+import { Plug } from 'lucide-react'
+import { NativeFolderHistory, NativeHandoff, NativeHistoryDialog, useNativeTranscript } from './components/NativeHistoryDialog'
+import { nativeFolderTarget, otherChatRuntime } from './components/nativeFolderTarget'
+import { Connectors, useConnections, runtimeName, toolName, useNativeDirectory, NativeDirectoryDialog } from './components/AgentRuntimeBinding'
 import { ExecutionEnvironmentDialog } from './components/ExecutionEnvironment'
-import { AgentWorkspacePermissions, DevicesSettings, useMobileDevicePresence } from './components/DeviceWorkspaces'
+import { DevicesSettings, useMobileDevicePresence } from './components/DeviceWorkspaces'
 import { isPrivateTaskActive, privateRequestId, PrivateEnvironmentTrigger, PrivateExecutionControl, usePrivateExecutionControl, type Control } from './components/PrivateExecutionControl'
 import { privateTaskProgress, privateTaskTiming } from './privateTaskState'
-import { NativeTaskActivity } from './components/NativeTaskActivity'
+import { useNativeActivity, useNativeWorking } from './components/NativeTaskActivity'
 import { bindingWorkspaceGrantId, conversationTitle, knownModelCapability } from '@synbeat/types'
 import { displayTime } from './displayTime'
 import { lazyFeature } from './components/LazyFeature'
@@ -58,7 +60,7 @@ const WorkGraphEditor = lazyFeature(() => import('./components/WorkflowFeatures'
 import {mergeSteeredTurns} from './mergeSteeredTurns'
 import { useAgentActivity, type AgentActivity } from './useAgentActivity'
 import { useNotificationInbox } from './useNotificationInbox'
-import { discardResponseTail, finishAgentTools, toolResultState, splitAgentTurn, roomJobBlocks, privateTaskBlocks, type AgentBlock } from './agentTurnPresentation'
+import { discardResponseTail, finishAgentTools, toolResultState, splitAgentTurn, roomJobBlocks, nativeTaskBlocks, privateTaskBlocks, type AgentBlock } from './agentTurnPresentation'
 const UsageDashboard = lazyFeature(() => import('./components/UsageDashboard').then(module => module.UsageDashboard), 'UsageDashboard')
 const AgentUsageSummary = lazyFeature(() => import('./components/UsageDashboard').then(module => module.AgentUsageSummary), 'AgentUsageSummary')
 import { RunUsage } from './components/RunUsage'
@@ -152,6 +154,7 @@ export type Subject = {
   recent?: boolean
 }
 type UiMessage = {
+  localTranscript?:boolean
   mentions?:TaskMessage['mentions']
   durationMs?: number
   startedAt?: number
@@ -312,9 +315,15 @@ function RoomPermissionModeSelect({ room, busy, bypassAllowed, cloudModes = fals
   </Popover>
 }
 
-function DirectPermissionModeSelect({ value, bypassAllowed, cloudModes = false, privateModes, cloudSandbox = false, cloudNetwork = false, readOnly = false, busy = false, onChange, onReauthorize }: { value: PermissionMode; bypassAllowed: boolean; cloudModes?: boolean; privateModes?: PrivateLoopPermissionMode[]; cloudSandbox?: boolean; cloudNetwork?: boolean; readOnly?: boolean; busy?: boolean; onChange: (mode: PermissionMode) => void; onReauthorize?: () => void }) {
+function DirectPermissionModeSelect({ value, nativeTool, bypassAllowed, cloudModes = false, privateModes, cloudSandbox = false, cloudNetwork = false, readOnly = false, busy = false, onChange, onReauthorize }: { value: PermissionMode; nativeTool?:'codex'|'claude-code'; bypassAllowed: boolean; cloudModes?: boolean; privateModes?: PrivateLoopPermissionMode[]; cloudSandbox?: boolean; cloudNetwork?: boolean; readOnly?: boolean; busy?: boolean; onChange: (mode: PermissionMode) => void; onReauthorize?: () => void }) {
   const [open,setOpen] = useState(false)
-  const choices = cloudNetwork ? cloudPermissionModes : privateModes ? privateDevicePermissionModes : permissionChoices(cloudModes)
+  const nativeChoices:typeof localPermissionModes = [{
+    value:'request',label:localText('Request approval','请求批准'),
+    hint:nativeTool==='claude-code'?localText('Confirm every workspace tool call. Shell commands are disabled.','每次调用目录工具都需确认，不允许终端命令。'):localText('Ask when Codex requests approval for a command or file change.','Codex 请求执行命令或修改文件时，由你确认。')
+  }]
+  if(nativeTool==='codex')nativeChoices.push({value:'full',label:localText('Allow within scope','授权范围内放行'),tone:'danger',
+    hint:localText('Approve eligible Codex requests in this chat automatically. Folder and sandbox limits still apply.','自动通过本会话内符合权限的 Codex 请求。目录权限和沙箱限制仍然生效。')})
+  const choices = nativeTool ? nativeChoices : cloudNetwork ? cloudPermissionModes : privateModes ? privateDevicePermissionModes : permissionChoices(cloudModes)
   const mode = [...choices, ...restrictedPermissionModes, ...cloudPermissionModes].find((item) => item.value === value) || choices[0]
   const scopeHint = readOnly ? localText("This workspace is read-only.", "当前工作空间为只读。") : ''
   return <Popover open={open} onOpenChange={setOpen}>
@@ -335,7 +344,7 @@ function DirectPermissionModeSelect({ value, bypassAllowed, cloudModes = false, 
   </Popover>
 }
 
-function NativePermissionModeSelect({agentId,sessionId,onError}:{agentId:string;sessionId:string;onError:(message:string)=>void}) {
+function NativePermissionModeSelect({agentId,sessionId,onError,readOnly}:{readOnly?:boolean;agentId:string;sessionId:string;onError:(message:string)=>void}) {
   const [mode,setMode]=useState<'request'|'full'>('request'),[busy,setBusy]=useState(true)
   useEffect(()=>{
     const controller=new AbortController()
@@ -343,7 +352,7 @@ function NativePermissionModeSelect({agentId,sessionId,onError}:{agentId:string;
       .catch(error=>{if(!controller.signal.aborted)onError(errorText(error))})
     return()=>controller.abort()
   },[agentId,sessionId])
-  return <DirectPermissionModeSelect value={mode} privateModes={['request','full']} bypassAllowed={false} busy={busy} onChange={value=>{
+  return <DirectPermissionModeSelect value={mode} nativeTool="codex" readOnly={readOnly} bypassAllowed={false} busy={busy} onChange={value=>{
     if(value!=='request'&&value!=='full')return
     setBusy(true)
     void api.setLocalNativePermission(agentId,sessionId,value).then(result=>setMode(result.mode)).catch(error=>onError(errorText(error))).finally(()=>setBusy(false))
@@ -491,8 +500,9 @@ function MessageActions({
   </Popover>
 }
 
-function SessionRow({ session, current, busy, onOpen, onRename, onDelete }: {
+function SessionRow({ session, current, busy, readOnly, onOpen, onRename, onDelete }: {
   session: AgentSession
+  readOnly?: boolean
   current: boolean
   busy: boolean
   onOpen: () => void
@@ -540,7 +550,8 @@ function SessionRow({ session, current, busy, onOpen, onRename, onDelete }: {
       <b className="truncate text-xs font-[570]">{session.title || tr('untitled')}</b>
     </button>
     <span className="flex shrink-0 items-center gap-1">
-      <small className="text-[10px] text-muted-foreground">{displayTime(session.created_at)}</small>
+      {readOnly?<small data-testid="history-readonly" title={displayTime(session.created_at)} className="rounded bg-secondary px-1.5 py-0.5 text-[10px] text-muted-foreground">{localText('Read-only','只读')}</small>
+        :<small className="text-[10px] text-muted-foreground">{displayTime(session.created_at)}</small>}
       {!busy && <>
         <button type="button" aria-label={`${tr('rename')} ${session.title || tr('untitled')}`} title={tr('rename')} className="grid size-6 cursor-pointer place-items-center rounded-md text-muted-foreground opacity-100 transition-opacity hover:bg-accent hover:text-foreground [@media(pointer:coarse)]:size-11 [&_svg]:size-3.5" onClick={startRename}><Pencil /></button>
         <button type="button" aria-label={`${tr('delete')} ${session.title || tr('untitled')}`} title={tr('delete')} className="grid size-6 cursor-pointer place-items-center rounded-md text-muted-foreground opacity-100 transition-opacity hover:bg-destructive/10 hover:text-destructive [@media(pointer:coarse)]:size-11 [&_svg]:size-3.5" onClick={() => setMode('delete')}><Trash2 /></button>
@@ -902,7 +913,7 @@ function AgentPending({ progress, startedAt }: {progress?:AgentProgress;startedA
 
 function AgentMessageBody({ message, autoExpand, mentionNames }: { mentionNames?:string[]; message: UiMessage; onRetry: (message: UiMessage) => void; autoExpand?: boolean }) {
   const tr = useMessages()
-  if (!message.blocks) return <>{message.text ? <div className={message.mine ? userBubbleClass : message.markdown ? 'min-w-0 max-w-full [overflow-wrap:anywhere] text-[13px] leading-[1.65] text-foreground' : 'chat-bubble min-w-0 max-w-full [overflow-wrap:anywhere] rounded-[12px] rounded-tl-[4px] border border-border bg-card px-3 py-[9px] text-[13px] leading-[1.65] text-foreground shadow-panel'}>{message.markdown ? <ChatMarkdown compact>{message.text}</ChatMarkdown> : <RichText text={message.text} names={mentionNames} entities={message.mentions} />}</div> : null}</>
+  if (!message.blocks) return <>{message.text ? <div className={message.mine ? userBubbleClass : message.markdown ? 'min-w-0 max-w-full [overflow-wrap:anywhere] text-[13px] leading-[1.65] text-foreground' : 'chat-bubble min-w-0 max-w-full [overflow-wrap:anywhere] rounded-[12px] rounded-tl-[4px] border border-border bg-card px-3 py-[9px] text-[13px] leading-[1.65] text-foreground shadow-panel'}>{message.markdown ? <ChatMarkdown compact localOnly={message.localTranscript}>{message.text}</ChatMarkdown> : <RichText text={message.text} names={mentionNames} entities={message.mentions} />}</div> : null}</>
   // Keep earlier text and tools in one disclosure, leaving one answer visible.
   const turn = splitAgentTurn(message.blocks, { finalText: message.finalText, running: message.running })
   return <div className="flex w-full min-w-0 max-w-full flex-col gap-2">
@@ -1554,28 +1565,29 @@ function AgentRoomAssetsDialog({ roomId, agent, joined, initialSkills, initialMe
   </Dialog>
 }
 
-function AgentDrawer({ executionControl, onOpenEnvironment, onOpenUsage, onReferenceFile, subject, detail, workspace, tab, setTab, onClose, onChanged, filesRevision = 0 }: { executionControl:Control; onOpenEnvironment?:()=>void; onOpenUsage: () => void; onReferenceFile: (file: ConversationFileReference) => void; subject: Subject; detail: DetailState; workspace: Workspace | undefined; tab: string; setTab: (tab: string) => void; onClose: () => void; onChanged: () => void; filesRevision?: number }) {
+function AgentDrawer({ directory, restoringDirectory, executionControl, onOpenEnvironment, onOpenUsage, onReferenceFile, subject, detail, workspace, tab, setTab, onClose, onChanged, filesRevision = 0 }: { directory?:ReturnType<typeof useNativeDirectory>['grant']; restoringDirectory?:boolean; executionControl:Control; onOpenEnvironment?:()=>void; onOpenUsage: () => void; onReferenceFile: (file: ConversationFileReference) => void; subject: Subject; detail: DetailState; workspace: Workspace | undefined; tab: string; setTab: (tab: string) => void; onClose: () => void; onChanged: () => void; filesRevision?: number }) {
   const tr = useMessages()
   const loading = detail.loading || detail.subjectId !== subject.id
   const binding = executionControl.view?.binding
   const executionWorkspace = executionControl.executionWorkspace
   const deviceWorkspace = binding?.enabled && binding.execution_target !== 'cloud_sandbox' ? binding : undefined
   const webDeviceSession = !window.synbeatDesktop && detail.activeSession?.execution_kind === 'hub-device'
-  const fileGrant = executionControl.view?.device_workspaces?.find(grant => grant.id === bindingWorkspaceGrantId(deviceWorkspace))
+  const native = Boolean(subject.agent?.nativeRuntimeConnectionId)
+  const fileGrant = native ? directory : executionControl.view?.device_workspaces?.find(grant => grant.id === bindingWorkspaceGrantId(deviceWorkspace))
   const remoteFileWorkspace = fileGrant?.file_access ? `device-files:${fileGrant.id}` : undefined
-  const workspaceId = executionWorkspace?.id || remoteFileWorkspace || (executionControl.hubManaged || webDeviceSession ? undefined
+  const workspaceId = native ? (directory?.workspace_id.match(/^local-(space|agent):/)?directory.workspace_id:remoteFileWorkspace) : executionWorkspace?.id || remoteFileWorkspace || (executionControl.hubManaged || webDeviceSession ? undefined
     : detail.activeSession?.workspace_id || detail.workspaceId || workspace?.id)
   const localWorkspace = Boolean(window.synbeatDesktop && workspaceId && /^local-(agent|space):/.test(workspaceId))
   return <aside data-testid="conversation-sidebar" className="conversation-sidebar flex min-h-0 w-[560px] shrink-0 flex-col border-l border-border bg-card shadow-[-12px_0_34px_-28px_rgb(15_23_42/0.35)] max-[1180px]:absolute max-[1180px]:top-0 max-[1180px]:right-0 max-[1180px]:bottom-0 max-[1180px]:z-[8] max-[1180px]:shadow-[-18px_0_48px_-20px_rgb(15_23_42/0.36)]">
-    <div className="flex h-[48px] shrink-0 items-center justify-between gap-2 border-b border-border px-3"><PrivateEnvironmentTrigger control={executionControl} loading={loading} onOpen={onOpenEnvironment} /><button type="button" className="grid size-8 shrink-0 place-items-center rounded-lg text-muted-foreground hover:bg-secondary/70 [&_svg]:size-4" onClick={onClose} data-close-details aria-label={tr('uiCloseDetails')}><X /></button></div>
+    <div className="flex h-[48px] shrink-0 items-center justify-between gap-2 border-b border-border px-3"><PrivateEnvironmentTrigger control={executionControl} loading={loading} native={native?{restoring:restoringDirectory,name:directory?.workspace_name,title:directory?.location||directory?.workspace_name}:undefined} onOpen={onOpenEnvironment} /><button type="button" className="grid size-8 shrink-0 place-items-center rounded-lg text-muted-foreground hover:bg-secondary/70 [&_svg]:size-4" onClick={onClose} data-close-details aria-label={tr('uiCloseDetails')}><X /></button></div>
     <SidePanelWorkspace renderBuiltin={activeTab => <div className="min-h-0 flex-1 overflow-y-auto p-3.5">
 
       {loading && <div className="flex min-h-[180px] items-center justify-center gap-2 text-xs text-muted-foreground"><LoaderCircle className="size-4 animate-spin" />{tr('uiLoadingAgentDrawer')}</div>}
-      {!loading && activeTab === 'files' && workspaceId && <WorkspaceFilesTab locationLabel={workspaceId.startsWith('device-files:') ? `${fileGrant?.device_name} · ${fileGrant?.workspace_name} · ${fileGrant?.read_only ? tr('uiReadOnly') : tr('uiReadAndWrite')}` : executionWorkspace?.name || binding?.workspace_name || workspace?.name} workspaceId={workspaceId} readOnly={workspaceId.startsWith('device-files:') ? fileGrant?.read_only !== false : undefined} sessionId={detail.activeSession?.id} title={tr('uiFiles')} onChanged={onChanged} revision={filesRevision} onReferenceFile={workspaceId.startsWith('device-files:') ? undefined : onReferenceFile} />}
-      {!loading && activeTab === 'files' && !remoteFileWorkspace && detail.activeSession?.device_files_available === false && <p className="mb-2 text-xs text-muted-foreground">{tr('uiThisIsTheLocalWorkspaceFilesOn')}</p>}
-      {!loading && activeTab === 'files' && !workspaceId && (executionControl.hubManaged || webDeviceSession) && <p className="text-xs text-muted-foreground">{deviceWorkspace ? `${tr('uiFilesAreOn')}${deviceWorkspace.device_name}${tr('uiOnThatComputerOpenAgentDetailsExecution')}` : webDeviceSession ? tr('uiOpenTheAppOnTheExecutionDevice') : tr('uiChooseAnExecutionEnvironmentFirst')}</p>}
+      {!loading && activeTab === 'files' && workspaceId && <WorkspaceFilesTab key={workspaceId} locationLabel={native ? directory?.workspace_name : workspaceId.startsWith('device-files:') ? `${fileGrant?.device_name} · ${fileGrant?.workspace_name} · ${fileGrant?.read_only ? tr('uiReadOnly') : tr('uiReadAndWrite')}` : executionWorkspace?.name || binding?.workspace_name || workspace?.name} workspaceId={workspaceId} readOnly={native ? directory?.read_only : workspaceId.startsWith('device-files:') ? fileGrant?.read_only !== false : undefined} sessionId={native && localWorkspace ? undefined : detail.activeSession?.id} title={tr('uiFiles')} onChanged={onChanged} revision={filesRevision} onReferenceFile={native || workspaceId.startsWith('device-files:') ? undefined : onReferenceFile} />}
+      {!loading && activeTab === 'files' && !native && !remoteFileWorkspace && detail.activeSession?.device_files_available === false && <p className="mb-2 text-xs text-muted-foreground">{tr('uiThisIsTheLocalWorkspaceFilesOn')}</p>}
+      {!loading && activeTab === 'files' && !workspaceId && !restoringDirectory && (native || executionControl.hubManaged || webDeviceSession) && <p className="text-xs text-muted-foreground">{native ? (window.synbeatDesktop?directory?.workspace_id.startsWith('native-project:')?localText('Only the connected tool can access this project. To browse files here, authorize the folder in Connectors.','此项目仅供当前工具使用。如需浏览文件，请在连接器中单独授权目录。'):localText("Choose a folder above.","请在上方选择工作目录。"):tr("uiOpenTheAppOnTheExecutionDevice")) : deviceWorkspace ? `${tr('uiFilesAreOn')}${deviceWorkspace.device_name}${tr('uiOnThatComputerOpenAgentDetailsExecution')}` : webDeviceSession ? tr('uiOpenTheAppOnTheExecutionDevice') : tr('uiChooseAnExecutionEnvironmentFirst')}</p>}
       {!loading && activeTab === 'details' && subject.agent && (() => {
-        const activeModel = executionControl.view?.cloud_config?.model || subject.agent.llmModel || tr('uiDefaultModel')
+        const activeModel = subject.agent.nativeRuntimeConnectionId ? runtimeName(subject.agent) : executionControl.view?.cloud_config?.model || subject.agent.llmModel || tr('uiDefaultModel')
         const overridden = Boolean(executionControl.view?.cloud_config_overridden)
         const agentModel = executionControl.view?.agent_model?.model || subject.agent.llmModel || ''
         const differs = overridden && (executionControl.view?.cloud_config?.provider_id !== (executionControl.view?.agent_model?.provider_id ?? subject.agent.llmProvider) || executionControl.view?.cloud_config?.model !== agentModel)
@@ -1594,8 +1606,8 @@ function AgentDrawer({ executionControl, onOpenEnvironment, onOpenUsage, onRefer
               </div>}
             </div>
           </div>
-          <AgentUsageSummary agent={subject.agent} onOpen={onOpenUsage} />
-          <AgentAssets key={subject.agent.id} agentId={subject.agent.id} onChanged={onChanged} />
+          {!subject.agent.nativeRuntimeConnectionId && <AgentUsageSummary agent={subject.agent} onOpen={onOpenUsage} />}
+          {!subject.agent.nativeRuntimeConnectionId && <AgentAssets key={subject.agent.id} agentId={subject.agent.id} onChanged={onChanged} />}
           {workspaceId && !workspaceId.startsWith('device-files:') && (localWorkspace ? <DeferredDetails key={workspaceId} summary={tr('uiWorkspaceCapabilitiesAndMemory')}><LocalWorkspaceMemory workspaceId={workspaceId} onChanged={onChanged} /></DeferredDetails> : <DeferredDetails className="rounded-xl border border-border px-3 py-2" summary={tr('uiWorkspaceCapabilitiesAndMemory')}><div className="pt-2"><CapabilitiesTab key={workspaceId} workspaceId={workspaceId} title={tr('uiWorkspaceCapabilities')} agents={[subject]} onChanged={onChanged} /></div></DeferredDetails>)}
         </div>
       })()}
@@ -1907,7 +1919,7 @@ function agentHistory(messages: AgentMessage[], subject: Subject, username: stri
 }
 
 function agentSubtitle(agent: Agent) {
-  if (agent.nativeRuntimeConnectionId) return localText("Native model · Local Codex", "原生模型 · 本机 Codex")
+  if (agent.nativeRuntimeConnectionId) return runtimeName(agent) + localText(' · Connected tool',' · 本机原生')
   const harness = runtimeCatalogEntry(agent.harnessKind)?.name || agent.harnessKind
   return [agent.llmModel, harness].filter(Boolean).join(' · ') || localText("Ready to chat", "可以开始对话")
 }
@@ -1922,7 +1934,7 @@ function agentSystemPrompt(agent: Agent): string {
   return typeof value === 'string' ? value : ''
 }
 
-function AgentCenter({ agents, username, postgresHub, focusPermissions, onChat, onChanged, onOpenTeam, embedded = false, requestedSelectionId, createRequest, onCreated, onCancelCreate }: { agents: Agent[]; username?: string; postgresHub?:boolean; focusPermissions?: boolean; onChat: (agent: Agent) => void; onChanged: () => Promise<void>; onOpenTeam: (room: Room) => void; embedded?: boolean; requestedSelectionId?: string; createRequest?: number; onCreated?: (id: string) => void; onCancelCreate?: () => void }) {
+function AgentCenter({ agents, username, postgresHub, onChat, onChanged, onOpenTeam, embedded = false, requestedSelectionId, createRequest, onCreated, onCancelCreate }: { agents: Agent[]; username?: string; postgresHub?:boolean; onChat: (agent: Agent) => void; onChanged: () => Promise<void>; onOpenTeam: (room: Room) => void; embedded?: boolean; requestedSelectionId?: string; createRequest?: number; onCreated?: (id: string) => void; onCancelCreate?: () => void }) {
   const tr = useMessages()
   const teamCreationRef = useRef<AgentTeamsHandle>(null)
   const [createMenuOpen, setCreateMenuOpen] = useState(false)
@@ -1930,6 +1942,9 @@ function AgentCenter({ agents, username, postgresHub, focusPermissions, onChat, 
   const [selectedId, setSelectedId] = useState('')
   const [mode, setMode] = useState<'view' | 'edit' | 'create'>('view')
   const [providers, setProviders] = useState<LlmProvider[]>([])
+  const connections = useConnections()
+  const [nativeId,setNativeId] = useState('')
+  const [originalRuntime,setOriginalRuntime] = useState({id:'',revision:0})
   const [form, setForm] = useState({ name: '', harnessKind: 'pi', llmProvider: '', llmModel: '', reasoningEffort: 'off', systemPrompt: '', avatarDataUrl: null as string | null })
   const [saving, setSaving] = useState(false)
   const [removing, setRemoving] = useState<Agent | null>(null)
@@ -1944,7 +1959,7 @@ function AgentCenter({ agents, username, postgresHub, focusPermissions, onChat, 
     api.rooms().then((result) => setRooms(result.items || [])).catch(() => undefined)
   }, [])
   const needle = query.trim().toLowerCase()
-  const filtered = agents.filter((agent) => !needle || `${agent.name} ${agent.harnessKind || ''} ${agent.llmModel || ''}`.toLowerCase().includes(needle))
+  const filtered = agents.filter((agent) => !needle || `${agent.name} ${runtimeName(agent)} ${agent.nativeRuntimeConnectionId?'':agent.llmModel || ''}`.toLowerCase().includes(needle))
   const selectedRow = agents.find((agent) => agent.id === selectedId) || null
   const [agentDetails, setAgentDetails] = useState<Record<string, { source: Agent; value: Agent }>>({})
   const agentDetail = selectedRow && agentDetails[selectedRow.id]
@@ -1967,12 +1982,18 @@ function AgentCenter({ agents, username, postgresHub, focusPermissions, onChat, 
   const startEdit = (agent: Agent) => {
     if (saving) return
     setSelectedId(agent.id)
+    setNativeId(agent.nativeRuntimeConnectionId || '')
+    setOriginalRuntime({id:agent.nativeRuntimeConnectionId || '',revision:agent.nativeRuntimeRevision || 0})
+    connections.refresh()
     setForm({ name: agent.name, harnessKind: agent.harnessKind || 'pi', llmProvider: agent.llmProvider || '', llmModel: agent.llmModel || '', reasoningEffort: String(agentHarnessConfig(agent).reasoningEffort || 'off'), systemPrompt: agentSystemPrompt(agent), avatarDataUrl: agent.avatarDataUrl || null })
     setMode('edit')
   }
   const startCreate = () => {
     if (saving) return
     const fallback = providers.find((provider) => provider.enabled && !provider.shared && selectableProviderModels(provider).length > 0)
+    setNativeId('')
+    setOriginalRuntime({id:'',revision:0})
+    connections.refresh()
     setForm({ name: '', harnessKind: 'pi', llmProvider: fallback?.id || '', llmModel: defaultModelForProvider(fallback), reasoningEffort: 'off', systemPrompt: '', avatarDataUrl: null })
     setMode('create')
   }
@@ -1984,19 +2005,39 @@ function AgentCenter({ agents, username, postgresHub, focusPermissions, onChat, 
     const prompt = form.systemPrompt.trim()
     if (prompt) config.systemPrompt = prompt
     else delete config.systemPrompt
-    if (form.harnessKind === 'pi') {
+    if (!nativeId && form.harnessKind === 'pi') {
       if (showReasoning && form.reasoningEffort !== 'off' && (!glmReasoning || ['low','high','max'].includes(form.reasoningEffort))) config.reasoningEffort = form.reasoningEffort
       else if (showReasoning || selected?.llmProvider !== form.llmProvider || selected?.llmModel !== form.llmModel) delete config.reasoningEffort
-    } else if (selected?.harnessKind === 'pi') delete config.reasoningEffort
+    } else if (!nativeId && selected?.harnessKind === 'pi') delete config.reasoningEffort
     try {
       let createdId = ''
-      if (mode === 'create') {
-        const created = await api.createAgent({ name: form.name.trim(), harness_kind: form.harnessKind, harness_config: config, llm_provider: form.llmProvider, llm_model: form.llmModel.trim(), avatar_data_url: form.avatarDataUrl })
-        setSelectedId(created.id)
-        createdId = created.id
-      } else if (selected) {
-        await api.updateAgent(selected.id, { expected_revision: selected.revision, name: form.name.trim(), harness_kind: form.harnessKind, harness_config: config, llm_provider: form.llmProvider, llm_model: form.llmModel.trim(), avatar_data_url: form.avatarDataUrl })
+      const identity = { name:form.name.trim(), avatar_data_url:form.avatarDataUrl }
+      const managed = {harness_kind:form.harnessKind,harness_config:config,llm_provider:form.llmProvider,llm_model:form.llmModel.trim()}
+      const changed = nativeId !== originalRuntime.id
+      const id = mode==='edit' ? selected?.id : undefined
+      if(mode==='edit'&&!id)return
+      const binding = {connection_id:nativeId||null,expected_revision:originalRuntime.revision}
+      const fields = {...identity,...(nativeId?{}:managed)}
+      if(postgresHub && (nativeId || changed)) {
+        const body={...fields,...(id?{expected_revision:selected?.revision}:{}),runtime_binding:binding}
+        const saved=id&&window.synbeatDesktop?await api.updateAgent(id,body):await api.saveHubRuntime(id,body)
+        if(!id)createdId=saved.id
+      } else {
+        const observed = changed && id ? await api.agentRuntimeBinding(id) : null
+        if(observed && (observed.access?.connectionId||'')!==originalRuntime.id) throw Error(localText('Runtime changed. Reopen the editor.','运行方式已变化，请重新打开编辑页。'))
+        if(id) await api.updateAgent(id,{...fields,expected_revision:selected?.revision})
+        else createdId=(await api.createAgent(fields)).id
+        if(changed){
+          try {await api.setAgentRuntimeBinding(id||createdId,nativeId||null,observed?.revision||0)}
+          catch(reason){
+            await onChanged()
+            if(createdId){setSelectedId(createdId);onCreated?.(createdId)}
+            setMode('view')
+            throw Error(localText('Profile saved, but runtime unchanged. ','资料已保存，运行方式未切换。')+errorText(reason))
+          }
+        }
       }
+      if(createdId)setSelectedId(createdId)
       await onChanged()
       if (createdId) onCreated?.(createdId)
       setMode('view')
@@ -2020,7 +2061,7 @@ function AgentCenter({ agents, username, postgresHub, focusPermissions, onChat, 
     && knownModelCapability(form.llmModel).thinkingRequired && /^glm-5\.3$/i.test(form.llmModel)
   const showReasoning = glmReasoning || (form.harnessKind === 'pi' && formProvider?.kind === 'deepseek')
   const providerModels = selectableProviderModels(formProvider)
-  const staleOfficialEdit = isUnregisteredOfficialModel(formProvider, form.llmModel)
+  const staleOfficialEdit = !nativeId && isUnregisteredOfficialModel(formProvider, form.llmModel)
   const modelOptions = form.llmModel && !providerModels.includes(form.llmModel) ? [form.llmModel, ...providerModels] : providerModels
   const selectedProviderObj = selected ? providers.find((provider) => provider.id === selected.llmProvider) : undefined
   const staleOfficialView = Boolean(selected && !selected.nativeRuntimeConnectionId && isUnregisteredOfficialModel(selectedProviderObj, selected.llmModel))
@@ -2055,7 +2096,7 @@ function AgentCenter({ agents, username, postgresHub, focusPermissions, onChat, 
           ? (mode === 'edit' ? (form.name.trim() || selected.name) : selected.name)
           : (mode === 'create' ? tr('uiNewAgent') : tr('uiAgent'))}
         subtitle={selected && mode !== 'create'
-          ? (mode === 'edit' ? tr('uiEditingProfileAndModelSettings') : `${tr('uiAgentAgentCenter')}${selected.harnessKind || 'Agent'}`)
+          ? (mode === 'edit' ? tr('uiEditingProfileAndModelSettings') : `${tr('uiAgentAgentCenter')}${runtimeName(selected) || 'Agent'}`)
           : (mode === 'create' ? tr('uiEnterANameAndRoleYouCan') : tr('uiSelectAnAgentOnTheLeft'))}
         actions={<>
           {mode === 'view' && selected && <>
@@ -2105,14 +2146,19 @@ function AgentCenter({ agents, username, postgresHub, focusPermissions, onChat, 
               <Section title={tr('uiProfile')}>
                 {mode === 'view' && selected ? (
                   <InsetGroup as="dl">
-                    <PropertyRow label={tr('uiRuntime')} value={selected.nativeRuntimeConnectionId ? tr('uiLocalCodex') : runtimeCatalogEntry(selected.harnessKind)?.name || selected.harnessKind} />
-                    <PropertyRow label={selected.nativeRuntimeConnectionId ? tr('uiSavedManagedProvider') : tr('uiModelProvider')} value={providerName(selected.llmProvider) || tr('uiUnassigned')} />
-                    <PropertyRow label={selected.nativeRuntimeConnectionId ? tr('uiSavedManagedModel') : tr('uiModel')} value={selected.llmModel || tr('uiDefaultModel')} />
+                    <PropertyRow label={tr('uiRuntime')} value={selected.nativeRuntimeConnectionId ? runtimeName(selected) : runtimeCatalogEntry(selected.harnessKind)?.name || selected.harnessKind} />
+                    {selected.nativeRuntimeConnectionId ? <>
+                      <PropertyRow label={localText('Computer','运行设备')} value={connections.items.find(row=>row.id===selected.nativeRuntimeConnectionId)?.host.name || localText('Check Connectors','请检查连接器')} />
+                      <PropertyRow label={tr('uiModel')} value={localText('Uses the tool’s account and settings','跟随原生工具的账号和设置')} />
+                    </> : <>
+                      <PropertyRow label={tr('uiModelProvider')} value={providerName(selected.llmProvider) || tr('uiUnassigned')} />
+                      <PropertyRow label={tr('uiModel')} value={selected.llmModel || tr('uiDefaultModel')} />
+                    </>}
                     {!selected.nativeRuntimeConnectionId && (
                       <PropertyRow label={tr('uiThinkingMode')} value={selected.harnessKind === 'pi' && selectedProviderObj?.kind !== 'anthropic' && /^glm-5\.3$/i.test(selected.llmModel || '') ? ({low:tr('uiFast'),high:tr('uiDeep'),max:tr('uiMaximum')} as Record<string,string>)[String(agentHarnessConfig(selected).reasoningEffort)] || tr('uiModelDefault') : selected.harnessKind === 'pi' && selectedProviderObj?.kind === 'deepseek' ? (agentHarnessConfig(selected).reasoningEffort && agentHarnessConfig(selected).reasoningEffort !== 'off' ? tr('uiOnAgentCenter') : tr('uiOffAgentCenter')) : tr('uiSetByTheRuntimeOrModel')} />
                     )}
                     {selected.createdAt && <PropertyRow label={tr('uiCreated')} value={new Date(selected.createdAt).toLocaleDateString(currentLanguage())} />}
-                    <PropertyRow label={tr('uiSystemPrompt')} multiline value={<div className="max-h-[240px] overflow-y-auto whitespace-pre-wrap">{agentSystemPrompt(selected).trim() ? agentSystemPrompt(selected) : tr('uiUsingTheDefaultSystemPrompt')}</div>} />
+                    {!selected.nativeRuntimeConnectionId && <PropertyRow label={tr('uiSystemPrompt')} multiline value={<div className="max-h-[240px] overflow-y-auto whitespace-pre-wrap">{agentSystemPrompt(selected).trim() ? agentSystemPrompt(selected) : tr('uiUsingTheDefaultSystemPrompt')}</div>} />}
                   </InsetGroup>
                 ) : (
                   <InsetGroup>
@@ -2124,22 +2170,31 @@ function AgentCenter({ agents, username, postgresHub, focusPermissions, onChat, 
                         <Label htmlFor="agent-name">{tr('uiName')}</Label>
                         <Input id="agent-name" autoFocus value={form.name} onChange={(event) => setForm((current) => ({ ...current, name: event.target.value }))} placeholder={tr('uiExampleResearchAssistant')} />
                       </div>
-                      <div className="flex flex-col gap-1.5">
+                      {!nativeId && <div className="flex flex-col gap-1.5">
                         <Label htmlFor="agent-system-prompt">{tr('uiSystemPrompt')}</Label>
                         <Textarea id="agent-system-prompt" className="min-h-[152px] leading-relaxed" rows={6} value={form.systemPrompt} onChange={(event) => setForm((current) => ({ ...current, systemPrompt: event.target.value }))} placeholder={tr('uiDescribeTheAgentSRoleDutiesOutput')} />
                         <p className="m-0 text-xs text-muted-foreground">{tr('uiLeaveBlankToUseTheDefaultPrompt')}</p>
-                      </div>
+                      </div>}
                     </div>
                     <div className="space-y-4 px-4 py-4">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <span className="text-xs font-medium text-foreground/90">{tr('uiManagedModelAndRuntimeSettings')}</span>
-                        <span className="text-xs text-muted-foreground">{tr('uiCurrentModel')}{form.llmModel || tr('uiPlatformDefaults')}</span>
-                      </div>
+
                       <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
                         <div className="flex flex-col gap-1.5">
                           <Label htmlFor="agent-harness">{tr('uiRuntime')}</Label>
-                          <NativeSelect id="agent-harness" className="w-full" value={form.harnessKind} onChange={(event) => setForm((current) => ({ ...current, harnessKind: event.target.value }))}>{BUILTIN_RUNTIME_CATALOG.map((runtime) => <option key={runtime.id} value={runtime.id}>{runtime.name}</option>)}</NativeSelect>
+                          <NativeSelect id="agent-harness" className="w-full" value={nativeId?'native:'+nativeId:form.harnessKind} onChange={event=>{
+                            const value=event.target.value
+                            setNativeId(value.startsWith('native:')?value.slice(7):'')
+                            if(!value.startsWith('native:'))setForm(current=>({...current,harnessKind:value}))
+                          }}>
+                            <optgroup label={localText('SynBeat managed','SynBeat 托管')}>{BUILTIN_RUNTIME_CATALOG.map(runtime=><option key={runtime.id} value={runtime.id}>{runtime.name}</option>)}</optgroup>
+                            <optgroup label={localText('Connected tools','本机原生')}>
+                              {nativeId&&!connections.items.some(row=>row.id===nativeId)&&<option disabled value={'native:'+nativeId}>{toolName(selected?.nativeHarness)} · {localText('Unavailable','不可用')}</option>}
+                              {connections.items.filter(row=>!row.revokedAt||row.id===nativeId).map(row=><option key={row.id} disabled={!!row.revokedAt||!row.host.online} value={'native:'+row.id}>{toolName(row.harnessKind)} · {row.host.name}{row.revokedAt?localText(' (disconnected)','（已断开）'):!row.host.online?localText(' (offline)','（离线）'):''}</option>)}
+                            </optgroup>
+                          </NativeSelect>
+                          <p className="text-xs text-muted-foreground">{connections.error || localText('Add Codex or Claude Code in Connectors.','在「连接器」中添加 Codex 或 Claude Code。')}</p>
                         </div>
+                        {nativeId ? <p className="self-center text-xs text-muted-foreground">{localText('Model, reasoning and billing follow the connected tool. Private chats only.','模型、思考模式和计费跟随原生工具。仅支持本人私聊。')}</p> : <>
                         <div className="flex flex-col gap-1.5">
                           <Label htmlFor="agent-provider">{tr('uiModelProvider')}</Label>
                           <NativeSelect id="agent-provider" className="w-full" value={form.llmProvider} onChange={(event) => { const id = event.target.value; const nextProvider = providers.find((provider) => provider.id === id); const models = selectableProviderModels(nextProvider); setForm((current) => ({ ...current, reasoningEffort: 'off', llmProvider: id, llmModel: current.llmModel && models.includes(current.llmModel) ? current.llmModel : defaultModelForProvider(nextProvider) })) }}><option value="">{tr('uiUnassigned')}</option>{providerOptions.map((provider) => <option key={provider.id} value={provider.id}>{provider.name}{provider.official_pool ? tr('uiPreviewQuota') : ''}</option>)}</NativeSelect>
@@ -2157,7 +2212,9 @@ function AgentCenter({ agents, username, postgresHub, focusPermissions, onChat, 
                             </NativeSelect>
                           </div>
                         )}
+                        </>}
                       </div>
+                      {!nativeId && <>
                       {staleOfficialEdit && (
                         <Alert variant="warning">
                           <AlertIcon variant="warning" />
@@ -2167,7 +2224,8 @@ function AgentCenter({ agents, username, postgresHub, focusPermissions, onChat, 
                       {formProvider?.official_pool && !providerModels.length && (
                         <p className="m-0 text-xs text-destructive">{tr('uiNoRegisteredModelsAreAvailableAskYour')}</p>
                       )}
-                      <p className="m-0 text-xs text-muted-foreground">{formProvider?.official_pool ? tr('uiThisOrganizationPreviewPoolSupportsRegisteredModels') : formProvider?.shared ? tr('uiYourOrganizationProvidesThisServiceRequestsCount') : tr('uiPlatformDefaultsApplyWhenNoProviderOr')}{mode === 'edit' ? tr('uiChangesApplyImmediatelyToConversationsWithoutA') : ''}{form.harnessKind === 'pi' && formProvider?.kind === 'deepseek' ? tr('uiThinkingModeMayTakeLongerReasoningAppears') : ''}</p>
+                      <p className="m-0 text-xs text-muted-foreground">{[formProvider?.official_pool ? tr('uiThisOrganizationPreviewPoolSupportsRegisteredModels') : formProvider?.shared ? tr('uiYourOrganizationProvidesThisServiceRequestsCount') : tr('uiPlatformDefaultsApplyWhenNoProviderOr'), mode === 'edit' ? tr('uiChangesApplyImmediatelyToConversationsWithoutA') : '', form.harnessKind === 'pi' && formProvider?.kind === 'deepseek' ? tr('uiThinkingModeMayTakeLongerReasoningAppears') : ''].filter(Boolean).join(currentLanguage() === 'en' ? ' ' : '')}</p>
+                      </>}
                     </div>
                   </InsetGroup>
                 )}
@@ -2175,8 +2233,6 @@ function AgentCenter({ agents, username, postgresHub, focusPermissions, onChat, 
             )}
             {selected && mode !== 'create' && (
               <div className={cn('space-y-7 transition-opacity', mode === 'edit' && 'pointer-events-none select-none opacity-50')} aria-disabled={mode === 'edit' || undefined}>
-                {selected.createdBy === username && <AgentWorkspacePermissions key={selected.id} agentId={selected.id} focused={focusPermissions} />}
-                {selected.createdBy === username && <AgentRuntimeBinding key={'runtime-' + selected.id} agentId={selected.id} onChanged={onChanged} />}
                 {selected.createdBy === username && <AgentFollowupSettings key={`followups:${selected.id}`} agentId={selected.id} />}
                 <Section
                   title={tr('uiScheduledTasks')}
@@ -2321,7 +2377,7 @@ function CollapsibleGroupHeader({ label, count, expanded, onToggle }: { label: s
   return <button type="button" className="flex min-h-8 w-full cursor-pointer items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-left text-xs font-medium text-muted-foreground transition-colors hover:text-foreground max-[760px]:min-h-11" onClick={onToggle} aria-expanded={expanded}><ChevronDown className={cn('size-3.5 transition-transform', !expanded && '-rotate-90')} /><span>{label}</span><span className="ml-auto tabular-nums">{count}</span></button>
 }
 
-function PeopleCenter({ identity, members, contacts, agents, rooms, onChatMember, onChatAgent, onOpenTeam, onChanged, requestedAction, requestedAgentId, onActionHandled, onCreateRoom, loadStatus }: {
+function PeopleCenter({ identity, members, contacts, agents, rooms, onChatMember, onChatAgent, onOpenTeam, onChanged, requestedAction, onActionHandled, onCreateRoom, loadStatus }: {
   loadStatus?: ReactNode
   identity: Identity
   members: OrganizationMember[]
@@ -2333,7 +2389,6 @@ function PeopleCenter({ identity, members, contacts, agents, rooms, onChatMember
   onOpenTeam: (room: Room) => void
   onChanged: () => Promise<void>
   requestedAction?: 'add-contact' | 'create-agent' | null
-  requestedAgentId?: string
   onCreateRoom: () => void
   onActionHandled?: () => void
 }) {
@@ -2352,17 +2407,11 @@ function PeopleCenter({ identity, members, contacts, agents, rooms, onChatMember
     if (requestedAction === 'add-contact') { setAdding(true); setQuery(''); setCreateRequest(0); onActionHandled?.() }
     if (requestedAction === 'create-agent') { setMobileDetails(true); setAdding(false); setSelection({ kind: 'agent', id: '' }); setCreateRequest(value => value + 1); onActionHandled?.() }
   }, [requestedAction, onActionHandled])
-  useEffect(() => {
-    if (requestedAgentId) {
-      setMobileDetails(true); setAdding(false); setCreateRequest(0)
-      setSelection({ kind: 'agent', id: requestedAgentId })
-    }
-  }, [requestedAgentId])
   const toggleGroup = (group: 'human' | 'agent' | 'teams') => setExpandedGroups((current) => ({ ...current, [group]: !current[group] }))
   const teamCreationRef = useRef<AgentTeamsHandle>(null)
   const needle = query.trim().toLowerCase()
   const shownContacts = contacts.filter((member) => !needle || `${member.username} ${member.email || ''}`.toLowerCase().includes(needle))
-  const shownAgents = agents.filter((agent) => !needle || `${agent.name} ${agent.harnessKind || ''} ${agent.llmModel || ''}`.toLowerCase().includes(needle))
+  const shownAgents = agents.filter((agent) => !needle || `${agent.name} ${runtimeName(agent)} ${agent.nativeRuntimeConnectionId?'':agent.llmModel || ''}`.toLowerCase().includes(needle))
   const shownTeams = rooms.filter((room) => room.status === 'active' && room.conversation_kind === 'agent_team' && (!needle || `${room.name} ${room.description || ''}`.toLowerCase().includes(needle)))
   const contactIds = new Set(contacts.map((member) => member.user_id))
   const candidates = members.filter((member) => member.username !== identity.username && !contactIds.has(member.user_id) && (!needle || `${member.username} ${member.email || ''}`.toLowerCase().includes(needle)))
@@ -2404,7 +2453,7 @@ function PeopleCenter({ identity, members, contacts, agents, rooms, onChatMember
       </div>
     </aside>
     <div className="contact-detail-pane flex min-h-0 min-w-0 flex-1 flex-col bg-detail-canvas"><button type="button" className="hidden min-h-12 shrink-0 items-center gap-2 border-b border-border bg-card px-4 text-sm font-medium max-[760px]:flex" onClick={() => setMobileDetails(false)}><ArrowLeft className="size-4" />{tr('uiBackToContactsPeopleCenter')}</button>
-    {adding ? <section className="flex min-w-0 flex-1 items-center justify-center text-xs text-muted-foreground">{tr('uiSelectAColleagueOnTheLeftTo')}</section> : selectedTeam ? <AgentTeamDetails key={selectedTeam.id} room={selectedTeam} taskBackend={roomTaskBackend(selectedTeam, identity.hub_capabilities)} agents={agents} onChat={() => onOpenTeam(selectedTeam)} onChanged={onChanged} onRemoved={() => setSelection(null)} /> : activeSelection?.kind === 'human' ? <ContactsCenter embedded identity={identity} members={members} contacts={contacts} requestedSelectionId={activeSelection.id} onChanged={onChanged} onRemoved={() => setSelection(null)} onChat={onChatMember} /> : activeSelection?.kind === 'agent' ? <AgentCenter embedded agents={agents} postgresHub={isPostgresHub(identity.hub_capabilities)} username={identity.username} focusPermissions={requestedAgentId === activeSelection.id} requestedSelectionId={activeSelection.id} createRequest={createRequest} onCreated={(id) => { setCreateRequest(0); setSelection({ kind: 'agent', id }) }} onCancelCreate={() => { setCreateRequest(0); setSelection(null) }} onChanged={onChanged} onOpenTeam={onOpenTeam} onChat={onChatAgent} /> : <section className="flex min-w-0 flex-1 items-center justify-center text-xs text-muted-foreground">{tr('uiAddAColleagueOrCreateAnAgent')}</section>}
+    {adding ? <section className="flex min-w-0 flex-1 items-center justify-center text-xs text-muted-foreground">{tr('uiSelectAColleagueOnTheLeftTo')}</section> : selectedTeam ? <AgentTeamDetails key={selectedTeam.id} room={selectedTeam} taskBackend={roomTaskBackend(selectedTeam, identity.hub_capabilities)} agents={agents} onChat={() => onOpenTeam(selectedTeam)} onChanged={onChanged} onRemoved={() => setSelection(null)} /> : activeSelection?.kind === 'human' ? <ContactsCenter embedded identity={identity} members={members} contacts={contacts} requestedSelectionId={activeSelection.id} onChanged={onChanged} onRemoved={() => setSelection(null)} onChat={onChatMember} /> : activeSelection?.kind === 'agent' ? <AgentCenter embedded agents={agents} postgresHub={isPostgresHub(identity.hub_capabilities)} username={identity.username} requestedSelectionId={activeSelection.id} createRequest={createRequest} onCreated={(id) => { setCreateRequest(0); setSelection({ kind: 'agent', id }) }} onCancelCreate={() => { setCreateRequest(0); setSelection(null) }} onChanged={onChanged} onOpenTeam={onOpenTeam} onChat={onChatAgent} /> : <section className="flex min-w-0 flex-1 items-center justify-center text-xs text-muted-foreground">{tr('uiAddAColleagueOrCreateAnAgent')}</section>}
     </div>
   </main>
 }
@@ -3367,6 +3416,7 @@ function TeamApp({ identity, onIdentityChange, onLogout }: { identity: Identity;
   const [assetDialog, setAssetDialog] = useState<{ roomId: string; agent: Agent; joined: boolean; skills: string[]; memory: string[]; defaultAll?: boolean } | null>(null)
   const [pendingGrants, setPendingGrants] = useState<{ roomId: string; agents: Agent[] } | null>(null)
   const [historyOpen, setHistoryOpen] = useState(false)
+  const [historyAgent,setHistoryAgent]=useState('')
   const [mentionsOpen, setMentionsOpen] = useState(false)
   const [drafts, setDrafts] = useState<Record<string, string>>({})
   const [attachmentsBySubject, setAttachmentsBySubject] = useState<Record<string, File[]>>({})
@@ -3425,9 +3475,10 @@ function TeamApp({ identity, onIdentityChange, onLogout }: { identity: Identity;
     return () => { window.removeEventListener('synbeat:join-room', open); window.removeEventListener('hashchange', changed) }
   }, [])
   const [permissionsAgentId, setPermissionsAgentId] = useState<string>()
+  useEffect(()=>{if(shellView!=='connectors')setPermissionsAgentId(undefined)},[shellView])
   const openAgentPermissions = (id: string) => {
     setPermissionsAgentId(id)
-    setShellView('contacts')
+    setShellView('connectors')
   }
   usePhoneNavigation(mobile && !window.synbeatDesktop, navigationAccount, {
     view: shellView, subjectId: activeId, settingsSection: settingsSection || undefined,
@@ -3441,7 +3492,7 @@ function TeamApp({ identity, onIdentityChange, onLogout }: { identity: Identity;
     setSettingsSection(route.settingsSection || null)
     setShellView(route.view); setActiveId(route.subjectId); setMobileListOpen(route.page === 'list')
     setDrawerOpen(route.page === 'details'); setWorkbenchSubjectId(route.page === 'workbench' ? route.subjectId : null)
-    setHistoryOpen(false); setAvatarOpen(false)
+    setHistoryOpen(false); setAvatarOpen(false);setHistoryAgent('')
   })
   const [newRoomOpen, setNewRoomOpen] = useState(false)
   const [contactAction, setContactAction] = useState<'add-contact' | 'create-agent' | null>(null)
@@ -3630,7 +3681,7 @@ function TeamApp({ identity, onIdentityChange, onLogout }: { identity: Identity;
         }))
         const agentSubjects: Subject[] = agentData.items.map((item) => ({
           id: `agent:${item.id}`, kind: 'agent', name: agentNameCounts.get(item.name.toLowerCase())! > 1 ? `${item.name}-${item.harnessKind.toLowerCase()}` : item.name, mentionName: item.name, avatar: avatarText(item.name, true), avatarDataUrl: item.avatarDataUrl, accent: accentFor(item.id),
-          preview: agentSubtitle(item), time: '', unread: 0, meta: (currentLanguage() === 'en' ? `Agent · ${item.harnessKind || 'Agent'}` : `智能体 · ${item.harnessKind || 'Agent'}`), presence: 'online', agent: item,
+          preview: agentSubtitle(item), time: '', unread: 0, meta: (currentLanguage() === 'en' ? `Agent · ${runtimeName(item) || 'Agent'}` : `智能体 · ${runtimeName(item) || 'Agent'}`), presence: 'online', agent: item,
         }))
         const directUnreads = new Map(directUnreadData.items.map((item) => [item.sender_user_id, item.count]))
         const conversations = new Map(conversationData.items.map((item) => [item.peer_user_id, item.latest_message]))
@@ -3828,10 +3879,19 @@ function TeamApp({ identity, onIdentityChange, onLogout }: { identity: Identity;
   const [environmentSessionToOpen,setEnvironmentSessionToOpen]=useState<string|null>(null)
   const pendingHubConversation=useRef(new Map<string,string>())
   const firstHubMessage=useRef<{subjectId:string;sessionId:string;text:string}|null>(null)
-  const privateControl=usePrivateExecutionControl(active?.agent?.id,detail.activeSession,Boolean(identity.hub_capabilities?.private_execution_control),()=>{const current=activeRef.current;if(current?.agent){setWorkspaceFilesRevision(value=>value+1);void loadDetail(current,true)}},active?.agent?`${active.agent.llmProvider||''}:${active.agent.llmModel||''}:${active.agent.revision??''}`:'')
+  const nativeAgent=active?.agent?.nativeRuntimeConnectionId ? active.agent : undefined
+  const nativeWorking=useNativeWorking(JSON.stringify([identity.organization_id,identity.user_id]))
+  const nativeActivity=useNativeActivity(window.synbeatDesktop&&active?.agent&&detail.activeSession?.agent_id===active.agent.id?active.agent.id:'',detail.activeSession?.id||'')
+  const nativeDirectory=useNativeDirectory(nativeAgent,nativeAgent&&detail.activeSession?.agent_id===nativeAgent.id?detail.activeSession.id:undefined,Boolean(draft.trim()))
+  const [nativePending,setNativePending]=useState<{key:string;message:UiMessage;taskId?:string;known:string[]}>()
+  const chatOrigin=activeSessionId?(detail.activeSession?.native_connection_id??nativeActivity.items.at(-1)?.task.connectionId):undefined
+  const otherRuntime=activeSessionId?otherChatRuntime(nativeAgent?.nativeRuntimeConnectionId,chatOrigin,
+    !!detail.activeSession?.has_managed_history||detail.messages.length>0):undefined
+  const privateControl=usePrivateExecutionControl(nativeAgent||otherRuntime?undefined:active?.agent?.id,detail.activeSession,Boolean(identity.hub_capabilities?.private_execution_control),()=>{const current=activeRef.current;if(current?.agent){setWorkspaceFilesRevision(value=>value+1);void loadDetail(current,true)}},active?.agent?`${active.agent.llmProvider||''}:${active.agent.llmModel||''}:${active.agent.revision??''}`:'')
   useEffect(() => {
-    if (environmentSessionToOpen && privateControl.eligible && detail.activeSession?.id === environmentSessionToOpen) {
-      privateControl.setEnvironmentOpen(true)
+    if (environmentSessionToOpen && (privateControl.eligible || nativeAgent) && detail.activeSession?.id === environmentSessionToOpen) {
+      if(nativeAgent)nativeDirectory.setOpen(true)
+      else privateControl.setEnvironmentOpen(true)
       setEnvironmentSessionToOpen(null)
     }
   }, [environmentSessionToOpen, privateControl.eligible, detail.activeSession?.id])
@@ -4477,8 +4537,8 @@ function TeamApp({ identity, onIdentityChange, onLogout }: { identity: Identity;
   }
 
   const hubDeviceFirst=active?.agent?.harnessKind==='dsh'&&identity.hub_capabilities?.hub_device_conversations&&identity.hub_capabilities?.hub_private_conversations&&identity.hub_capabilities?.private_execution_control
-  const unifiedFirst=Boolean(hubDeviceFirst||active?.agent&&preferCloudForNewSession({desktop:Boolean(window.synbeatDesktop),supported:Boolean(identity.hub_capabilities?.remote_tool_execution&&identity.hub_capabilities?.private_execution_control),harness:active.agent.harnessKind,shared:Boolean(identity.hub_capabilities?.shared_private_conversations),hubConversations:identity.hub_capabilities?.hub_private_conversations,hubHarnesses:identity.hub_capabilities?.hub_execution_harnesses,hubOpenCodeConversations:identity.hub_capabilities?.hub_opencode_conversations,hubDshConversations:identity.hub_capabilities?.hub_dsh_conversations}))
-  const createUnifiedSession=async(openEnvironment=false,firstMessage?:string)=>{
+  const unifiedFirst=Boolean(nativeAgent||hubDeviceFirst||active?.agent&&preferCloudForNewSession({desktop:Boolean(window.synbeatDesktop),supported:Boolean(identity.hub_capabilities?.remote_tool_execution&&identity.hub_capabilities?.private_execution_control),harness:active.agent.harnessKind,shared:Boolean(identity.hub_capabilities?.shared_private_conversations),hubConversations:identity.hub_capabilities?.hub_private_conversations,hubHarnesses:identity.hub_capabilities?.hub_execution_harnesses,hubOpenCodeConversations:identity.hub_capabilities?.hub_opencode_conversations,hubDshConversations:identity.hub_capabilities?.hub_dsh_conversations}))
+  const createUnifiedSession=async(openEnvironment=false,firstMessage?:string,beforeOpen?:(id:string)=>Promise<void>)=>{
     if(!active?.agent||creatingEnvironmentSession.current)return
     creatingEnvironmentSession.current=true
     const agentId=active.agent.id,subjectId=active.id
@@ -4487,6 +4547,8 @@ function TeamApp({ identity, onIdentityChange, onLogout }: { identity: Identity;
       if(!request){request=Array.from(crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,'0')).join('');pendingHubConversation.current.set(agentId,request)}
       const created:AgentSession&{system_session_id:string}=await api.createHubConversation(agentId,request)
       pendingHubConversation.current.delete(agentId)
+      if(activeIdRef.current!==subjectId)return
+      if(beforeOpen)await beforeOpen(created.system_session_id)
       if(activeIdRef.current!==subjectId)return
       detailReadAbortRef.current?.abort()
       const session:AgentSession={...created,id:created.system_session_id,execution_kind:created.execution_kind,shared:true}
@@ -4498,14 +4560,75 @@ function TeamApp({ identity, onIdentityChange, onLogout }: { identity: Identity;
       setAttachmentsBySubject(values=>({...values,[to]:values[to]?.length?values[to]:values[from]||[],[from]:[]}))
       setDetail(current=>({...current,subjectId,loading:false,loadError:undefined,workspaceId:session.workspace_id,activeSession:session,sessions:[session,...current.sessions.filter(item=>item.id!==session.id)],messages:current.activeSession?.id===session.id?current.messages:[]}))
       setHistoryOpen(false)
+      return session
     }catch(reason){
       if(reason instanceof ApiError&&reason.status===410)pendingHubConversation.current.delete(agentId)
       throw reason
     }finally{creatingEnvironmentSession.current=false}
   }
+  const switchNativeFolder=async(grant:Parameters<typeof nativeDirectory.choose>[0])=>{
+    const current=detail.activeSession?.id
+    if(!nativeAgent?.nativeRuntimeConnectionId||!current||!active)return
+    const stillHere=()=>activeIdRef.current===active.id&&detailRef.current.activeSession?.id===current
+    const {items}=await api.nativeFolderHistory(nativeAgent.id)
+    if(!stillHere())return
+    const target=nativeFolderTarget(current,nativeAgent.nativeRuntimeConnectionId,grant,nativeDirectory.grant,items,detail.sessions,
+      !!otherRuntime||detail.messages.length>0||nativeActivity.items.length>0)
+    if(target===null){
+      const created=await createUnifiedSession()
+      if(created)nativeDirectory.choose(grant,created.id)
+      return
+    }
+    if(target!==current){
+      const destination=detail.sessions.find(item=>item.id===target)
+      if(!destination)return
+      nativeDirectory.choose(grant,target)
+      await openSession(destination)
+      return
+    }
+    if(nativeAgent.nativeHarness!=='claude-code'&&nativeDirectory.grant?.id!==grant.id)
+      await api.setLocalNativePermission(nativeAgent.id,current,'request')
+    if(stillHere())nativeDirectory.choose(grant,current)
+  }
+  const historySelection=nativeAgent?.nativeRuntimeConnectionId&&nativeAgent.nativeRuntimeRevision!=null&&nativeDirectory.grant&&
+    detail.activeSession?.agent_id===nativeAgent.id?{agentId:nativeAgent.id,sessionId:detail.activeSession.id,connectionId:nativeAgent.nativeRuntimeConnectionId,
+      bindingRevision:nativeAgent.nativeRuntimeRevision,workspaceGrantId:nativeDirectory.grant.id}:undefined
+  const transcript=useNativeTranscript(nativeDirectory.historyMode?historySelection:undefined)
+  const browserSelection=historySelection
+  const openNativeHistory=()=>{
+    if(!browserSelection)return
+    setHistoryOpen(false)
+    setHistoryAgent(browserSelection.agentId)
+  }
+  const attachNativeHistory=async(id:string,mode:'resume'|'fork',linked:boolean,preview:import('@synbeat/types').NativeHistoryMessage[])=>{
+    if(!browserSelection||!active||pendingNative||nativeActivity.active)throw Error()
+    const grant=nativeDirectory.grant
+    if(!grant||activeIdRef.current!==active.id)throw Error()
+    const selection={...browserSelection,workspaceGrantId:grant.id}
+    const bind=async(sessionId:string)=>{
+      const result=await api.nativeHistory({...selection,sessionId},mode,id)
+      if(!result.link||result.link.id!==id||result.link.mode!==mode)throw Error()
+    }
+    let sid=selection.sessionId
+    if(!sid||linked||detail.messages.length||nativeActivity.items.length){
+      const created=await createUnifiedSession(false,undefined,bind)
+      if(!created)throw Error()
+      sid=created.id
+    }else await bind(sid)
+    if(activeIdRef.current===active.id){
+      transcript.attach({...selection,sessionId:sid},preview)
+      nativeDirectory.choose(grant,sid,mode)
+    }
+  }
   const newSession = () => {
     if (!active?.agent || liveRunsRef.current.has(active.agent.id)||privateControl.active) return
-    if(unifiedFirst){void createUnifiedSession().catch(reason=>setError(errorText(reason)));return}
+    if(unifiedFirst){
+      const grant=nativeAgent?nativeDirectory.grant:undefined
+      void createUnifiedSession(Boolean(nativeAgent&&!grant)).then(created=>{
+        if(created&&grant)nativeDirectory.choose(grant,created.id)
+      }).catch(reason=>setError(errorText(reason)))
+      return
+    }
     const agentId=active.agent.id
     setHistoryOpen(false)
     void api.conversationWorkspaces('agent',agentId).then(view=>{
@@ -4622,24 +4745,33 @@ function TeamApp({ identity, onIdentityChange, onLogout }: { identity: Identity;
     const filesToSend = [...attachments]
     if (!active || (!text && !filesToSend.length) || detail.loading || conversationReadOnly || postingSubjectsRef.current.has(subjectKey)) return
     if(privateControl.active)return
+    if(nativeAgent&&!window.synbeatDesktop){setError(localText('Open the desktop app on the connected computer.','请在已连接的电脑上打开桌面客户端。'));return}
+    if(nativeAgent&&!detail.activeSession){try{await createUnifiedSession(true)}catch(reason){setError(errorText(reason))}return}
     if(active.agent&&unifiedFirst&&!detail.activeSession){try{await createUnifiedSession(false,text)}catch(reason){setError(errorText(reason))}return}
-    if(active.agent&&privateControl.requiresSetup){privateControl.setEnvironmentOpen(true);return}
+    if(!nativeAgent&&active.agent&&privateControl.requiresSetup){privateControl.setEnvironmentOpen(true);return}
     if (active.agent?.nativeRuntimeConnectionId) {
       if (!window.synbeatDesktop) { setError(tr('codexDesktop')); return }
-      if (!detail.activeSession || !privateBinding?.enabled || !privateBinding.node_id) { privateControl.setEnvironmentOpen(true); return }
-      const workspaceGrantId = bindingWorkspaceGrantId(privateBinding)
-      if (!workspaceGrantId) { setError(tr('codexFolder')); return }
+      if(nativeDirectory.restoring)return
+      if (!detail.activeSession || !nativeDirectory.grant) { nativeDirectory.setOpen(true); return }
+      if(nativePending?.key===nativeDirectory.key||nativeActivity.items.some(v=>v.task.requiresReview||['queued','running','cancelling'].includes(v.task.state))){setError(localText('Finish or review the previous reply first.','请先等待上一条回复或核对未确认的结果。'));return}
+      const workspaceGrantId = nativeDirectory.grant.id
       if (filesToSend.length) { setError(tr('codexAttachments')); return }
       if (!beginPosting(subjectKey)) return
       const previous = directRequests.current.get(subjectKey)
       const requestId = previous?.text === text ? previous.id : privateRequestId()
       directRequests.current.set(subjectKey, { text, id: requestId })
       try {
-        await api.submitLocalNativeTask(active.agent.id, detail.activeSession.id, text, requestId, workspaceGrantId)
+        setDrafts(current=>({...current,[draftKey]:''}))
+        setNativePending({key:nativeDirectory.key,known:nativeActivity.items.map(v=>v.task.id),message:{id:requestId,author:identity.username,avatar:avatarText(identity.username),accent:accentFor(identity.username),text,time:displayTime(new Date().toISOString()),mine:true,connectionStatus:localText('Sending…','发送中…')}})
+        scrollToBottom()
+        const submitted=await api.submitLocalNativeTask(active.agent.id, detail.activeSession.id, text, requestId, workspaceGrantId, active.agent.nativeRuntimeConnectionId,active.agent.nativeRuntimeRevision)
+        setNativePending(p=>p?.message.id===requestId?{...p,taskId:submitted.id,message:{...p.message,connectionStatus:undefined}}:p)
+        nativeActivity.refresh()
         directRequests.current.delete(subjectKey)
-        setDrafts(current => ({ ...current, [draftKey]: current[draftKey]?.trim() === text ? '' : current[draftKey] }))
         setError(''); scrollToBottom()
-      } catch (reason) { setError(errorText(reason)) }
+      } catch (reason) {
+        setDrafts(current=>current[draftKey]?current:{...current,[draftKey]:draft})
+        setNativePending(p=>p?.message.id===requestId?undefined:p);setError(errorText(reason)) }
       finally { finishPosting(subjectKey) }
       return
     }
@@ -4763,6 +4895,7 @@ function TeamApp({ identity, onIdentityChange, onLogout }: { identity: Identity;
   useEffect(() => {
     const pending = firstHubMessage.current
     if (!pending) return
+    if(nativeAgent){firstHubMessage.current=null;return}
     if (pending.subjectId !== active?.id || pending.sessionId !== detail.activeSession?.id) {
       firstHubMessage.current = null
       return
@@ -5120,7 +5253,7 @@ function TeamApp({ identity, onIdentityChange, onLogout }: { identity: Identity;
   const approvalActor = shownApproval && 'agent_name' in shownApproval ? shownApproval.agent_name : active?.name
   const localApproval = privateControl.active ? privateControl.localApprovals[0] : undefined
   const taskApproval = privateControl.active ? privateControl.view?.task?.snapshot.approvals[0] : undefined
-  const composerApproval = localApproval ? {
+  const composerApproval = nativeActivity.approval ?? (localApproval ? {
     id: `local:${localApproval.id}`, tool: localApproval.toolName, summary: localApproval.summary, input: JSON.stringify(localApproval.toolInput, null, 2), busy: privateControl.busy,
     decide: (decision: 'approved' | 'rejected') => privateControl.decideLocal(localApproval.id, decision, localApproval.actionDigest || '').then(() => resolveApproval(localApproval.id)).catch(() => undefined),
   } : taskApproval ? {
@@ -5128,10 +5261,11 @@ function TeamApp({ identity, onIdentityChange, onLogout }: { identity: Identity;
     decide: (decision: 'approved' | 'rejected') => privateControl.control('approval', taskApproval.id, decision, taskApproval.action_digest).then(() => resolveApproval(taskApproval.id)).catch(() => undefined),
   } : shownApproval ? {
     id: `approval:${shownApproval.id}`, tool: shownApproval.tool_name, summary: shownApproval.summary, input: JSON.stringify(shownApproval.tool_input, null, 2), busy: decidingApproval, decide,
-  } : null
-  const approvalPanel = composerApproval ? <section key={`${active?.id}:${composerApproval.id}`} role="alertdialog" aria-label={tr('toolApproval')} aria-describedby="tool-approval-summary" className="flex min-h-[112px] flex-col gap-3 px-1.5 py-2" data-testid="composer-approval" onKeyDown={event => { if (event.key === 'Enter' && event.repeat) event.preventDefault() }}>
-    <div className="flex items-start gap-2.5"><ShieldAlert className="mt-0.5 size-4 shrink-0 text-muted-foreground"/><div className="min-w-0 flex-1"><strong className="text-xs font-semibold">{tr('needsApproval')}</strong><p id="tool-approval-summary" className="mt-1 break-words text-xs leading-relaxed">{composerApproval.summary || tr('askTool', {actor: String(approvalActor || tr('agent')), tool: String(composerApproval.tool)})}</p><details className="mt-2 text-[11px] text-muted-foreground"><summary className="cursor-pointer">{tr('viewAction')} · {composerApproval.tool}</summary><pre className="mt-2 max-h-48 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-muted/40 p-2">{composerApproval.input}</pre></details></div></div>
-    <div className="flex items-center justify-end gap-2"><span className="mr-auto text-[10px] text-muted-foreground">{tr('enterAllow')}</span><Button size="sm" variant="secondary" disabled={composerApproval.busy} onClick={()=>void composerApproval.decide('rejected')}>{tr('reject')}</Button><Button autoFocus size="sm" disabled={composerApproval.busy} onClick={()=>void composerApproval.decide('approved')}>{composerApproval.busy&&<LoaderCircle className="size-3 animate-spin"/>}{localText("Allow once", "允许本次操作")}</Button></div>
+  } : null)
+  const reviewingNative = composerApproval?.id.startsWith('review:')
+  const approvalPanel = composerApproval ? <section key={`${active?.id}:${composerApproval.id}`} role="alertdialog" aria-label={reviewingNative?localText('Review result','核对结果'):tr('toolApproval')} aria-describedby="tool-approval-summary" className="flex min-h-[112px] flex-col gap-3 px-1.5 py-2" data-testid="composer-approval" onKeyDown={event => { if (event.key === 'Enter' && event.repeat) event.preventDefault() }}>
+    <div className="flex items-start gap-2.5"><ShieldAlert className="mt-0.5 size-4 shrink-0 text-muted-foreground"/><div className="min-w-0 flex-1"><strong className="text-xs font-semibold">{reviewingNative?localText('Review result','核对结果'):tr('needsApproval')}</strong><p id="tool-approval-summary" className="mt-1 break-words text-xs leading-relaxed">{composerApproval.summary || tr('askTool', {actor: String(approvalActor || tr('agent')), tool: String(composerApproval.tool)})}</p>{!reviewingNative&&<details className="mt-2 text-[11px] text-muted-foreground"><summary className="cursor-pointer">{tr('viewAction')} · {composerApproval.tool}</summary><pre className="mt-2 max-h-48 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-muted/40 p-2">{composerApproval.input}</pre></details>}</div></div>
+    <div className="flex items-center justify-end gap-2"><span className="mr-auto text-[10px] text-muted-foreground">{!reviewingNative&&tr('enterAllow')}</span><Button size="sm" variant="secondary" disabled={composerApproval.busy} onClick={()=>void composerApproval.decide('rejected')}>{reviewingNative?localText('Cancel','取消'):tr('reject')}</Button><Button autoFocus={!reviewingNative} size="sm" disabled={composerApproval.busy} onClick={()=>void composerApproval.decide('approved')}>{composerApproval.busy&&<LoaderCircle className="size-3 animate-spin"/>}{reviewingNative?localText('Checked, close task','已核对，关闭本次任务'):localText("Allow once", "允许本次操作")}</Button></div>
   </section> : null
   const unreadNotifications = notifications.filter((item) => !item.read_at)
   const orderedNotifications = [...notifications].sort((a, b) => Number(!b.read_at) - Number(!a.read_at) || b.created_at.localeCompare(a.created_at))
@@ -5156,9 +5290,9 @@ function TeamApp({ identity, onIdentityChange, onLogout }: { identity: Identity;
   const approvalNotices=pendingAgentActivity.filter(item=>!dismissedApprovalNotices.includes(item.approvals.map(approval=>approval.id).sort().join(','))&&(active?.id!==item.subjectId||shellView!=='messages'||Boolean(item.sessionId&&detail.activeSession?.id!==item.sessionId)))
   const subjectUnread=(subject:Subject)=>subject.agent?((postgresHub||window.synbeatDesktop)?privateUnreads[subject.id]||0:agentUnread[subject.id]||0):subject.room?subject.unread:subject.id===active?.id&&shellView==='messages'&&chatVisible&&!mobileListOpen?0:subject.unread
   const totalUnread=subjects.reduce((total,subject)=>total+subjectUnread(subject),0)
-  const directWorkbenchRunning = Boolean(active?.agent && detail.subjectId === active.id && (privateControl.active || detail.messages.some(message => message.running)))
+  const directWorkbenchRunning = Boolean(active?.agent && detail.subjectId === active.id && (privateControl.active || !!nativeActivity.active || nativePending?.key===nativeDirectory.key || detail.messages.some(message => message.running)))
   const activityLabel = (subject: Subject) => conversationActivityLabel(subject.id, agentActivity,
-    Boolean(subject.agent && (streamingAgents.includes(subject.agent.id) || postingSubjects.includes(subject.id) || (active?.id === subject.id && directWorkbenchRunning))))
+    Boolean(subject.agent && (nativeWorking.has(subject.agent.id) || streamingAgents.includes(subject.agent.id) || postingSubjects.includes(subject.id) || (active?.id === subject.id && directWorkbenchRunning))))
   const renderSidebarSubject = (subject: Subject) => <button type="button" aria-current={active?.id === subject.id ? 'page' : undefined} key={subject.id} className={cn('conversation-row flex w-full cursor-pointer items-center gap-2.5 rounded-xl p-2.5 text-left transition-colors', active?.id === subject.id ? 'bg-primary/10' : 'hover:bg-secondary/70')} onClick={() => { setActiveId(subject.id); setMobileListOpen(false); setHistoryOpen(false); setMentionsOpen(false) }}><Avatar subject={{...subject,presence:activityLabel(subject)?'working':subject.presence}} /><span className="block min-w-0 flex-1"><span className="flex min-w-0 items-center justify-between gap-2"><strong className="truncate text-[13px] font-[620] text-foreground">{subject.name}</strong><time className="shrink-0 text-[11px] text-muted-foreground">{subject.time}</time></span><span className="mt-1 flex items-center justify-between gap-2 text-[11px] text-muted-foreground"><span className="truncate">{activityLabel(subject)&&<span className="mr-1.5 text-primary">{activityLabel(subject)==='工作中'&&<span aria-hidden="true" className="mr-1 inline-block size-1.5 animate-pulse rounded-full bg-primary motion-reduce:animate-none" />}{activityLabel(subject) === '工作中' ? tr('working') : tr('pendingApproval')} ·</span>}{subject.preview}</span>{subjectUnread(subject) ? <b className="grid h-[18px] min-w-[18px] shrink-0 place-items-center rounded-full bg-destructive px-[5px] text-[10px] font-medium text-white" aria-label={tr('unreadCount', {count: subjectUnread(subject)})}>{subjectUnread(subject)>99?'99+':subjectUnread(subject)}</b> : null}</span></span></button>
 
   const roomConversationJobs = useMemo(() => activeRoomBackend === 'cloud' ? roomCloudConversationJobs(roomCloudTasks.tasks) : detail.roomJobs,
@@ -5181,7 +5315,7 @@ function TeamApp({ identity, onIdentityChange, onLogout }: { identity: Identity;
     ? roomCloudAttention ? {label:tr('benchAttention'),description:tr('benchReview'),tone:'attention' as const} : roomCloudRunning ? {label:tr('benchBusy'),description:tr('benchCount', {count: roomCloudRunning}),tone:'busy' as const} : workbenchStatus(active.room.work_items, detail.roomId === active.room.id ? detail.workActivity : [], detail.roomId === active.room.id ? detail.roomJobs : [], identity.username, Boolean(shownApproval), tr)
     : { label: directWorkbenchNeedsApproval ? tr('benchApprove') : directWorkbenchRunning ? tr('benchBusy') : tr('benchIdle'), description: directWorkbenchNeedsApproval ? tr('benchApprovalHint') : directWorkbenchRunning ? tr('benchRunningHint') : tr('benchIdleHint'), tone: directWorkbenchNeedsApproval ? 'attention' as const : directWorkbenchRunning ? 'busy' as const : 'idle' as const }
   const closeWorkbench = () => { if (active) workbenchDismissals.current.set(active.id, (workbenchDismissals.current.get(active.id) || 0) + 1); setWorkbenchSubjectId(null); setWorkbenchExpanded(false); setWorkbenchFocusOnOpen(true) }
-  const conversationReadOnly = Boolean(active?.agent && !privateControl.hubManaged && (window.synbeatDesktop ? ['hub'].includes(detail.activeSession?.storage || '') : detail.activeSession?.execution_kind === 'hub-device'&&!privateControl.enabled))
+  const conversationReadOnly = !!otherRuntime || Boolean(active?.agent && !privateControl.hubManaged && (window.synbeatDesktop ? ['hub'].includes(detail.activeSession?.storage || '') : detail.activeSession?.execution_kind === 'hub-device'&&!privateControl.enabled))
   const privateTask = privateControl.view?.task
   useEffect(()=>{
     for(const event of privateTask?.snapshot.events||[])if(event.kind==='steering'&&event.id)acknowledgeSteering(event.id)
@@ -5195,9 +5329,9 @@ function TeamApp({ identity, onIdentityChange, onLogout }: { identity: Identity;
     }
   },[privateTask?.snapshot.events])
   const privateQueueing = privateControl.active || (privateControl.enabled && activeQueuedMessages.some(message => message.privateConsentId && !message.error))
-  const agentRunActive = activeStreaming || privateControl.active
-  const stopInComposer = agentRunActive && !draft.trim()
-  const composerStopping = privateControl.active ? privateControl.busy || privateTask?.state === "cancelling" : stopping
+  const agentRunActive = activeStreaming || privateControl.active || !!nativeActivity.active
+  const stopInComposer = !!nativeActivity.active || (agentRunActive && !draft.trim())
+  const composerStopping = nativeActivity.active ? nativeActivity.disabled || nativeActivity.active.task.state==='cancelling' : privateControl.active ? privateControl.busy || privateTask?.state === "cancelling" : stopping
   const privateTaskInHistory = Boolean(privateTask && detail.messages.some(message => message.runId === privateTask.id))
   const cloudReplyInHistory = Boolean(privateTask && detail.messages.some(message => message.runId === privateTask.id && (message.finalText || message.failure || message.stopped || message.blocks?.some(block => block.kind === 'text'))))
   const liveCloudTask = privateTask && !privateTask.automation && (privateTask.execution_mode === 'cloud_loop' || privateControl.hubDevice) && privateTask.agent_id === active?.agent?.id
@@ -5205,6 +5339,35 @@ function TeamApp({ identity, onIdentityChange, onLogout }: { identity: Identity;
       || (privateTask.state === 'completed' && privateTask.snapshot.output && !cloudReplyInHistory)
       || (['failed', 'cancelled', 'interrupted'].includes(privateTask.state) && !cloudReplyInHistory)) ? privateTask : null
   let conversationMessages = roomConversationRows
+  const imported=transcript.view?.messages
+  if(active?.agent&&historySelection&&imported?.length){
+    const previous:UiMessage[]=imported.map((row,index)=>{
+      const mine=row.role==='user'
+      return {id:'cli-history:'+historySelection.sessionId+':'+index,localTranscript:true,mine,
+        time:row.at?displayTime(new Date(row.at).toISOString()):'',text:row.text,markdown:!mine,
+        author:mine?identity.username:active.name,avatar:mine?avatarText(identity.username):active.avatar,
+        accent:mine?accentFor(identity.username):active.accent}
+    })
+    conversationMessages=[...previous,...conversationMessages]
+  }
+  const pendingNative=nativeAgent&&nativePending?.key===nativeDirectory.key?nativePending:undefined
+  const receivedNative=pendingNative&&nativeActivity.items.find(v=>pendingNative.taskId?v.task.id===pendingNative.taskId:!pendingNative.known.includes(v.task.id)&&v.requestText===pendingNative.message.text)
+  useEffect(()=>{
+    if(receivedNative&&pendingNative?.taskId)setNativePending(p=>p===pendingNative?undefined:p)
+  },[receivedNative,pendingNative])
+  if(active?.agent&&nativeActivity.items.length){
+    const replies:UiMessage[]=[]
+    for(const {task,requestText,content} of nativeActivity.items){
+      const time=displayTime(task.createdAt),running=['queued','running','cancelling'].includes(task.state)
+      if(requestText)replies.push({id:'cli-user:'+task.id,author:identity.username,avatar:avatarText(identity.username),accent:accentFor(identity.username),text:requestText,time,mine:true,runId:task.id})
+      replies.push({id:'cli-reply:'+task.id,author:active.name,avatar:active.avatar,accent:active.accent,time,runId:task.id,
+        blocks:nativeTaskBlocks(content,task.state),running,startedAt:content.startedAt??Date.parse(task.createdAt),
+        durationMs:content.endedAt!=null&&content.startedAt!=null?Math.max(0,content.endedAt-content.startedAt):task.endedAt?Math.max(0,Date.parse(task.endedAt)-Date.parse(task.createdAt)):undefined,
+        progress:running?{phase:task.state==='queued'?'waiting':'working',since:Date.parse(task.createdAt),label:task.state==='queued'?localText('Waiting for this computer','等待本机接收'):localText('Responding','正在回复')}:undefined})
+    }
+    conversationMessages=[...conversationMessages,...replies]
+  }
+  if(pendingNative&&!receivedNative)conversationMessages=[...conversationMessages,pendingNative.message]
   if (liveCloudTask && active) {
     const time = displayTime(liveCloudTask.created_at)
     const blocks = privateTaskBlocks(liveCloudTask.snapshot).map(block=>block.kind==='steering'?{...block,author:identity.username,avatar:avatarText(identity.username),accent:accentFor(identity.username),avatarDataUrl:identity.avatar_data_url,avatarId:identity.user_id}:block)
@@ -5239,18 +5402,18 @@ function TeamApp({ identity, onIdentityChange, onLogout }: { identity: Identity;
     conversationMessages=[...conversationMessages,{id:`sending:${queued.id}`,author:identity.username,avatar:avatarText(identity.username),accent:accentFor(identity.username),text:queued.text,time:displayTime(queued.createdAt),mine:true,runId:submitted.runId||liveRunsRef.current.get(queued.agentId)?.runId,delivery:submitted.delivery==='sending'?'steer_sending':stillRunning?'steer_pending':'undelivered'}]
   }
   if(active&&pendingDirect[active.id]&&!(active.agent&&privateControl.active))conversationMessages=[...conversationMessages,pendingDirect[active.id]]
-  useLayoutEffect(preserveReadingPosition, [preserveReadingPosition, roomConversationRows, detail.roomHasOlder, detail.directHasOlder, liveCloudTask?.id])
+  useLayoutEffect(preserveReadingPosition, [preserveReadingPosition, imported, roomConversationRows, detail.roomHasOlder, detail.directHasOlder, liveCloudTask?.id,nativeActivity.items.at(-1)?.task.id,nativeActivity.items.at(-1)?.content.outputText])
   const detailSyncFailed = !detail.loading && detail.subjectId === active?.id && Boolean(detail.loadError)
   const agentExecution = active?.agent && !detail.loading && detail.subjectId === active.id ? conversationMessages.filter(message => !message.mine && message.blocks).at(-1) : undefined
   const renderRoomDrawer = (surface: 'workbench' | 'sidebar') => active?.room ? <WorkDrawer selectedWorkId={selectedRoomWorkIds[active.room.id]??undefined} detailRequest={workDetailRequest?.roomId === active.room.id ? workDetailRequest : undefined} surface={surface} onReferenceFile={referenceConversationFile} approvalPanel={null} key={active.room.id} discussionDraft={drafts[`work:${active.room.id}:${(active.room?.execution_capabilities?.workflows ? selectedRoomWorkIds[active.room.id] : active.workItem?.process_run_id) || ""}`] || ""} onDiscussionDraftChange={value => setDrafts(current => ({ ...current, [`work:${active.room!.id}:${(active.room?.execution_capabilities?.workflows ? selectedRoomWorkIds[active.room.id] : active.workItem?.process_run_id) || ""}`]: value }))} expanded={surface === 'workbench' && workbenchExpanded} onJumpToMessage={(id) => { closeWorkbench(); requestAnimationFrame(() => jumpToMessage(id)) }} subject={active} detail={detail} tab={surface === 'workbench' ? 'work' : drawerTab} setTab={setDrawerTab} onClose={() => { if (surface === 'workbench') setWorkbenchSubjectId(null); else setDrawerOpen(false); setWorkbenchExpanded(false) }} people={subjects.filter(subject => subject.agent || contacts.some(m => m.user_id === subject.member?.user_id && m.organization_id === (active.room?.organization_id || identity.organization_id)))} memberAgents={roomAgents} joinedAgentIds={joinedAgentIds} agentGrants={groupAgentGrants[active.room.id] || {}} onToggleMember={(person) => void toggleGroupMember(person)} onRemoveHuman={removeGroupHuman} onAdjustAssets={adjustAgentAssets} onOpenMember={person => { setActiveId(person.id); setHistoryOpen(false); setMentionsOpen(false); setShellView('messages') }} onSelectWork={(workItemId) => setSelectedRoomWorkIds((current) => ({ ...current, [active.room!.id]: workItemId }))} onCreateWork={() => void openWorkLink()} username={identity.username} onAssistantSession={openWorkAssistantSession} onAssistantTeam={openWorkAssistantTeam} onRefresh={() => { if(activeRoomBackend==='cloud')roomCloudTasks.refresh(); void loadSubjects(); if (active) void loadDetail(active, true) }} filesRevision={workspaceFilesRevision} /> : null
 
-  const conversationDrawer = active?.room ? renderRoomDrawer('sidebar') : active?.agent ? <AgentDrawer executionControl={privateControl} onOpenEnvironment={privateControl.eligible ? () => privateControl.setEnvironmentOpen(true) : unifiedFirst && !detail.activeSession?.work_delegation ? () => { void createUnifiedSession(true).catch(reason => setError(errorText(reason))) } : undefined} onOpenUsage={() => openUsage(active.agent!.id)} onReferenceFile={referenceConversationFile} subject={active} detail={{...detail,messages:conversationMessages}} workspace={agentProjectFor(workspaces, active.agent.id)} tab={drawerTab} setTab={setDrawerTab} onClose={() => setDrawerOpen(false)} onChanged={() => { setWorkspaceFilesRevision(value => value + 1); if (active) void loadDetail(active, true); void loadSubjects() }} filesRevision={workspaceFilesRevision} /> : active?.kind === 'human' ? <HumanDrawer postgresHub={postgresHub} tab={drawerTab} setTab={setDrawerTab} onReferenceFile={referenceConversationFile} subject={active} onClose={() => setDrawerOpen(false)} onChanged={() => { if (active) void loadDetail(active, true) }} filesRevision={workspaceFilesRevision} /> : null
+  const conversationDrawer = active?.room ? renderRoomDrawer('sidebar') : active?.agent ? <AgentDrawer directory={nativeDirectory.grant} restoringDirectory={nativeDirectory.restoring} executionControl={privateControl} onOpenEnvironment={nativeAgent&&detail.activeSession ? ()=>nativeDirectory.setOpen(true) : otherRuntime ? undefined : privateControl.eligible ? () => privateControl.setEnvironmentOpen(true) : unifiedFirst && !detail.activeSession?.work_delegation ? () => { void createUnifiedSession(true).catch(reason => setError(errorText(reason))) } : undefined} onOpenUsage={() => openUsage(active.agent!.id)} onReferenceFile={referenceConversationFile} subject={active} detail={{...detail,messages:conversationMessages}} workspace={agentProjectFor(workspaces, active.agent.id)} tab={drawerTab} setTab={setDrawerTab} onClose={() => setDrawerOpen(false)} onChanged={() => { setWorkspaceFilesRevision(value => value + 1); if (active) void loadDetail(active, true); void loadSubjects() }} filesRevision={workspaceFilesRevision} /> : active?.kind === 'human' ? <HumanDrawer postgresHub={postgresHub} tab={drawerTab} setTab={setDrawerTab} onReferenceFile={referenceConversationFile} subject={active} onClose={() => setDrawerOpen(false)} onChanged={() => { if (active) void loadDetail(active, true) }} filesRevision={workspaceFilesRevision} /> : null
 
   const backToMore = mobile && <button type="button" className="mobile-back-to-more flex min-h-12 shrink-0 items-center gap-2 border-b border-border bg-card px-4 text-sm text-muted-foreground hover:text-foreground" onClick={() => setShellView('more')}><ArrowLeft className="size-4" />{localText("Back to More", "返回更多")}</button>
 
   const notificationsPopover = <Popover open={notificationOpen} onOpenChange={(open) => { setNotificationOpen(open); if (open) void loadSubjects() }}>
   <PopoverTrigger asChild><button type="button" aria-label={localText("Notifications", "通知")} title={localText("Notifications", "通知")} className={cn("relative grid size-[38px] place-items-center rounded-xl text-muted-foreground hover:bg-card hover:text-foreground [&_svg]:size-[18px]", notificationOpen && "bg-card text-primary")}>{(unreadNotifications.length > 0||pendingAgentActivity.length>0) && <i className="absolute right-1 top-1 size-2 rounded-full bg-destructive" />}<Bell /></button></PopoverTrigger>
-  <PopoverContent data-testid="notification-panel" side={mobile ? 'bottom' : 'right'} align="end" sideOffset={mobile ? 12 : 6} className="notification-panel flex w-80 flex-col overflow-hidden p-2" style={{ maxHeight: mobile ? 'min(560px, calc(var(--team-viewport-height, 100dvh) - 104px - env(safe-area-inset-top) - env(safe-area-inset-bottom)))' : 'min(560px, var(--radix-popover-content-available-height))' }}>
+  <PopoverContent data-testid="notification-panel" side={mobile ? 'bottom' : 'right'} align="end" sideOffset={mobile ? 12 : 6} className="notification-panel flex w-80 flex-col overflow-hidden p-2" style={{ maxHeight: mobile ? 'min(560px, calc(var(--team-viewport-height, 100dvh) - 136px - env(safe-area-inset-top) - env(safe-area-inset-bottom)))' : 'min(560px, var(--radix-popover-content-available-height))' }}>
     <div className="flex shrink-0 items-center gap-2 px-2 py-1"><strong className="min-w-0 flex-1 text-xs">{localText("Notifications", "通知")}</strong><span className="text-[10px] text-muted-foreground">{pendingAgentActivity.length?(currentLanguage() === 'en' ? `Pending approvals: ${pendingAgentActivity.length}` : `${pendingAgentActivity.length} 项待授权`):unreadNotifications.length ? (currentLanguage() === 'en' ? `Unread: ${unreadNotifications.length}` : `${unreadNotifications.length} 条未读`) : localText("Mark all as read", "全部已读")}</span><button type="button" aria-label={localText("Close notifications", "关闭通知")} className="grid min-h-11 min-w-11 place-items-center rounded-lg text-muted-foreground hover:bg-accent" onClick={() => setNotificationOpen(false)}><X className="size-4" /></button></div>
     <div className="flex shrink-0 items-center gap-2 border-b border-border px-2 pb-1">
       <button type="button" disabled={clearingNotifications || !notifications.some(item => item.read_at)} className="min-h-11 text-xs text-muted-foreground hover:text-foreground disabled:opacity-40" onClick={() => void clearNotifications('read')}>{localText("Clear read", "清除已读")}</button>
@@ -5288,6 +5451,10 @@ function TeamApp({ identity, onIdentityChange, onLogout }: { identity: Identity;
   const historySessions = detail.sessions.map(session => session.title || session.id !== detail.activeSession?.id ? session : {
     ...session, title: conversationTitle(detail.messages.find(message => message.mine && message.text)?.text || privateControl.view?.task?.message || ''),
   })
+  const renderHistorySession=(session:AgentSession,previous=false)=><SessionRow key={session.id} session={session} current={session.id === detail.activeSession?.id}
+    readOnly={session.id===activeSessionId?!!otherRuntime:!!otherChatRuntime(nativeAgent?.nativeRuntimeConnectionId,session.native_connection_id,
+      !!session.has_managed_history||previous&&!!session.title)} busy={activeStreaming||!!pendingNative||!!nativeActivity.active}
+    onOpen={() => void openSession(session)} onRename={title => renameSession(session, title)} onDelete={() => deleteSession(session)} />
   const conversationPeople = [...new Map([...(active?.member ? [active.member] : []), ...detail.members, ...contacts, ...organizationMembers].map(person => [person.user_id, { id: person.user_id, name: person.username, avatarDataUrl: person.avatar_data_url }])).values()]
 
   const roomOrganizations = [...new Map(organizationMembers.filter(m => m.organization_name && m.organization_id).map(m => [m.organization_id!, m.organization_name!])).entries()]
@@ -5305,11 +5472,12 @@ function TeamApp({ identity, onIdentityChange, onLogout }: { identity: Identity;
     </Dialog>
 
   return <SidePanelProvider scope={`${active?.id || 'none'}:${detail.activeSession?.id || ''}`} request={panelRequest} onReveal={() => { setDrawerOpen(true); closeWorkbench() }}><div data-workbench-shell={workbenchOpen} data-mobile-list={mobileListOpen || !active} data-mobile-conversation={shellView === 'messages' && !mobileListOpen && Boolean(active)} className="app-shell relative flex h-full w-full min-w-0 overflow-hidden"><div className="mac-window-titlebar" aria-hidden="true"><span>{localText("SynBeat", "即应 SynBeat")}</span></div><NetworkStatus />{newRoomDialog}<RoomJoinDialog open={roomJoinOpen} onOpenChange={setRoomJoinOpen} onJoined={async roomId => { await loadSubjects(); setActiveId('room:' + roomId); setShellView('messages'); setMobileListOpen(false); setDrawerOpen(true); setDrawerTab('details') }} />
-<aside className="app-rail flex w-[52px] shrink-0 flex-col items-center border-r border-border bg-sidebar py-2.5"><div className="brand-mark relative mb-5 size-[34px]"><img src="./icons/synbeat-mark.png" alt="SynBeat" className="size-full" /><i className="absolute -right-px -bottom-px size-[9px] rounded-full border-2 border-sidebar bg-[#3bc48b]" /></div><nav aria-label={tr('navigation')} className="flex flex-col items-center gap-1.5"><RailButton icon={<span className="relative"><MessageCircleMore />{totalUnread>0&&<b className="absolute -right-2 -top-2 grid min-w-3.5 place-items-center rounded-full bg-destructive px-1 text-[9px] leading-[14px] text-white">{totalUnread>99?'99+':totalUnread}</b>}</span>} label={tr('messages')} active={shellView === 'messages'} onClick={() => { setShellView('messages'); if (mobile) setMobileListOpen(true) }} /><RailButton icon={<Users />} label={tr('contacts')} active={shellView === 'contacts'} onClick={() => setShellView('contacts')} />{mobile ? <><RailButton icon={<MoreHorizontal />} label={tr('more')} active={['more', 'files', 'market'].includes(shellView)} onClick={() => setShellView('more')} /></> : <><RailButton icon={<FolderOpen />} label={tr('files')} active={shellView === 'files'} onClick={() => setShellView('files')} /><RailButton icon={<Store />} label={tr('market')} active={shellView === 'market'} onClick={() => setShellView('market')} /></>}</nav><div className="mt-auto flex flex-col items-center gap-1.5">{!mobile && <>{notificationsPopover}<RailButton icon={<Settings />} label={tr('settings')} active={shellView === 'settings'} onClick={() => setShellView('settings')} /></>}<Popover open={avatarOpen} onOpenChange={open => { if (mobile && open) { setAvatarOpen(false); setNotificationOpen(false); setSettingsSection(null); setShellView('settings') } else setAvatarOpen(open) }}><PopoverTrigger asChild><button type="button" className={cn('mt-1.5 grid size-[31px] cursor-pointer place-items-center rounded-full bg-gradient-to-br from-[#6072e3] to-[#8a6bd7] text-xs font-bold text-white transition-shadow', (avatarOpen || mobile && shellView === 'settings') && 'ring-2 ring-primary/40')} data-rail-account aria-label={tr('account')} aria-current={mobile && shellView === 'settings' ? 'page' : undefined} title={identity.username}>{<img src={identity.avatar_data_url || defaultAvatar('human', identity.user_id)} alt="" className="size-full rounded-full object-cover" />}</button></PopoverTrigger><PopoverContent side="right" align="end" sideOffset={6} className="w-52 p-2"><div className="flex items-center gap-2.5 px-1.5 pt-1 pb-2.5"><span className="grid size-9 shrink-0 place-items-center rounded-[10px] bg-gradient-to-br from-[#6072e3] to-[#8a6bd7] text-xs font-bold text-white">{<img src={identity.avatar_data_url || defaultAvatar('human', identity.user_id)} alt="" className="size-full rounded-[10px] object-cover" />}</span><div className="min-w-0"><strong className="block truncate text-xs font-[620]">{identity.username}</strong><small className="block truncate text-[10px] text-muted-foreground">{identity.role === 'admin' ? tr('admin') : tr('user')}</small></div></div><button type="button" className="flex h-[34px] w-full cursor-pointer items-center gap-2 rounded-lg px-2 text-xs text-muted-foreground transition-colors hover:bg-accent/60 hover:text-foreground [&_svg]:size-4" onClick={() => { setAvatarOpen(false); setSettingsSection('account'); setShellView('settings') }}><User />{tr('accountSettings')}</button><InstallTeamApp install={installation} /><button type="button" className="hidden max-[760px]:flex h-11 w-full items-center gap-2 rounded-lg px-2 text-xs text-muted-foreground hover:bg-accent [&_svg]:size-4" onClick={() => { setAvatarOpen(false); setShellView('market') }}><Store />{tr('market')}</button><button type="button" className="hidden max-[760px]:flex h-11 w-full items-center gap-2 rounded-lg px-2 text-xs text-muted-foreground hover:bg-accent [&_svg]:size-4" onClick={() => { setAvatarOpen(false); setShellView('settings') }}><Settings />{tr('settings')}</button><button type="button" className="flex h-[34px] w-full items-center gap-2 rounded-lg px-2 text-xs text-muted-foreground hover:bg-accent/60 [&_svg]:size-4" onClick={() => openUsage()}><BarChart3 />{tr('usage')}</button><button type="button" className="flex h-[34px] w-full cursor-pointer items-center gap-2 rounded-lg px-2 text-xs text-muted-foreground transition-colors hover:bg-destructive/10 hover:text-destructive [&_svg]:size-4" onClick={() => { setAvatarOpen(false); logout() }}><LogOut />{tr('logout')}</button></PopoverContent></Popover></div></aside>{approvalNotices.length>0&&!notificationOpen&&<div className="fixed bottom-16 left-16 z-50 flex w-[min(320px,calc(100vw-80px))] flex-col gap-2" data-approval-reminder role="region" aria-label={localText("Approval reminder", "待授权提醒")} aria-live="polite">{approvalNotices.slice(0,3).map(item=><div key={item.id} className="rounded-xl border border-border bg-card p-3 shadow-float"><div className="flex items-center gap-2"><BadgeCheck className="size-4 shrink-0 text-primary" /><strong className="min-w-0 flex-1 truncate text-xs">{item.name} {localText("Approval required", "需要授权")}</strong><button type="button" aria-label={(currentLanguage() === 'en' ? `Dismiss approval reminder for ${item.name}` : `关闭 ${item.name} 的授权提醒`)} className="text-muted-foreground hover:text-foreground" onClick={()=>setDismissedApprovalNotices(current=>[...current,item.approvals.map(approval=>approval.id).sort().join(',')])}><X className="size-3.5" /></button></div><p className="my-2 line-clamp-2 text-[11px] text-muted-foreground">{item.approvals[0]?.summary}</p><button type="button" className="text-xs font-medium text-primary hover:underline" onClick={()=>void openAgentActivity(item)}>{localText("Review now", "前往处理")}{item.approvals.length>1?(currentLanguage() === 'en' ? ` (${item.approvals.length} items)` : `（${item.approvals.length} 项）`):''}</button></div>)}{approvalNotices.length>3&&<button type="button" className="rounded-lg border border-border bg-card p-2 text-xs shadow-panel" onClick={()=>setNotificationOpen(true)}>{localText("Another ", "还有")} {approvalNotices.length-3} {localText("items, view all", "项，查看全部")}</button>}</div>}
-    {shellView === 'contacts' && <PeopleCenter loadStatus={<SubjectLoadStatus errors={subjectLoadErrors} busy={subjectsRefreshing} onRetry={() => void loadSubjects()} />} onCreateRoom={openNewRoom} requestedAgentId={permissionsAgentId} requestedAction={contactAction} onActionHandled={() => setContactAction(null)} identity={identity} members={organizationMembers} contacts={contacts} agents={subjects.flatMap((subject) => subject.agent ? [subject.agent] : [])} rooms={subjects.flatMap((subject) => subject.room ? [subject.room] : [])} onChanged={loadSubjects} onOpenTeam={(room) => { setActiveId(`room:${room.id}`); setShellView('messages'); setMobileListOpen(false) }} onChatMember={(member) => { setActiveId(`human:${member.user_id}`); setShellView('messages'); setMobileListOpen(false) }} onChatAgent={(agent) => { setActiveId(`agent:${agent.id}`); setShellView('messages'); setMobileListOpen(false) }} />}
+<aside className="app-rail flex w-[52px] shrink-0 flex-col items-center border-r border-border bg-sidebar py-2.5"><div className="brand-mark relative mb-5 size-[34px]"><img src="./icons/synbeat-mark.png" alt="SynBeat" className="size-full" /><i className="absolute -right-px -bottom-px size-[9px] rounded-full border-2 border-sidebar bg-[#3bc48b]" /></div><nav aria-label={tr('navigation')} className="flex flex-col items-center gap-1.5"><RailButton icon={<span className="relative"><MessageCircleMore />{totalUnread>0&&<b className="absolute -right-2 -top-2 grid min-w-3.5 place-items-center rounded-full bg-destructive px-1 text-[9px] leading-[14px] text-white">{totalUnread>99?'99+':totalUnread}</b>}</span>} label={tr('messages')} active={shellView === 'messages'} onClick={() => { setShellView('messages'); if (mobile) setMobileListOpen(true) }} /><RailButton icon={<Users />} label={tr('contacts')} active={shellView === 'contacts'} onClick={() => setShellView('contacts')} />{mobile ? <><RailButton icon={<MoreHorizontal />} label={tr('more')} active={['more', 'files', 'connectors', 'market'].includes(shellView)} onClick={() => setShellView('more')} /></> : <><RailButton icon={<FolderOpen />} label={tr('files')} active={shellView === 'files'} onClick={() => setShellView('files')} /><RailButton icon={<Plug />} label={localText('Connectors','连接器')} active={shellView === 'connectors'} onClick={() => setShellView('connectors')} /><RailButton icon={<Store />} label={tr('market')} active={shellView === 'market'} onClick={() => setShellView('market')} /></>}</nav><div className="mt-auto flex flex-col items-center gap-1.5">{!mobile && <>{notificationsPopover}<RailButton icon={<Settings />} label={tr('settings')} active={shellView === 'settings'} onClick={() => setShellView('settings')} /></>}<Popover open={avatarOpen} onOpenChange={open => { if (mobile && open) { setAvatarOpen(false); setNotificationOpen(false); setSettingsSection(null); setShellView('settings') } else setAvatarOpen(open) }}><PopoverTrigger asChild><button type="button" className={cn('mt-1.5 grid size-[31px] cursor-pointer place-items-center rounded-full bg-gradient-to-br from-[#6072e3] to-[#8a6bd7] text-xs font-bold text-white transition-shadow', (avatarOpen || mobile && shellView === 'settings') && 'ring-2 ring-primary/40')} data-rail-account aria-label={tr('account')} aria-current={mobile && shellView === 'settings' ? 'page' : undefined} title={identity.username}>{<img src={identity.avatar_data_url || defaultAvatar('human', identity.user_id)} alt="" className="size-full rounded-full object-cover" />}</button></PopoverTrigger><PopoverContent side="right" align="end" sideOffset={6} className="w-52 p-2"><div className="flex items-center gap-2.5 px-1.5 pt-1 pb-2.5"><span className="grid size-9 shrink-0 place-items-center rounded-[10px] bg-gradient-to-br from-[#6072e3] to-[#8a6bd7] text-xs font-bold text-white">{<img src={identity.avatar_data_url || defaultAvatar('human', identity.user_id)} alt="" className="size-full rounded-[10px] object-cover" />}</span><div className="min-w-0"><strong className="block truncate text-xs font-[620]">{identity.username}</strong><small className="block truncate text-[10px] text-muted-foreground">{identity.role === 'admin' ? tr('admin') : tr('user')}</small></div></div><button type="button" className="flex h-[34px] w-full cursor-pointer items-center gap-2 rounded-lg px-2 text-xs text-muted-foreground transition-colors hover:bg-accent/60 hover:text-foreground [&_svg]:size-4" onClick={() => { setAvatarOpen(false); setSettingsSection('account'); setShellView('settings') }}><User />{tr('accountSettings')}</button><InstallTeamApp install={installation} /><button type="button" className="hidden max-[760px]:flex h-11 w-full items-center gap-2 rounded-lg px-2 text-xs text-muted-foreground hover:bg-accent [&_svg]:size-4" onClick={() => { setAvatarOpen(false); setShellView('market') }}><Store />{tr('market')}</button><button type="button" className="hidden max-[760px]:flex h-11 w-full items-center gap-2 rounded-lg px-2 text-xs text-muted-foreground hover:bg-accent [&_svg]:size-4" onClick={() => { setAvatarOpen(false); setShellView('settings') }}><Settings />{tr('settings')}</button><button type="button" className="flex h-[34px] w-full items-center gap-2 rounded-lg px-2 text-xs text-muted-foreground hover:bg-accent/60 [&_svg]:size-4" onClick={() => openUsage()}><BarChart3 />{tr('usage')}</button><button type="button" className="flex h-[34px] w-full cursor-pointer items-center gap-2 rounded-lg px-2 text-xs text-muted-foreground transition-colors hover:bg-destructive/10 hover:text-destructive [&_svg]:size-4" onClick={() => { setAvatarOpen(false); logout() }}><LogOut />{tr('logout')}</button></PopoverContent></Popover></div></aside>{approvalNotices.length>0&&!notificationOpen&&<div className="fixed bottom-16 left-16 z-50 flex w-[min(320px,calc(100vw-80px))] flex-col gap-2" data-approval-reminder role="region" aria-label={localText("Approval reminder", "待授权提醒")} aria-live="polite">{approvalNotices.slice(0,3).map(item=><div key={item.id} className="rounded-xl border border-border bg-card p-3 shadow-float"><div className="flex items-center gap-2"><BadgeCheck className="size-4 shrink-0 text-primary" /><strong className="min-w-0 flex-1 truncate text-xs">{item.name} {localText("Approval required", "需要授权")}</strong><button type="button" aria-label={(currentLanguage() === 'en' ? `Dismiss approval reminder for ${item.name}` : `关闭 ${item.name} 的授权提醒`)} className="text-muted-foreground hover:text-foreground" onClick={()=>setDismissedApprovalNotices(current=>[...current,item.approvals.map(approval=>approval.id).sort().join(',')])}><X className="size-3.5" /></button></div><p className="my-2 line-clamp-2 text-[11px] text-muted-foreground">{item.approvals[0]?.summary}</p><button type="button" className="text-xs font-medium text-primary hover:underline" onClick={()=>void openAgentActivity(item)}>{localText("Review now", "前往处理")}{item.approvals.length>1?(currentLanguage() === 'en' ? ` (${item.approvals.length} items)` : `（${item.approvals.length} 项）`):''}</button></div>)}{approvalNotices.length>3&&<button type="button" className="rounded-lg border border-border bg-card p-2 text-xs shadow-panel" onClick={()=>setNotificationOpen(true)}>{localText("Another ", "还有")} {approvalNotices.length-3} {localText("items, view all", "项，查看全部")}</button>}</div>}
+    {shellView === 'contacts' && <PeopleCenter loadStatus={<SubjectLoadStatus errors={subjectLoadErrors} busy={subjectsRefreshing} onRetry={() => void loadSubjects()} />} onCreateRoom={openNewRoom} requestedAction={contactAction} onActionHandled={() => setContactAction(null)} identity={identity} members={organizationMembers} contacts={contacts} agents={subjects.flatMap((subject) => subject.agent ? [subject.agent] : [])} rooms={subjects.flatMap((subject) => subject.room ? [subject.room] : [])} onChanged={loadSubjects} onOpenTeam={(room) => { setActiveId(`room:${room.id}`); setShellView('messages'); setMobileListOpen(false) }} onChatMember={(member) => { setActiveId(`human:${member.user_id}`); setShellView('messages'); setMobileListOpen(false) }} onChatAgent={(agent) => { setActiveId(`agent:${agent.id}`); setShellView('messages'); setMobileListOpen(false) }} />}
     <AgentTeams postgresHub={postgresHub} createRef={messageTeamCreationRef} agents={subjects.flatMap(subject => subject.agent ? [subject.agent] : [])} rooms={[]} onChanged={loadSubjects} onOpen={room => { setActiveId(`room:${room.id}`); setShellView('messages'); setMobileListOpen(false) }} />
-    {shellView === 'more' && <main data-testid="mobile-more" className="min-w-0 flex-1 overflow-y-auto bg-detail-canvas"><header className="flex h-[54px] shrink-0 items-center gap-2.5 border-b border-border bg-[var(--chrome-solid)] px-4"><span className="grid size-8 shrink-0 place-items-center rounded-lg bg-secondary text-foreground/80 [&_svg]:size-4"><MoreHorizontal /></span><h1 className="m-0 min-w-0 text-base font-semibold leading-tight">{localText("More", "更多")}</h1></header><nav aria-label={localText("More features", "更多功能")} className="p-4"><InsetGroup>{([{ view: 'files', label: localText("My space", "我的空间"), icon: FolderOpen }, { view: 'market', label: localText("Marketplace", "市场"), icon: Store }] as const).map(({ view, label, icon: Icon }) => <button key={view} type="button" className="flex min-h-14 w-full items-center gap-3 px-4 text-left text-sm font-medium transition-colors hover:bg-[var(--row-hover)]" onClick={() => setShellView(view)}><span className="grid size-9 place-items-center rounded-lg bg-secondary text-foreground/80"><Icon className="size-4" /></span><span className="flex-1">{label}</span><ChevronRight className="size-4 text-muted-foreground" /></button>)}</InsetGroup></nav></main>}
+    {shellView === 'more' && <main data-testid="mobile-more" className="min-w-0 flex-1 overflow-y-auto bg-detail-canvas"><header className="flex h-[54px] shrink-0 items-center gap-2.5 border-b border-border bg-[var(--chrome-solid)] px-4"><span className="grid size-8 shrink-0 place-items-center rounded-lg bg-secondary text-foreground/80 [&_svg]:size-4"><MoreHorizontal /></span><h1 className="m-0 min-w-0 text-base font-semibold leading-tight">{localText("More", "更多")}</h1></header><nav aria-label={localText("More features", "更多功能")} className="p-4"><InsetGroup>{([{ view: 'files', label: localText("My space", "我的空间"), icon: FolderOpen }, { view: 'connectors', label: localText('Connectors','连接器'), icon: Plug }, { view: 'market', label: localText("Marketplace", "市场"), icon: Store }] as const).map(({ view, label, icon: Icon }) => <button key={view} type="button" className="flex min-h-14 w-full items-center gap-3 px-4 text-left text-sm font-medium transition-colors hover:bg-[var(--row-hover)]" onClick={() => setShellView(view)}><span className="grid size-9 place-items-center rounded-lg bg-secondary text-foreground/80"><Icon className="size-4" /></span><span className="flex-1">{label}</span><ChevronRight className="size-4 text-muted-foreground" /></button>)}</InsetGroup></nav></main>}
     {shellView === 'files' && <main className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-card">{backToMore}<div className="min-h-0 flex-1"><WorkspaceFilesTab key={mySpaceRoot} postgresHub={postgresHub && (!window.synbeatDesktop || fileLocation === 'cloud')} workspaceId={mySpaceRoot} title={localText("My space", "我的空间")} wide fileLocation={window.synbeatDesktop ? { value: fileLocation, onChange: setFileLocation } : undefined} onChanged={() => setWorkspaceFilesRevision((value) => value + 1)} revision={workspaceFilesRevision} /></div></main>}
+    {shellView === 'connectors' && <main className="market-shell flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">{backToMore}<Connectors focusAgent={permissionsAgentId}/></main>}
     {shellView === 'market' && <main className="market-shell flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">{backToMore}<MarketCenter rooms={subjects.flatMap((subject) => subject.room ? [subject.room] : [])} agents={subjects.flatMap(subject => subject.agent ? [subject.agent] : [])} identity={identity} onChanged={loadSubjects} onOpen={id => { setActiveId(id); setShellView('messages'); setMobileListOpen(false) }} /></main>}
     {shellView === 'settings' && <SettingsCenter navigateRun={run=>{
       const subject=subjects.find(s=>run.room_id?s.room?.id===run.room_id:s.agent?.id===run.agent_id&&run.username===identity.username)
@@ -5332,7 +5500,12 @@ function TeamApp({ identity, onIdentityChange, onLogout }: { identity: Identity;
     </aside>
     <main className="conversation-main relative flex min-w-0 flex-1 flex-col bg-canvas">{active ? <>
       {messageContext && active.room?.id === messageContext.roomId && <RoomMessageContext key={`${messageContext.roomId}:${messageContext.messageId}`} {...messageContext} onClose={() => setMessageContext(null)} />}
-      <header className="conversation-toolbar relative z-[4] flex h-[54px] shrink-0 items-center justify-between border-b border-border bg-card/90 px-4 pl-5 backdrop-blur-[14px]"><div className="flex min-w-0 items-center gap-2"><button type="button" data-chat-back aria-label={tr('conversationList')} className="hidden size-8 shrink-0 place-items-center rounded-lg hover:bg-secondary max-[760px]:grid" onClick={() => setMobileListOpen(true)}><ArrowLeft className="size-4" /></button><h1 className="m-0 truncate text-[15px] font-[650] text-foreground">{active.name}</h1><span className="shrink-0 rounded-[5px] border border-border bg-secondary px-1.5 py-0.5 text-[10px] font-[550] text-muted-foreground">{active.room?.conversation_kind === 'agent_team' ? tr('agentTeam') : tr(kindLabel[active.kind])}</span></div><div className="flex shrink-0 items-center gap-1.5"><Popover open={historyOpen} onOpenChange={open => { if (mobile && open && workbenchOpen) closeWorkbench(); setHistoryOpen(open) }}><PopoverTrigger asChild><button type="button" aria-label={tr('historyTitle')} className="flex h-8 cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-input bg-card px-[9px] text-xs text-muted-foreground shadow-[0_1px_2px_rgb(15_23_42/0.025)] transition-colors hover:bg-secondary/70 hover:text-foreground max-[900px]:w-8 max-[900px]:gap-0 max-[900px]:px-0 max-[900px]:text-[0px] [&_svg]:size-3.5 [&_svg:last-child:not(:first-child)]:size-[11px] [&_svg:last-child]:max-[900px]:hidden"><History />{tr('history')}<ChevronDown /></button></PopoverTrigger><PopoverContent side="bottom" align="end" sideOffset={8} className="w-[min(286px,calc(100vw-24px))] p-[7px] max-[760px]:data-[state=closed]:hidden"><div className="flex items-center justify-between px-[7px] pt-[5px] pb-[9px]"><strong className="text-xs font-semibold">{tr('historyTitle')}</strong><button type="button" className="flex cursor-pointer items-center gap-1 bg-transparent text-[11px] text-primary disabled:cursor-default disabled:text-muted-foreground/50 [&_svg]:size-[13px]" onClick={newSession} disabled={!active.agent || activeStreaming||privateControl.active}><Plus />{tr('startSession')}</button></div>{active.agent && detail.sessions.length ? historySessions.map((session) => <SessionRow key={session.id} session={session} current={session.id === detail.activeSession?.id} busy={activeStreaming} onOpen={() => void openSession(session)} onRename={(title) => renameSession(session, title)} onDelete={() => deleteSession(session)} />) : <button type="button" className="flex w-full cursor-pointer items-center justify-between rounded-lg bg-accent p-[9px] text-left text-foreground [&_svg]:size-3.5"><span className="flex items-center gap-[7px]"><MessageCircleMore /><b className="text-xs font-[570]">{active.name}</b></span><small className="text-[10px] text-muted-foreground">{tr('current')}</small></button>}</PopoverContent></Popover>{(active.room || active.agent) && <WorkbenchTrigger buttonRef={workbenchTriggerRef} open={workbenchOpen} status={status} onClick={() => { if (workbenchOpen) closeWorkbench(); else { setHistoryOpen(false); setWorkbenchFocusOnOpen(true); setWorkbenchSubjectId(active.id); setWorkbenchPage(active.room ? 'running' : 'progress'); setWorkbenchExpanded(false) } }} />}<button type="button" ref={detailsTriggerRef} aria-label={tr('details')} aria-expanded={drawerOpen} title={tr('details')} className={cn('grid size-8 shrink-0 place-items-center rounded-lg border [&_svg]:size-4', drawerOpen ? 'border-primary/30 bg-primary/10 text-primary' : 'border-border bg-card text-muted-foreground hover:bg-secondary')} onClick={() => { setHistoryOpen(false); if (mobile && !drawerOpen && workbenchOpen) closeWorkbench(); setDrawerOpen(open => !open) }}>{drawerOpen ? <PanelRightClose /> : <PanelRightOpen />}</button></div></header>
+      <header className="conversation-toolbar relative z-[4] flex h-[54px] shrink-0 items-center justify-between border-b border-border bg-card/90 px-4 pl-5 backdrop-blur-[14px]"><div className="flex min-w-0 items-center gap-2"><button type="button" data-chat-back aria-label={tr('conversationList')} className="hidden size-8 shrink-0 place-items-center rounded-lg hover:bg-secondary max-[760px]:grid" onClick={() => setMobileListOpen(true)}><ArrowLeft className="size-4" /></button><h1 className="m-0 truncate text-[15px] font-[650] text-foreground">{active.name}</h1><span className="shrink-0 rounded-[5px] border border-border bg-secondary px-1.5 py-0.5 text-[10px] font-[550] text-muted-foreground">{active.room?.conversation_kind === 'agent_team' ? tr('agentTeam') : tr(kindLabel[active.kind])}</span></div><div className="flex shrink-0 items-center gap-1.5"><Popover open={historyOpen} onOpenChange={open => { if (mobile && open && workbenchOpen) closeWorkbench(); setHistoryOpen(open) }}><PopoverTrigger asChild><button type="button" aria-label={tr('historyTitle')} className="flex h-8 cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-input bg-card px-[9px] text-xs text-muted-foreground shadow-[0_1px_2px_rgb(15_23_42/0.025)] transition-colors hover:bg-secondary/70 hover:text-foreground max-[900px]:w-8 max-[900px]:gap-0 max-[900px]:px-0 max-[900px]:text-[0px] [&_svg]:size-3.5 [&_svg:last-child:not(:first-child)]:size-[11px] [&_svg:last-child]:max-[900px]:hidden"><History />{tr('history')}<ChevronDown /></button></PopoverTrigger><PopoverContent side="bottom" align="end" sideOffset={8} className="w-[min(286px,calc(100vw-24px))] p-[7px] max-[760px]:data-[state=closed]:hidden"><div className="flex items-center justify-between px-[7px] pt-[5px] pb-[9px]"><strong className="text-xs font-semibold">{tr('historyTitle')}</strong><button type="button" className="flex cursor-pointer items-center gap-1 bg-transparent text-[11px] text-primary disabled:cursor-default disabled:text-muted-foreground/50 [&_svg]:size-[13px]" onClick={newSession} disabled={!active.agent || activeStreaming||privateControl.active||!!nativeAgent&&(nativeDirectory.restoring||!!pendingNative||!!nativeActivity.active)}><Plus />{tr('startSession')}</button></div>{nativeAgent?.nativeRuntimeConnectionId&&window.synbeatDesktop
+          ?<NativeFolderHistory key={nativeDirectory.key+':'+(nativeDirectory.grant?.id??'')} agent={nativeAgent.id} tool={runtimeName(nativeAgent)} connection={nativeAgent.nativeRuntimeConnectionId}
+            folder={nativeDirectory.grant} rememberedGrant={nativeDirectory.rememberedGrant} sessions={historySessions} render={renderHistorySession}
+            busy={!!pendingNative||!!nativeActivity.active||detail.loading} restoring={nativeDirectory.restoring}
+            browse={openNativeHistory}/>
+          :active.agent && historySessions.length ? historySessions.map(session=>renderHistorySession(session)) : <button type="button" className="flex w-full cursor-pointer items-center justify-between rounded-lg bg-accent p-[9px] text-left text-foreground [&_svg]:size-3.5"><span className="flex items-center gap-[7px]"><MessageCircleMore /><b className="text-xs font-[570]">{active.name}</b></span><small className="text-[10px] text-muted-foreground">{tr('current')}</small></button>}</PopoverContent></Popover>{(active.room || active.agent) && <WorkbenchTrigger buttonRef={workbenchTriggerRef} open={workbenchOpen} status={status} onClick={() => { if (workbenchOpen) closeWorkbench(); else { setHistoryOpen(false); setWorkbenchFocusOnOpen(true); setWorkbenchSubjectId(active.id); setWorkbenchPage(active.room ? 'running' : 'progress'); setWorkbenchExpanded(false) } }} />}<button type="button" ref={detailsTriggerRef} aria-label={tr('details')} aria-expanded={drawerOpen} title={tr('details')} className={cn('grid size-8 shrink-0 place-items-center rounded-lg border [&_svg]:size-4', drawerOpen ? 'border-primary/30 bg-primary/10 text-primary' : 'border-border bg-card text-muted-foreground hover:bg-secondary')} onClick={() => { setHistoryOpen(false); if (mobile && !drawerOpen && workbenchOpen) closeWorkbench(); setDrawerOpen(open => !open) }}>{drawerOpen ? <PanelRightClose /> : <PanelRightOpen />}</button></div></header>
       <div className="conversation-stage relative flex min-h-0 flex-1" data-workbench-pinned={workbenchOpen && workbenchPinned && !workbenchExpanded}>
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">
       {active.room?.conversation_kind === 'agent_team' && active.room.execution_capabilities?.assistant_delegations?.team!==false && <TeamWorkAssistantBanner key={"team-assistant:"+active.room.id} room={active.room} jobs={roomConversationJobs} selected={teamWorkSelection[active.room.id]} onSelect={link => setTeamWorkSelection(current => ({ ...current, [active.room!.id]: link }))} onReturn={returnToAssistantWork} />}
@@ -5341,9 +5514,10 @@ function TeamApp({ identity, onIdentityChange, onLogout }: { identity: Identity;
       {detailSyncFailed && <div role="status" data-testid="conversation-sync-status" className="absolute top-3 left-1/2 z-[6] flex max-w-[calc(100%-32px)] -translate-x-1/2 items-center gap-2 rounded-lg border border-border bg-popover px-3 py-1 text-xs text-muted-foreground shadow-panel"><span>{detail.messages.length ? tr('incomplete') : tr('loadFailed')}</span><Button variant="ghost" size="sm" onClick={() => void loadDetail(active, true)}>{tr('tryAgain')}</Button></div>}
        <div className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto bg-canvas" ref={scrollRef} data-testid="conversation-scroll" style={{ overflowAnchor: 'none' }}>
         <div ref={contentRef} className="flow-root">
+        {nativeActivity.more&&<div className="flex justify-center py-3"><Button variant="ghost" size="sm" disabled={nativeActivity.paging} onClick={()=>void nativeActivity.loadOlder()}>{localText('Load earlier messages','加载更早的消息')}</Button></div>}
         {(active.room && detail.roomHasOlder || active.member && detail.directHasOlder) && <div className="flex justify-center py-3"><Button variant="ghost" size="sm" disabled={loadingOlder} onClick={() => void loadOlderMessages()}>{loadingOlder ? tr('loading') : tr('older')}</Button></div>}
         {active.room && <div className="sticky top-0 z-[3] mx-auto w-[min(760px,calc(100%-48px))] bg-canvas/95 pt-[13px] pb-1 backdrop-blur-[10px] max-[900px]:w-[calc(100%-30px)]"><RoomAnchorBar room={active.room} pinnedMessages={(detail.roomPinned?.map(message => ({id:message.id,author:message.user,text:message.text,pinnedAt:message.pinned_at})) ?? detail.messages).filter((message) => message.pinnedAt && message.id && !message.id.includes(':')).sort((a, b) => String(b.pinnedAt).localeCompare(String(a.pinnedAt))).map((message) => ({ id: message.id as string, user: message.author, text: message.text || '' }))} canManage={['owner','admin','manager'].includes(active.room.my_role || '')} onEditAnnouncement={saveAnnouncement} onUnpin={async (messageId) => { if (active.room) { await api.unpinRoomMessage(active.room.id, messageId); await loadDetail(active, true) } }} onJump={jumpToMessage} /></div>}
-        {conversationReadOnly && <p role="status" data-testid="conversation-execution-location" className="mx-auto w-[min(760px,calc(100%-48px))] pt-3 text-xs text-muted-foreground">{window.synbeatDesktop ? tr('cloudView') : tr('localView')}</p>}
+        {conversationReadOnly && !otherRuntime && <p role="status" data-testid="conversation-execution-location" className="mx-auto w-[min(760px,calc(100%-48px))] pt-3 text-xs text-muted-foreground">{window.synbeatDesktop ? tr('cloudView') : tr('localView')}</p>}
         {active.agent && !active.agent.nativeRuntimeConnectionId && privateControl.eligible && privateControl.view?.cloud_config_overridden && (() => {
           const pinned = privateControl.view!.cloud_config
           const currentAgentProvider = privateControl.view!.agent_model?.provider_id ?? active.agent!.llmProvider ?? ''
@@ -5358,6 +5532,10 @@ function TeamApp({ identity, onIdentityChange, onLogout }: { identity: Identity;
           </div>
         })()}
         <div className="conversation-transcript mx-auto">
+          {!detail.loading&&historySelection&&nativeDirectory.historyMode&&
+            (transcript.view?.status==='loading'?<p role="status" className="my-3 text-center text-xs text-muted-foreground">{localText('Loading local history…','正在读取本机历史…')}</p>
+            :transcript.view?.status==='consent'||transcript.view?.status==='failed'?<button type="button" onClick={transcript.show} className="mx-auto my-3 block rounded-lg px-3 py-2 text-xs text-primary hover:bg-secondary">
+              {transcript.view.status==='consent'?localText('Show local history','显示本机历史'):localText('Could not load local history. Retry','本机历史读取失败，点击重试')}</button>:null)}
           {detail.loading ? <div className="flex min-h-[240px] items-center justify-center gap-2 text-[13px] text-muted-foreground"><LoaderCircle className="spin size-[17px]" />{tr('loadingChat')}</div> : conversationMessages.length ? (active.agent?mergeSteeredTurns(conversationMessages.map(message=>message.mine?{...message,avatarDataUrl:identity.avatar_data_url,avatarId:identity.user_id}:message)):conversationMessages).map((message) => {
             if (message.notice) {
               const member = subjects.find(subject => subject.id === message.noticeMemberId)
@@ -5409,6 +5587,7 @@ function TeamApp({ identity, onIdentityChange, onLogout }: { identity: Identity;
                 {message.workTitle && <div className="mb-1.5 flex min-w-0 items-center gap-1.5 text-[10px] text-muted-foreground"><BriefcaseBusiness className="size-3 shrink-0" /><span className="truncate" title={message.workTitle}>{message.workTitle}</span></div>}
                 {message.execution && !message.blocks && <RoomExecutionProcess execution={message.execution} open={Boolean(openRoomExecutions[`${active.id}:${message.execution.id}`])} onOpenChange={open => { const key = `${active.id}:${message.execution!.id}`; setOpenRoomExecutions(current => Boolean(current[key]) === open ? current : { ...current, [key]: open }) }} onRefresh={() => { if (active.room) void loadDetail(active, true) }} />}
                 {message.relay ? <RelayCard relay={message.relay} /> : message.suggestion ? <RelaySuggestionCard suggestion={message.suggestion} onRelay={(prefill) => openRelayDialog(prefill)} /> : message.agentJob ? <AgentJobCard job={message.agentJob} /> : <AgentMessageBody message={message} mentionNames={mentionNames} onRetry={retry} autoExpand={Boolean(active.agent || active.room?.conversation_kind === 'agent_team')} />}
+                {message.id.startsWith('cli-reply:')&&message.runId&&nativeActivity.controls(message.runId)}
                 {message.replyTo && <button type="button" disabled={message.replyTo === 'missing'} className={cn('mt-1 flex max-w-full items-baseline gap-1.5 self-start rounded-[8px] border-l-2 border-primary/40 bg-secondary/70 px-2 py-1 text-left text-xs text-muted-foreground transition-colors enabled:hover:bg-secondary', message.mine && 'self-end')} onClick={() => { const target = message.replyTo; if (target && target !== 'missing') jumpToMessage(target.id) }}>{message.replyTo === 'missing' ? <span className="line-clamp-1">{tr('missingOriginal')}</span> : <><b className="max-w-[42%] truncate font-[600] text-muted-foreground">{message.replyTo.author}</b><span className="line-clamp-1 flex-1">{message.replyTo.text.replace(/\s+/g, ' ').slice(0, 60)}</span></>}</button>}
 
 
@@ -5431,16 +5610,29 @@ function TeamApp({ identity, onIdentityChange, onLogout }: { identity: Identity;
                 </div>
               </div>
             </article>
-          }) : active.agent ? <AgentConversationWelcome key={active.id + ':' + (detail.activeSession?.id || 'new')} agent={active.agent} onModelChanged={async () => { await loadSubjects(); if (active) await loadDetail(active, true); await privateControl.refreshEnvironment() }} providerId={privateControl.view?.cloud_config?.provider_id || active.agent.llmProvider} model={privateControl.view?.cloud_config?.model || active.agent.llmModel || tr('noModel')} environment={privateControl.eligible ? environmentStatus(privateControl.view, privateControl.localEnvironment, privateControl.unavailable).label : window.synbeatDesktop ? tr('localRun') : tr('configuredRun')} onChoose={prompt => { setDrafts(current => ({ ...current, [composerKey]: prompt })); requestAnimationFrame(() => composerRef.current?.focus()) }} /> : <div className="flex min-h-[280px] flex-1 flex-col items-center justify-center text-center text-muted-foreground"><MessageCircleMore className="size-7" /><h2 className="mt-3 mb-[5px] text-sm text-foreground">{tr('startChat')}</h2><p className="m-0 max-w-[360px] text-xs leading-[1.55]">{active.kind === 'human' ? tr('firstMessage') : tr('firstPrompt')}</p></div>}
-        {active.agent&&<PrivateExecutionControl control={privateControl} inlineReply={Boolean(liveCloudTask)} inHistory={privateTaskInHistory} />}
-        {window.synbeatDesktop && active.agent && detail.activeSession?.agent_id === active.agent.id && <NativeTaskActivity key={active.agent.id + ':' + detail.activeSession.id} agentId={active.agent.id} sessionId={detail.activeSession.id} />}
+          }) : nativeAgent&&nativeDirectory.historyMode&&historySelection ? null : active.agent ? <AgentConversationWelcome key={active.id + ':' + (detail.activeSession?.id || 'new')} agent={active.agent} onModelChanged={async () => { await loadSubjects(); if (active) await loadDetail(active, true); await privateControl.refreshEnvironment() }} providerId={privateControl.view?.cloud_config?.provider_id || active.agent.llmProvider} model={privateControl.view?.cloud_config?.model || active.agent.llmModel || tr('noModel')} environment={nativeAgent ? runtimeName(nativeAgent)+' · '+(nativeDirectory.grant?.workspace_name||localText('Select a folder','选择工作目录')) : privateControl.eligible ? environmentStatus(privateControl.view, privateControl.localEnvironment, privateControl.unavailable).label : window.synbeatDesktop ? tr('localRun') : tr('configuredRun')} onChoose={prompt => { setDrafts(current => ({ ...current, [composerKey]: prompt })); requestAnimationFrame(() => composerRef.current?.focus()) }} /> : <div className="flex min-h-[280px] flex-1 flex-col items-center justify-center text-center text-muted-foreground"><MessageCircleMore className="size-7" /><h2 className="mt-3 mb-[5px] text-sm text-foreground">{tr('startChat')}</h2><p className="m-0 max-w-[360px] text-xs leading-[1.55]">{active.kind === 'human' ? tr('firstMessage') : tr('firstPrompt')}</p></div>}
+        {nativeAgent&&historySelection&&!otherRuntime&&(nativeDirectory.historyMode||nativeActivity.items.length>0)&&
+          <NativeHandoff key={nativeDirectory.key+':'+historySelection.workspaceGrantId} selection={historySelection}
+            claude={nativeAgent.nativeHarness==='claude-code'} busy={!!nativeActivity.active||!!pendingNative||detail.loading}
+            pendingFork={nativeDirectory.historyMode==='fork'&&!nativeActivity.items.length}/>}
+        {active.agent&&!nativeAgent&&<PrivateExecutionControl control={privateControl} inlineReply={Boolean(liveCloudTask)} inHistory={privateTaskInHistory} />}
         </div>
       </div>
       </div>
       <footer className={cn("conversation-footer relative shrink-0 bg-canvas/95 px-5 pt-[11px] pb-[var(--composer-bottom-gap)]",composerApproval&&"z-20")}>
         {awayFromBottom && <button type="button" aria-label={tr('jumpLatest')} title={tr('jumpLatest')} onClick={scrollToBottom} className="absolute bottom-[calc(100%+12px)] left-1/2 z-[7] grid size-9 -translate-x-1/2 place-items-center rounded-full border border-border bg-card text-muted-foreground shadow-panel transition-colors hover:bg-secondary hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"><ArrowDown className="size-[18px]" /></button>}
         <div className="chat-composer relative mx-auto w-[min(760px,100%)] rounded-[13px] border border-input bg-card px-2.5 pt-[9px] pb-[7px] shadow-[0_8px_28px_-17px_rgb(15_23_42/0.34)] transition-[border-color,box-shadow] focus-within:border-ring/40 focus-within:ring-[3px] focus-within:ring-primary/10">
-          {approvalPanel || <>
+          {approvalPanel || (otherRuntime&&active.agent&&!detail.loading?<div data-testid="runtime-history-readonly" className="flex flex-wrap items-center gap-3 px-1 py-1.5">
+            <p role="status" className="min-w-[150px] flex-1 text-xs leading-relaxed text-muted-foreground">
+              {otherRuntime==='managed'
+                ?localText('Read-only. Switch back to a built-in runtime to continue this chat.','此会话只读。切回内置运行方式后可继续对话。')
+                :localText('Read-only. To continue, reconnect the original tool on its computer.','此会话只读。切回原电脑上的工具连接后可继续对话。')}
+            </p>
+            {(!nativeAgent||window.synbeatDesktop)&&<button type="button" onClick={newSession} disabled={activeStreaming||!!pendingNative||!!nativeActivity.active||nativeDirectory.restoring}
+              className="flex shrink-0 items-center gap-1 rounded-lg bg-secondary px-3 py-2 text-xs font-medium hover:bg-accent disabled:opacity-50">
+              <Plus className="size-3.5"/>{nativeAgent?localText('New chat with '+runtimeName(nativeAgent),'用 '+runtimeName(nativeAgent)+' 新建会话'):tr('startSession')}
+            </button>}
+          </div>:<>
           {showMentions && <div id="room-mentions" role="listbox" aria-label={tr('members')} className="absolute right-0 bottom-[calc(100%+9px)] left-0 z-[8] max-h-[330px] overflow-y-auto rounded-xl border border-border/80 bg-popover p-[7px] text-popover-foreground shadow-float"><div className="flex items-center gap-1.5 px-2 pt-1.5 pb-2 text-[11px] font-medium text-muted-foreground [&_svg]:size-3.5 [&_svg]:text-primary"><AtSign />{tr('mentionPicker')}</div>{mentionCandidates.length ? mentionCandidates.map((subject,index) => <button role="option" id={"room-mention-"+index} aria-selected={index===mentionIndex} tabIndex={-1} type="button" key={subject.id} className="aria-selected:bg-accent flex w-full cursor-pointer items-center gap-2.5 rounded-lg bg-transparent px-2 py-[7px] text-left transition-colors hover:bg-accent/60 focus-visible:bg-accent/60" onMouseDown={event=>event.preventDefault()} onClick={() => insertMention(subject)}><Avatar subject={subject} small /><span className="flex min-w-0 flex-1 flex-col"><strong className="flex min-w-0 items-baseline text-xs font-semibold"><span className="truncate">{subject.name}</span><AgentOwner owner={subject.agent?.createdBy} /></strong><small className="mt-0.5 truncate text-[10px] text-muted-foreground">{subject.kind === 'agent' ? tr('collaborator') : subject.meta}</small></span><b className="rounded-[5px] bg-primary/10 px-1.5 py-[3px] text-[9px] font-semibold text-primary">{subject.kind === 'agent' ? 'Agent' : tr('member')}</b></button>) : <div className="px-2.5 py-[22px] text-center text-[11px] text-muted-foreground">{tr('noMentions')}</div>}</div>}
           {activeQueuedMessages.length > 0 && <div className="absolute right-0 bottom-[calc(100%+9px)] left-0 z-[8] overflow-hidden rounded-xl border border-border/80 bg-popover text-popover-foreground shadow-float">
             <button type="button" className="flex w-full items-center gap-2 px-3 py-2 text-left transition-colors hover:bg-accent/50" onClick={() => setQueueCollapsed((collapsed) => !collapsed)} aria-expanded={!queueCollapsed}>
@@ -5484,21 +5676,23 @@ function TeamApp({ identity, onIdentityChange, onLogout }: { identity: Identity;
             if (event.key === 'Enter' && !mobile && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); if (activeStreaming || privateQueueing) queueDraftDuringRun(); else void send() } }} placeholder={agentRunActive ? tr('continuePrompt', {name: active.name}) : active.room ? (active.room.conversation_kind === 'agent_team' ? tr('teamPrompt') : tr('roomPrompt')) : tr('messageTo', {name: active.name})} rows={2} disabled={detail.loading || conversationReadOnly} />
           <div className="flex items-center justify-end gap-[9px]">
             <div className="composer-tools mr-auto flex items-center">
-              <button type="button" aria-label={tr('attach')} title={(privateControl.hubManaged || privateControl.enabled) && !privateAttachmentWorkspace ? tr('attachHelp') : undefined} className="grid size-[29px] cursor-pointer place-items-center rounded-[7px] bg-transparent text-muted-foreground transition-colors hover:bg-accent/60 hover:text-foreground disabled:cursor-default disabled:opacity-35 [&_svg]:size-[15px]" disabled={activeStreaming || privateQueueing || posting || ((privateControl.hubManaged || privateControl.enabled) && !privateAttachmentWorkspace) || (unifiedFirst && !detail.activeSession) || conversationReadOnly} onClick={() => attachmentInputRef.current?.click()}><Paperclip /></button>
+              <button type="button" aria-label={tr('attach')} title={nativeAgent?localText('Attachments are unavailable here. Use files in the authorized folder.','此运行方式暂不支持附件，请使用授权目录中的文件。'):(privateControl.hubManaged || privateControl.enabled) && !privateAttachmentWorkspace ? tr('attachHelp') : undefined} className="grid size-[29px] cursor-pointer place-items-center rounded-[7px] bg-transparent text-muted-foreground transition-colors hover:bg-accent/60 hover:text-foreground disabled:cursor-default disabled:opacity-35 [&_svg]:size-[15px]" disabled={Boolean(nativeAgent) || activeStreaming || privateQueueing || posting || ((privateControl.hubManaged || privateControl.enabled) && !privateAttachmentWorkspace) || (unifiedFirst && !detail.activeSession) || conversationReadOnly} onClick={() => attachmentInputRef.current?.click()}><Paperclip /></button>
               <input ref={attachmentInputRef} type="file" multiple className="hidden" onChange={(event) => { const picked = Array.from(event.target.files || []); if (composerKey) setSubjectAttachments(composerKey, (current) => [...current, ...picked].slice(0, 10)); event.target.value = '' }} />
               <button type="button" aria-label={tr('mention')} className={cn('grid size-[29px] cursor-pointer place-items-center rounded-[7px] bg-transparent transition-colors hover:bg-accent/60 hover:text-foreground [&_svg]:size-[15px]', mentionsOpen ? 'bg-primary/10 text-primary hover:bg-primary/15 hover:text-primary' : 'text-muted-foreground', !active.room && 'hidden')} onClick={openMentions}><AtSign /></button>
               <button type="button" aria-label={tr('linkWork')} title={tr('linkWork')} className={cn('grid size-[29px] cursor-pointer place-items-center rounded-[7px] bg-transparent text-muted-foreground transition-colors hover:bg-accent/60 hover:text-foreground [&_svg]:size-[15px]', !active.room && 'hidden')} onClick={() => void openWorkLink()}><Link2 /></button>
               {active.room && !identity.hub_capabilities?.durable_events && <RoomPermissionModeSelect room={window.synbeatDesktop?{...active.room,permission_mode:localRoomPermissionModes[active.room.id]||'request'}:active.room} busy={updatingRoomPermission} bypassAllowed={bypassAllowed} cloudModes={cloudModes} onChange={(mode) => void updateRoomPermissionMode(mode)} />}
-              {window.synbeatDesktop && active.agent?.nativeRuntimeConnectionId && detail.activeSession && <NativePermissionModeSelect key={active.agent.id+':'+detail.activeSession.id} agentId={active.agent.id} sessionId={detail.activeSession.id} onError={setError}/>}
+              {window.synbeatDesktop && nativeAgent && detail.activeSession?.agent_id===nativeAgent.id && (nativeAgent.nativeHarness==='claude-code'
+                ? <DirectPermissionModeSelect value="request" nativeTool="claude-code" readOnly={nativeDirectory.grant?.read_only} bypassAllowed={false} onChange={()=>{}}/>
+                : <NativePermissionModeSelect key={nativeAgent.id+':'+detail.activeSession.id+':'+nativeDirectory.grant?.id} agentId={nativeAgent.id} sessionId={detail.activeSession.id} readOnly={nativeDirectory.grant?.read_only} onError={setError}/>)}
               {active.agent && !active.agent.nativeRuntimeConnectionId && (privatePermissionMode || (!privateControl.hubManaged && !privateControl.enabled && !(unifiedFirst && !detail.activeSession))) && <DirectPermissionModeSelect value={privatePermissionMode || directPermissionMode} bypassAllowed={bypassAllowed} cloudModes={cloudModes} privateModes={privateModes} cloudSandbox={privateBinding?.execution_target === 'cloud_sandbox'} cloudNetwork={privateCloudNetwork} readOnly={privateBinding?.read_only} busy={Boolean(privateModes && privateControl.permissionBusy)} onReauthorize={reauthorizePrivateWorkspace} onChange={(mode) => {
                 if (privateModes && (mode === 'request' || mode === 'auto' || mode === 'full')) void privateControl.setPermissionMode(mode).catch(() => undefined)
                 else setDirectPermissionModes((current) => ({ ...current, [directPermissionKey]: mode }))
               }} />}
             </div>
-            <span className="text-[10px] text-muted-foreground">{(activeStreaming || privateQueueing) && draft.trim() ? tr('enterQueue') : agentRunActive ? tr('generating') : tr('enterSend')}</span>
-            <button type="button" className={cn('grid size-[29px] cursor-pointer place-items-center rounded-[7px] transition-colors disabled:cursor-default disabled:opacity-30 [&_svg]:size-[15px]', stopInComposer ? 'border border-border bg-card text-destructive hover:bg-destructive/5 [&_svg]:size-[11px] [&_svg]:fill-current' : 'bg-primary text-primary-foreground hover:bg-primary/90')} onClick={() => { if (stopInComposer) { if (privateControl.active) void privateControl.control('cancel').catch(() => undefined); else void stopAgent() } else if (activeStreaming || privateQueueing) queueDraftDuringRun(); else void send() }} disabled={stopInComposer ? composerStopping : ((!draft.trim() && !attachments.length) || detail.loading || conversationReadOnly || posting)} data-composer-action={stopInComposer ? 'stop' : 'send'} aria-label={stopInComposer ? tr('stopAgent') : posting ? tr('sending') : tr('send')}>{stopInComposer ? (composerStopping ? <LoaderCircle className="spin fill-none" /> : <Square />) : <ArrowUp />}</button>
+            <span className="text-[10px] text-muted-foreground">{nativeDirectory.restoring?localText('Restoring folder…','正在恢复目录…'):(activeStreaming || privateQueueing) && draft.trim() ? tr('enterQueue') : agentRunActive ? tr('generating') : tr('enterSend')}</span>
+            <button type="button" className={cn('grid size-[29px] cursor-pointer place-items-center rounded-[7px] transition-colors disabled:cursor-default disabled:opacity-30 [&_svg]:size-[15px]', stopInComposer ? 'border border-border bg-card text-destructive hover:bg-destructive/5 [&_svg]:size-[11px] [&_svg]:fill-current' : 'bg-primary text-primary-foreground hover:bg-primary/90')} onClick={() => { if (stopInComposer) { if(nativeActivity.active) void nativeActivity.stop(); else if (privateControl.active) void privateControl.control('cancel').catch(() => undefined); else void stopAgent() } else if (activeStreaming || privateQueueing) queueDraftDuringRun(); else void send() }} disabled={stopInComposer ? composerStopping : ((!draft.trim() && !attachments.length) || detail.loading || nativeDirectory.restoring || conversationReadOnly || posting)} data-composer-action={stopInComposer ? 'stop' : 'send'} aria-label={stopInComposer ? tr('stopAgent') : posting ? tr('sending') : tr('send')}>{stopInComposer ? (composerStopping ? <LoaderCircle className="spin fill-none" /> : <Square />) : <ArrowUp />}</button>
           </div>
-          </>}
+          </>)}
         </div>
       </footer>
       </div>
@@ -5534,7 +5728,11 @@ function TeamApp({ identity, onIdentityChange, onLogout }: { identity: Identity;
         {conversationDrawer}
       </DialogContent>
     </Dialog> : <div className={cn('conversation-sidebar-host', drawerOpen ? 'contents' : 'hidden')}><PanelVisibility visible={drawerOpen}>{conversationDrawer}</PanelVisibility></div>}
-    {privateControl.eligible&&<ExecutionEnvironmentDialog control={privateControl} nativeAgentId={active?.agent?.nativeRuntimeConnectionId ? active.agent.id : undefined} localBusy={activeStreaming} onPermissions={() => { if (active?.agent) openAgentPermissions(active.agent.id) }} />}
+    {browserSelection&&historyAgent===nativeAgent?.id&&<NativeHistoryDialog key={nativeDirectory.key} selection={browserSelection}
+      claude={nativeAgent?.nativeHarness==='claude-code'} folder={nativeDirectory.grant?.location||nativeDirectory.grant?.workspace_name||''}
+      close={()=>setHistoryAgent('')} attach={attachNativeHistory}/>}
+    {nativeAgent && nativeDirectory.open && detail.activeSession?.agent_id===nativeAgent.id && <NativeDirectoryDialog switchFolder={switchNativeFolder} locked={!!pendingNative||!!nativeActivity.active||nativeActivity.items.some(i=>i.task.requiresReview)||detail.loading} owned={nativeAgent.createdBy===identity.username} key={nativeDirectory.key} agent={nativeAgent} session={detail.activeSession.id} control={nativeDirectory} onPermissions={()=>openAgentPermissions(nativeAgent.id)}/>}
+    {!nativeAgent&&privateControl.eligible&&<ExecutionEnvironmentDialog agentId={active?.agent?.createdBy===identity.username?active?.agent?.id:undefined} control={privateControl} localBusy={activeStreaming} onPermissions={() => { if (active?.agent) openAgentPermissions(active.agent.id) }} />}
     {relayDraft && active?.room && <Dialog open onOpenChange={(open) => { if (!open && !relaying) setRelayDraft(null) }}>
       <DialogContent className="max-w-[440px]" onOpenAutoFocus={(event) => event.preventDefault()}>
         <DialogHeader>

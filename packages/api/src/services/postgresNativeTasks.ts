@@ -13,7 +13,7 @@ const submission=z.object({request_id:identifier,message:z.string().min(1).max(2
 type Selection=z.infer<typeof selection>
 type Row=Record<string,any>
 type PoolClient=Parameters<Parameters<PostgresDatabase['withScope']>[1]>[0]
-type Target=Selection&{organizationId:string;ownerUserId:number;nodeId:string;nodeEpoch:string;workspaceRef:string;workspaceGrantToken:string;permissionMode:NativeRuntimeRunGrant['permissionMode']}
+type Target=Selection&{harness?:NativeRuntimeRunGrant['harness'];organizationId:string;ownerUserId:number;nodeId:string;nodeEpoch:string;workspaceRef:string;workspaceGrantToken:string;permissionMode:NativeRuntimeRunGrant['permissionMode']}
 const terminal=(state:string)=>!['queued','running','cancelling'].includes(state)
 const missing=()=>new HttpError(404,'原生任务或授权不存在。')
 const conflict=()=>new HttpError(409,'原生执行来源、设备或空间授权已变化。')
@@ -47,7 +47,8 @@ export class PostgresNativeTaskService {
     const grant=(await c.query('SELECT * FROM public.device_workspace_grants WHERE id=$1 AND agent_id=$2 AND node_id=$3 AND node_epoch=$4 AND enabled FOR SHARE',
       [input.workspaceGrantId,input.agentId,node.id,node.epoch])).rows[0]
     if(!agent||!session||!grant)throw conflict()
-    return {...input,organizationId:this.scope.organizationId,ownerUserId:this.scope.userId,nodeId:node.id,nodeEpoch:node.epoch,
+    if(grant.workspace_ref.startsWith('native-project:')&&(!grant.workspace_ref.startsWith('native-project:'+input.connectionId+':')||grant.file_access||grant.project_memory))throw conflict()
+    return {...input,...(connection.harness_kind==='claude-code'?{harness:'claude-code' as const}:{}),organizationId:this.scope.organizationId,ownerUserId:this.scope.userId,nodeId:node.id,nodeEpoch:node.epoch,
       workspaceRef:grant.workspace_ref,workspaceGrantToken:grant.grant_id,permissionMode:grant.read_only?'read-only':'workspace-write'}
   }
   private async configuration(c:PoolClient,target:Target):Promise<NativeRuntimeConfiguration>{
@@ -58,8 +59,31 @@ export class PostgresNativeTaskService {
   private payload(id:string,message:string,deadline:Date,target:Target,config:NativeRuntimeConfiguration,now:Date):NativeRuntimeRunGrant{
     return {version:1,kind:'native-runtime',organizationId:target.organizationId,ownerUserId:target.ownerUserId,nodeId:target.nodeId,nodeEpoch:target.nodeEpoch,
       connectionId:target.connectionId,bindingRevision:target.bindingRevision,agentId:target.agentId,systemSessionId:target.sessionId,runId:id,
-      workspaceRef:target.workspaceRef,permissionMode:target.permissionMode,harness:'codex',...config,requestDigest:nativeRuntimeRequestDigest(message),
+      workspaceRef:target.workspaceRef,permissionMode:target.permissionMode,harness:target.harness??'codex',...config,requestDigest:nativeRuntimeRequestDigest(message),
       issuedAt:now.toISOString(),expiresAt:new Date(Math.min(now.getTime()+45000,deadline.getTime())).toISOString()}
+  }
+  // The authenticated desktop supplies an opaque project identifier. Neither
+  // the local path nor transcript metadata is stored in the Hub.
+  project(credential:DeviceCredential,input:unknown){
+    const body=parse(z.object({agentId:identifier,connectionId:z.string().uuid(),bindingRevision:z.number().int().positive(),
+      projectId:z.string().uuid(),restore:z.boolean()}).strict(),input)
+    return this.devices.withDevice(credential,async(c,node)=>{
+      const binding=await c.query(`SELECT a.id FROM public.agents a
+        JOIN public.agent_runtime_bindings b ON b.agent_id=a.id
+        JOIN public.native_runtime_connections n ON n.id=b.connection_id
+        WHERE a.id=$1 AND a.user_id=$2 AND n.id=$3 AND b.revision=$4 AND n.node_id=$5 AND n.revoked_at IS NULL`,
+        [body.agentId,this.scope.userId,body.connectionId,body.bindingRevision,node.id])
+      if(!binding.rowCount)throw conflict()
+      const ref='native-project:'+body.connectionId+':'+body.projectId
+      const old=(await c.query('SELECT * FROM public.device_workspace_grants WHERE agent_id=$1 AND node_id=$2 AND workspace_ref=$3 FOR UPDATE',[body.agentId,node.id,ref])).rows[0]
+      if(old&&(!old.enabled||old.project_memory||old.file_access||old.read_only)||!old&&body.restore)throw conflict()
+      const id=old?.id??randomUUID()
+      if(!old)await c.query(`INSERT INTO public.device_workspace_grants(id,organization_id,user_id,agent_id,node_id,node_epoch,workspace_ref,workspace_name,
+         read_only,project_memory,file_access,enabled,version,grant_id) VALUES($1,$2,$3,$4,$5,$6,$7,'Native project',false,false,false,true,1,$8)`,
+         [id,this.scope.organizationId,this.scope.userId,body.agentId,node.id,node.epoch,ref,randomUUID()])
+      else if(old.node_epoch!==node.epoch)await c.query('UPDATE public.device_workspace_grants SET node_epoch=$2 WHERE id=$1',[id,node.epoch])
+      return {id,workspaceRef:ref,nodeId:node.id,agentId:body.agentId}
+    })
   }
   prepare(credential:DeviceCredential,input:unknown){
     const body=parse(preparation,input)
@@ -105,6 +129,7 @@ export class PostgresNativeTaskService {
     const selection=await this.transaction(async c=>{
       const binding=(await c.query('SELECT connection_id,revision FROM public.agent_runtime_bindings WHERE agent_id=$1',[agentId])).rows[0]
       if(!binding?.connection_id)return null
+      if((await c.query('SELECT harness_kind FROM public.native_runtime_connections WHERE id=$1',[binding.connection_id])).rows[0]?.harness_kind!=='codex')throw new HttpError(422,'此原生工具不支持压缩会话。')
       if(instructions?.trim())throw new HttpError(422,'原生 Codex 使用线程自身的压缩设置。')
       const prior=(await c.query(`SELECT workspace_grant_id FROM public.native_runtime_tasks
         WHERE agent_id=$1 AND session_id=$2 AND connection_id=$3 AND state='completed' ORDER BY created_at DESC LIMIT 1`,
@@ -127,6 +152,11 @@ export class PostgresNativeTaskService {
       }
       if((await c.query('SELECT 1 FROM public.execution_jobs WHERE request_id=$1',[body.request_id])).rowCount)throw conflict()
       const target=await this.target(c,selected)
+      // Preserve idempotent retries above. A new turn must use the original chat's runtime.
+      const origin=(await c.query(`SELECT last_sequence,(SELECT connection_id FROM public.native_runtime_tasks
+        WHERE session_id=$1 ORDER BY created_at DESC,id DESC LIMIT 1) AS connection_id FROM public.sessions WHERE id=$1`,[sessionId])).rows[0]
+      if(!origin||(origin.connection_id?origin.connection_id!==target.connectionId:origin.last_sequence>0))
+        throw new HttpError(409,'此会话使用其他运行方式。请切回原运行方式，或新建会话。')
       const policy=await this.policy(c,agentId,sessionId)
       if(policy.reason)throw new HttpError(409,'运行策略不允许此原生任务。')
       const config=await this.configuration(c,target)

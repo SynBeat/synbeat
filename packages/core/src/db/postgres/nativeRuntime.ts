@@ -16,9 +16,9 @@ const select=`SELECT c.*,n.name,n.revoked_at IS NULL AND n.heartbeat_at>clock_ti
   FROM public.native_runtime_connections c JOIN public.execution_devices n ON n.id=c.node_id
   JOIN public.memberships m ON m.organization_id=n.organization_id AND m.user_id=n.user_id JOIN public.users u ON u.id=n.user_id`
 function view(row:Row):NativeRuntimeConnection{return {
-  id:row.id,organizationId:row.organization_id,ownerUserId:row.user_id,harnessKind:'codex',
+  id:row.id,organizationId:row.organization_id,ownerUserId:row.user_id,harnessKind:row.harness_kind,
   host:{kind:'device',nodeId:row.node_id,name:row.name,online:row.online},
-  status:row.revoked_at?'revoked':row.online?'needs_setup':'offline',execution:'unsupported',
+  status:row.revoked_at?'revoked':row.online?'online':'offline',
   createdAt:row.created_at.toISOString(),revokedAt:row.revoked_at?.toISOString()??null,
 }}
 
@@ -47,15 +47,15 @@ export class PostgresNativeRuntimeStore {
     })
   }
   register(deviceId:string,harnessKind:string){
-    if(typeof deviceId!=='string'||!deviceId.startsWith('desktop-')||!uuid(deviceId.slice(8))||harnessKind!=='codex')throw invalid()
+    if(typeof deviceId!=='string'||!deviceId.startsWith('desktop-')||!uuid(deviceId.slice(8))||!['codex','claude-code'].includes(harnessKind))throw invalid()
     return this.transaction(async c=>{
       const node=(await c.query(`SELECT n.id FROM public.execution_devices n JOIN public.memberships m
         ON m.organization_id=n.organization_id AND m.user_id=n.user_id JOIN public.users u ON u.id=n.user_id
         WHERE n.device_id=$1 AND n.revoked_at IS NULL AND n.membership_version=m.access_version AND n.user_token_version=u.token_version FOR UPDATE OF n`,[deviceId])).rows[0]
       if(!node)throw conflict()
-      const existing=(await c.query("SELECT id FROM public.native_runtime_connections WHERE node_id=$1 AND harness_kind='codex' AND revoked_at IS NULL",[node.id])).rows[0]
+      const existing=(await c.query("SELECT id FROM public.native_runtime_connections WHERE node_id=$1 AND harness_kind=$2 AND revoked_at IS NULL",[node.id,harnessKind])).rows[0]
       const connectionId=existing?.id??randomUUID()
-      if(!existing)await c.query("INSERT INTO public.native_runtime_connections(id,organization_id,user_id,node_id,harness_kind) VALUES($1,$2,$3,$4,'codex')",[connectionId,this.scope.organizationId,this.scope.userId,node.id])
+      if(!existing)await c.query("INSERT INTO public.native_runtime_connections(id,organization_id,user_id,node_id,harness_kind) VALUES($1,$2,$3,$4,$5)",[connectionId,this.scope.organizationId,this.scope.userId,node.id,harnessKind])
       return view(await this.connection(c,connectionId))
     })
   }

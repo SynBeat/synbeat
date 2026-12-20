@@ -1,4 +1,4 @@
-import { LocalDataError, PrivateStore } from './privateStore.js'
+import { LocalDataError, PrivateStore, type PrivateAgentProfile } from './privateStore.js'
 import { collaborationIdentity, importPrivateAgent, privateAgentProfile } from './privateAgents.js'
 
 export type HubMutation = (path: string, input: { method: 'POST' | 'PATCH' | 'DELETE'; body?: unknown; signal?: AbortSignal }) => Promise<Response>
@@ -32,10 +32,13 @@ export class PrivateAgentService {
         try {
           const local = this.store.profile(String(agent.id))
           const nativeRuntimeConnectionId = typeof agent.nativeRuntimeConnectionId === 'string' || agent.nativeRuntimeConnectionId === null ? agent.nativeRuntimeConnectionId : local.nativeRuntimeConnectionId
+          const nativeRuntimeRevision = typeof agent.nativeRuntimeRevision === 'number' ? agent.nativeRuntimeRevision : local.nativeRuntimeRevision
+          const nativeHarness = agent.nativeHarness === 'codex' || agent.nativeHarness === 'claude-code' ? agent.nativeHarness : nativeRuntimeConnectionId ? local.nativeHarness : null
+          const hubRevision = typeof agent.revision === 'number' ? agent.revision : local.hubRevision
           const name = this.shared ? String(agent.name) : local.name
           const avatarDataUrl = this.shared ? agent.avatarDataUrl as string || null : local.avatarDataUrl
-          if (local.name !== name || local.avatarDataUrl !== avatarDataUrl || local.nativeRuntimeConnectionId !== nativeRuntimeConnectionId) {
-            this.store.saveProfile({ ...local, name, avatarDataUrl, nativeRuntimeConnectionId, revision: local.revision + 1, updatedAt: new Date().toISOString() })
+          if (local.name !== name || local.avatarDataUrl !== avatarDataUrl || local.nativeRuntimeConnectionId !== nativeRuntimeConnectionId || local.nativeRuntimeRevision !== nativeRuntimeRevision || local.nativeHarness !== nativeHarness || local.hubRevision !== hubRevision) {
+            this.store.saveProfile({ ...local, name, avatarDataUrl, nativeRuntimeConnectionId, nativeRuntimeRevision, nativeHarness, hubRevision, revision: local.revision + 1, updatedAt: new Date().toISOString() })
           }
           if (this.shared) this.store.markSharedAgent(local.id)
         } catch (e) { if (!(e instanceof LocalDataError && e.status === 404)) throw e }
@@ -69,6 +72,21 @@ export class PrivateAgentService {
     if (input.expected_revision !== undefined && !Number.isSafeInteger(input.expected_revision)) throw new LocalDataError(422, '智能体版本无效。')
     const profile=privateAgentProfile(input,this.owner,existing)
     if(input.expected_revision!==undefined&&input.expected_revision!==existing.revision)throw new LocalDataError(409,'智能体已修改，请刷新后重试。')
+    if (input.runtime_binding !== undefined) {
+      if(!this.shared || !this.store.isSharedAgent(id) || !existing.hubRevision)throw new LocalDataError(409,'请刷新智能体并确认 Hub 已更新。')
+      const runtime = input.runtime_binding as {connection_id?:unknown; expected_revision?:unknown}
+      if (!runtime || (runtime.connection_id!==null && typeof runtime.connection_id!=='string') || !Number.isSafeInteger(runtime.expected_revision))throw new LocalDataError(422,'运行方式无效。')
+      // Private prompt and local harness settings are not part of the Hub identity.
+      const response=await this.writeHub?.('/api/agents/'+encodeURIComponent(id),{method:'PATCH',body:{
+        name:profile.name,avatar_data_url:profile.avatarDataUrl,expected_revision:existing.hubRevision,
+        runtime_binding:{connection_id:runtime.connection_id,expected_revision:runtime.expected_revision},
+        ...(runtime.connection_id===null?{harness_kind:profile.harnessKind,llm_provider:profile.llmProvider,llm_model:profile.llmModel}:{})
+      }})
+      if(!response?.ok)throw new LocalDataError(response?.status||503,'运行方式未切换。请检查连接、未结束的任务并刷新资料。')
+      const saved=await response.json() as Partial<PrivateAgentProfile>
+      if(saved.id!==id||saved.nativeRuntimeConnectionId!==runtime.connection_id)throw new LocalDataError(409,'请刷新后核对运行方式。')
+      return this.store.saveProfile({...profile,hubRevision:saved.revision,nativeRuntimeConnectionId:saved.nativeRuntimeConnectionId,nativeRuntimeRevision:saved.nativeRuntimeRevision,nativeHarness:saved.nativeHarness},existing.revision)
+    }
     if(this.shared&&this.store.isSharedAgent(id)&&('name' in input||'avatar_data_url' in input)){
       const response=await this.writeHub?.('/api/agents/'+encodeURIComponent(id),{method:'PATCH',body:{name:profile.name,avatar_data_url:profile.avatarDataUrl}})
       this.store.assertOpen();if(!response?.ok)throw new LocalDataError(response?.status||503,'Hub 身份更新失败，请重试。')

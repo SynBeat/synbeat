@@ -154,8 +154,8 @@ export function usePrivateExecutionControl(agentId:string|undefined,session:Agen
   useEffect(()=>{if(requiresSetup&&opened.current!==scope){opened.current=scope;setEnvironmentOpen(true)}},[requiresSetup,scope])
   return {scope,eligible,hubManaged,hubDevice,fixedWorkspace,ownsDeviceWorkspace,view,error,busy,permissionBusy,unavailable,localEnvironment,environmentOpen:!fixedWorkspace&&Boolean(environmentDialog),setEnvironmentOpen,reauthorizeWorkspace:()=>setEnvironmentDialog('reauthorize'),reauthorizingWorkspace:environmentDialog==='reauthorize',refreshEnvironment:async()=>{const candidate=await refreshLocal().catch(()=>null);return [await refresh(),candidate] as const},requiresSetup,
     pickWorkspace:async()=>{let selected:string|undefined;await act(async()=>{const value=await api.pickExecutionWorkspace(agentId!,session!.id);selected=value.selected_id;if(current.current===scope)setLocal({scope,value})});return selected},
-    selectAgentWorkspace:(id:string,mode:PrivateExecutionMode,config?:{provider_id:string;model:string}|null)=>act(async()=>{
-      const grant=view?.device_workspaces?.find(item=>item.id===id)
+    selectAgentWorkspace:(id:string,mode:PrivateExecutionMode,config?:{provider_id:string;model:string}|null,selected?:import('@synbeat/types').AgentDeviceWorkspaceGrant)=>act(async()=>{
+      const grant=view?.device_workspaces?.find(item=>item.id===id)??(selected?.agent_id===agentId&&selected?.id===id?selected:undefined)
       if(view?.settings_version!==undefined&&(!grant?.version||!grant.grant_id))throw new Error(localText("Workspace permissions changed. Refresh and retry.", "工作区授权信息已变化，请刷新后重试。"))
       await api.selectAgentWorkspace(agentId!,session!.id,id,mode,config,view?.settings_version===undefined?undefined:{version:view.settings_version,grant_version:grant!.version!,expected_grant_id:grant!.grant_id!})
       history.current()
@@ -245,7 +245,7 @@ export function usePrivateExecutionControl(agentId:string|undefined,session:Agen
   }
 }
 export type Control=ReturnType<typeof usePrivateExecutionControl>
-export function PrivateEnvironmentTrigger({control,loading=false,onOpen}:{control:Control;loading?:boolean;onOpen?:()=>void}){
+export function PrivateEnvironmentTrigger({control,loading=false,onOpen,native}:{native?:{name?:string;title?:string;restoring?:boolean};control:Control;loading?:boolean;onOpen?:()=>void}){
   const {view,localEnvironment,unavailable}=control
   const current=!loading&&control.eligible
   const status=current?environmentStatus(view,localEnvironment,unavailable):null
@@ -255,8 +255,8 @@ export function PrivateEnvironmentTrigger({control,loading=false,onOpen}:{contro
   const location=sandbox?localText("Cloud sandbox", "云端沙箱"):binding?.device_name
   const activeModel=view?.cloud_config?.model
   const modelDiffers=Boolean(view?.cloud_config_overridden&&view.agent_model&&(view.cloud_config?.provider_id!==view.agent_model.provider_id||view.cloud_config?.model!==view.agent_model.model))
-  const open=control.fixedWorkspace?undefined:onOpen||(current?()=>control.setEnvironmentOpen(true):undefined)
-  return <Button type="button" variant="ghost" size="sm" aria-label={localText("Execution environment", "执行环境")} title={loading?localText("Loading execution environment", "正在加载执行环境"):open?[location,binding?.workspace_name,activeModel?(currentLanguage() === 'en' ? `Model ${activeModel}${view?.cloud_config_overridden?localText(" (chat override)", "（本会话指定）"):''}` : `模型 ${activeModel}${view?.cloud_config_overridden?'（本会话指定）':''}`):undefined,status?.label].filter(Boolean).join(' · '):localText("This chat does not support environment changes", "当前会话不支持更改执行环境")} data-testid="execution-environment-trigger" data-ready={status?.ready??false} disabled={loading||control.busy||!open} onClick={open}><SlidersHorizontal/><span className="truncate">{binding?.workspace_name||localText("Execution environment", "执行环境")}</span>{modelDiffers&&<span className="shrink-0 rounded bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-400">{localText("Model pinned", "已固定模型")}</span>}{!modelDiffers&&status&&(!status.ready||offlineSandbox)&&<span className="shrink-0 text-[10px] text-muted-foreground">{status.ready?localText("Tools offline", "工具无网络"):status.label}</span>}</Button>
+  const open=native?(window.synbeatDesktop?onOpen:undefined):control.fixedWorkspace?undefined:onOpen||(current?()=>control.setEnvironmentOpen(true):undefined)
+  return <Button type="button" variant="ghost" size="sm" aria-label={localText("Execution environment", "执行环境")} title={native?.title??(loading?localText("Loading execution environment", "正在加载执行环境"):open?[location,binding?.workspace_name,activeModel?(currentLanguage() === 'en' ? `Model ${activeModel}${view?.cloud_config_overridden?localText(" (chat override)", "（本会话指定）"):''}` : `模型 ${activeModel}${view?.cloud_config_overridden?'（本会话指定）':''}`):undefined,status?.label].filter(Boolean).join(' · '):localText("This chat does not support environment changes", "当前会话不支持更改执行环境"))} data-testid="execution-environment-trigger" data-ready={native?Boolean(native.name):status?.ready??false} disabled={loading||control.busy||!open} onClick={open}><SlidersHorizontal/><span className="truncate">{native?.restoring?localText("Restoring folder…","正在恢复目录…"):(native?native.name:binding?.workspace_name)||localText("Execution environment", "执行环境")}</span>{modelDiffers&&<span className="shrink-0 rounded bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-400">{localText("Model pinned", "已固定模型")}</span>}{!modelDiffers&&status&&(!status.ready||offlineSandbox)&&<span className="shrink-0 text-[10px] text-muted-foreground">{status.ready?localText("Tools offline", "工具无网络"):status.label}</span>}</Button>
 }
 
 export function PrivateExecutionControl({control,inHistory,inlineReply=false}:{control:Control;inHistory:boolean;inlineReply?:boolean}){

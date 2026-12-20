@@ -41,6 +41,17 @@ export function matchesNoProxy(url: URL, rules: string): boolean {
   })
 }
 
+/** A CLI can only express a single HTTPS proxy. Adopt a simple system
+ * loopback proxy only if both OpenAI origins use it and no override exists. */
+export function nativeLocalProxy(env: NodeJS.ProcessEnv, chat: string, api: string) {
+  if (['HTTP_PROXY','HTTPS_PROXY','ALL_PROXY'].some(name=>environmentValue(env,name)) || chat!==api) return
+  const excluded=environmentValue(env,'NO_PROXY')
+  if (['https://chatgpt.com','https://api.openai.com'].some(url=>matchesNoProxy(new URL(url),excluded)))return
+  const match=/^PROXY (127\.0\.0\.1|localhost|\[::1\]):([1-9]\d{0,4})$/i.exec(chat)
+  if(!match||Number(match[2])>65535)return
+  return 'http://'+match[1]+':'+match[2]
+}
+
 function environmentValue(env: NodeJS.ProcessEnv, name: string) { return (env[name] || '').trim() || (env[name.toLowerCase()] || '').trim() }
 export function environmentProxy(env: NodeJS.ProcessEnv, protocol: string): ProxyRoute | undefined {
   const value = environmentValue(env, ['https:', 'wss:'].includes(protocol) ? 'HTTPS_PROXY' : 'HTTP_PROXY') || environmentValue(env, 'ALL_PROXY')

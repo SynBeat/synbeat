@@ -58,7 +58,7 @@ export function createStoredDeviceRoutes(identity:IdentityStore,database:Postgre
     // Resolve signing configuration before committing a registration rotation.
     const publicKey=runGrantPublicKeyPem(signingEnv)
     const registered=await store(c).register(body.deviceId,body.name,body.capabilities)
-    return c.json({...registered,publicKey,control:{managedTasks:false,sqlManagedTasks:false,sqlCloudTools:true,nativeTasks:Boolean(signingEnv.SYNBEAT_RUN_GRANT_PRIVATE_KEY),deviceFiles,workspaceConsentVersion:2},nativeIdentity:{organizationId:(user as any).__membership.organizationId,ownerUserId:user.id,publicUserId:user.publicId}})
+    return c.json({...registered,publicKey,control:{managedTasks:false,sqlManagedTasks:false,sqlCloudTools:true,nativeTasks:Boolean(signingEnv.SYNBEAT_RUN_GRANT_PRIVATE_KEY),deviceFiles,workspaceResume:true,workspaceConsentVersion:2},nativeIdentity:{organizationId:(user as any).__membership.organizationId,ownerUserId:user.id,publicUserId:user.publicId}})
   })
   router.get('/nodes',async c=>{const query=parse(page,c.req.query());return c.json(await store(c).list(query.limit,query.after))})
   router.get('/nodes/agents/:agentId/workspaces',async c=>{
@@ -69,6 +69,13 @@ export function createStoredDeviceRoutes(identity:IdentityStore,database:Postgre
     return c.json(await store(c).revokeWorkspace(c.req.param('agentId'),c.req.param('grantId'),body.version,body.grant_id))
   })
   router.post('/nodes/:nodeId/heartbeat',async c=>c.json(await store(c).heartbeat(credential(c))))
+  router.post('/nodes/:nodeId/restore-workspaces',async c=>{
+    const item=z.object({id:z.string().uuid(),agent_id:z.string().min(1).max(200),workspace_ref:z.string().startsWith('local-space:').max(160),
+      read_only:z.boolean(),project_memory:z.boolean(),file_access:z.boolean()}).strict()
+    const body=parse(z.object({items:z.array(item).min(1).max(16)}).strict(),await c.req.json())
+    if(!deviceFiles&&body.items.some(i=>i.file_access))return c.json({detail:'Device files unavailable'},409)
+    return c.json(await store(c).restoreWorkspaces(credential(c),body.items))
+  })
   router.post('/nodes/:nodeId/revoke',async c=>c.json(await store(c).revokeAuthenticated(credential(c))))
   // Owner can revoke an offline device; an epoch prevents revoking a new connection.
   router.delete('/nodes/:nodeId',async c=>{

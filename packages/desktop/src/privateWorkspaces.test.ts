@@ -7,11 +7,11 @@ import { DesktopPrivateData } from './privateData.js'
 import { unzipSync, strFromU8 } from 'fflate'
 
 const roots:string[]=[],services:DesktopPrivateData[]=[]
-function fixture(picker?:()=>Promise<string|null>){
+function fixture(picker?:()=>Promise<string|null>,shared=false){
  const root=realpathSync(mkdtempSync(join(tmpdir(),'ax-private-spaces-')));roots.push(root)
  const readHub=vi.fn(async(path:string)=>path==='/api/agents/a'?Response.json({id:'a',name:'助手',harnessKind:'pi',createdBy:'alice'}):Response.json({items:[]}))
  const config={runtimeRoots:[join(root,'bundle','runtime')],stateRoot:join(root,'profile'),filesRoot:join(root,'files'),user:{user_id:'alice',username:'alice',organization_id:'org',role:'user',membership_role:'member',email:''},readHub,pickDirectory:picker}
- const service=new DesktopPrivateData(config);services.push(service)
+ const service=new DesktopPrivateData({...config,...(shared?{sharedConversations:true,writeHub:async()=>Response.json({})}:{})});services.push(service)
  const call=async(path:string,method='GET',body?:unknown)=>{const response=await service.handle(new Request('synbeat://team'+path,{method,...(body===undefined?{}:{headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})}));if(!response)throw new Error('Unexpected cloud fallback');return response}
  const base='/api/desktop/private/agents/a',file=(id:string,suffix='tree')=>`/api/workspace/workspaces/${encodeURIComponent(id)}/files${suffix?'/'+suffix:''}`
  const session=async()=>{await call(base+'/workspaces');const sid=crypto.randomUUID();service.store.importHubConversation('a',{id:sid,title:null,created_at:new Date().toISOString(),workspace_id:'workspace',execution_kind:'hub-device'});return sid}
@@ -78,11 +78,45 @@ describe('private local working spaces',()=>{
  })
  it('downloads a selected native directory as ZIP without exporting links or hidden files',async()=>{
   let selected='';const f=fixture(async()=>selected);selected=join(f.root,'archive-project');mkdirSync(join(selected,'shared/empty'),{recursive:true});writeFileSync(join(selected,'shared/纪要.md'),'local notes');writeFileSync(join(selected,'shared/.hidden'),'hidden')
-  const outside=join(f.root,'outside');writeFileSync(outside,'outside');symlinkSync(outside,join(selected,'shared/linked'));linkSync(outside,join(selected,'shared/hardlink'))
+  const outside=join(f.root,'outside');writeFileSync(outside,'outside')
+  const linked=join(selected,'shared/linked')
+  try{symlinkSync(outside,linked)}catch(error){
+    // Windows without Developer Mode can still exercise a directory reparse point.
+    if(process.platform!=='win32'||(error as NodeJS.ErrnoException).code!=='EPERM')throw error
+    const target=join(f.root,'external-dir')
+    mkdirSync(target);writeFileSync(join(target,'excluded.txt'),'outside')
+    symlinkSync(target,linked,'junction')
+  }
+  linkSync(outside,join(selected,'shared/hardlink'))
   const view=await f.pick(),response=await f.call(f.file(view.current_id,'download')+'?path=shared')
   expect(response.status).toBe(200);expect(response.headers.get('content-type')).toBe('application/zip');expect(response.headers.get('content-disposition')).toContain('shared.zip')
-  const zip=unzipSync(new Uint8Array(await response.arrayBuffer()));expect(strFromU8(zip['shared/纪要.md'])).toBe('local notes');expect(zip['shared/empty/']).toBeDefined();expect(Object.keys(zip)).toEqual(expect.not.arrayContaining(['shared/linked','shared/hardlink','shared/.hidden']))
+  const zip=unzipSync(new Uint8Array(await response.arrayBuffer()));expect(strFromU8(zip['shared/纪要.md'])).toBe('local notes');expect(zip['shared/empty/']).toBeDefined();expect(Object.keys(zip).sort()).toEqual(['shared/','shared/empty/','shared/纪要.md'].sort())
   writeFileSync(join(selected,'shared/large.bin'),Buffer.alloc(20*1024*1024+1));expect((await f.call(f.file(view.current_id,'download')+'?path=shared')).status).toBe(413)
+ })
+ it('authorizes and revokes a selected folder before any agent exists',async()=>{
+  let selected=''
+  const f=fixture(async()=>selected,true)
+  f.service.enableCloudTools(async()=>{throw Error('unused')})
+  selected=join(f.root,'project');mkdirSync(selected)
+  const route='/api/desktop/private/local-folders'
+  const stage=async()=> (await(await f.call(route+'/status')).json()).stage
+  expect(await stage()).toBe('verifying')
+  f.service.setExecutionStage('registering')
+  expect(await stage()).toBe('registering')
+  const list=async()=> (await(await f.call(route)).json()).items
+  const {workspace_id}=await(await f.call(route+'/pick','POST')).json()
+  expect(await list()).toMatchObject([{workspace_id,pending:false}])
+  const policy={workspace_id,read_only:true,project_memory:false,file_access:false}
+  expect((await f.call(route,'POST',policy)).status).toBe(422)
+  vi.spyOn(f.service.remoteTools!,'connection').mockReturnValue({nodeId:'node'} as NonNullable<ReturnType<NonNullable<typeof f.service.remoteTools>['connection']>>)
+  expect(await stage()).toBe('ready')
+  expect((await f.call(route,'POST',{...policy,workspace_id:'local-agent:a'})).status).toBe(422)
+  expect((await f.call(route,'POST',policy)).status).toBe(200)
+  expect(await list()).toMatchObject([{...policy,pending:true}])
+  expect((await f.call(route,'POST',{workspace_id,remove:true})).status).toBe(200)
+  expect(await list()).toMatchObject([{workspace_id,pending:false}])
+  expect(realpathSync(selected)).toBe(selected)
+  expect(f.readHub).not.toHaveBeenCalled()
  })
  it('labels the default local workspace explicitly and picks external folders without auto-authorizing',async()=>{
   let selected:string|null=null;const f=fixture(async()=>selected);await f.session()

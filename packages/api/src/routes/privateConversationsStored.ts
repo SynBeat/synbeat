@@ -3,14 +3,14 @@ import { bodyLimit } from 'hono/body-limit'
 import { z } from 'zod'
 import type { AuthUserRow, IdentityStore } from '@synbeat/core'
 import { ConversationStoreError, type HistoryCursor, type PrivateAgentRecord, type PrivateConversationStore, type PrivateSessionRecord, type TenantScope } from '@synbeat/core/postgres'
-import {PostgresExecutionSettingsStore,PostgresWorkDelegationStore,PostgresConversationStore,PostgresAgentModelStore,type PostgresModelService,type PostgresDatabase} from '@synbeat/core/postgres'
+import {PostgresNativeRuntimeStore,PostgresExecutionSettingsStore,PostgresWorkDelegationStore,PostgresConversationStore,PostgresAgentModelStore,type PostgresModelService,type PostgresDatabase} from '@synbeat/core/postgres'
 import { runtimeCatalogEntry } from '@synbeat/types'
 import { agentPortrait } from '../assets/officialAvatars.js'
 import { validateAvatarDataUrl } from '../avatar.js'
 import { requireAuth } from './auth.js'
 
 const name = z.string().trim().min(1).max(80), id = z.string().min(1).max(200), version = z.number().int().positive()
-const agentFields = { name, harness_kind:z.string().max(80), harness_config:z.record(z.unknown()),
+const agentFields = { name, runtime_binding:z.object({connection_id:z.string().uuid().nullable(),expected_revision:z.number().int().nonnegative()}).strict(), harness_kind:z.string().max(80), harness_config:z.record(z.unknown()),
   capabilities:z.array(z.string().min(1).max(100)).max(100), llm_provider:z.string().max(200),llm_model:z.string().max(200).nullable(), avatar_data_url:z.string().nullable() }
 const createAgent = z.object(agentFields).partial().extend({name}).strict()
 const updateAgent = z.object(agentFields).partial().extend({version:version.optional(),expected_revision:version.optional()}).strict()
@@ -32,6 +32,7 @@ function cursor(raw:string | undefined): HistoryCursor | undefined {
 }
 export const sessionDto = (s:PrivateSessionRecord) => ({ id:s.id,system_session_id:s.id,agent_id:s.agentId,workspace_id:s.workspaceId,
   title:s.title,scope:s.scope,created_at:s.createdAt,closed_at:s.closedAt,version:s.version,
+  ...(s.lastSequence>0?{has_managed_history:true}:{}),
   // "shared" means a canonical Hub conversation across the user's clients;
   // it is not a workspace/organization read grant. Private SQL RLS still applies.
   storage:'hub',shared:true,execution_kind:'hub-loop',execution_preference:'cloud_loop',room_id:null,work_item_id:null,task_id:null })
@@ -54,13 +55,27 @@ export function createStoredPrivateConversationRoutes(identity:IdentityStore,rep
   router.use('*',bodyLimit({maxSize:1024 * 1024,onError:c => c.json({detail:'请求过大。'},413)}))
   const store = (user:AuthUserRow) => repository({userId:user.id,organizationId:(user as any).__membership.organizationId})
   const scope=(user:AuthUserRow):TenantScope=>({userId:user.id,organizationId:(user as any).__membership.organizationId})
-  const dto=async(a:PrivateAgentRecord,user:AuthUserRow,summary=false,db=database)=>{
+  const runtimes=async(user:AuthUserRow,ids:string[],db=database)=>{
+    const result=new Map<string,{connection_id:string|null;revision:number;harness_kind:string|null}>()
+    if(db&&ids.length)await db.withScope(scope(user),async c=>{
+      const rows=await c.query('SELECT b.agent_id,b.connection_id,b.revision,n.harness_kind FROM public.agent_runtime_bindings b LEFT JOIN public.native_runtime_connections n ON n.id=b.connection_id WHERE b.agent_id=ANY($1::text[])',[ids])
+      for(const row of rows.rows)result.set(row.agent_id,row)
+    })
+    return result
+  }
+  const dto=async(a:PrivateAgentRecord,user:AuthUserRow,summary=false,db=database,known?:Awaited<ReturnType<typeof runtimes>>)=>{
     const binding=db&&models?await new PostgresAgentModelStore(db,scope(user),models).get(a.id):null
-    return {...agentDto(a,user,summary),llmProvider:binding?.provider_id??null,llmModel:binding?.model??a.llmModel}
+    const runtime=(known??await runtimes(user,[a.id],db)).get(a.id)
+    return {...agentDto(a,user,summary),nativeRuntimeConnectionId:runtime?.connection_id??null,nativeRuntimeRevision:runtime?.revision??0,nativeHarness:runtime?.harness_kind??null,llmProvider:binding?.provider_id??null,llmModel:binding?.model??a.llmModel}
   }
   const save=async(user:AuthUserRow,body:Partial<z.infer<typeof createAgent>>,agentId?:string,revision?:number)=>{
     const perform=async(repo:PrivateConversationStore,db?:PostgresDatabase)=>{
+      const runtime=body.runtime_binding
+      if(runtime&&!db)throw new ConversationStoreError(422,'此 Hub 不支持原生运行方式。')
+      // Lock identities and the binding before taking an existing agent row lock.
+      if(runtime&&db&&agentId)await new PostgresNativeRuntimeStore(db,scope(user)).bind(agentId,runtime.connection_id,runtime.expected_revision)
       const agent=agentId?await repo.updateAgent(agentId,revision!,agentInput(body)):await repo.createAgent({...agentInput(body),name:body.name!,harnessKind:body.harness_kind||'pi'})
+      if(runtime&&db&&!agentId)await new PostgresNativeRuntimeStore(db,scope(user)).bind(agent.id,runtime.connection_id,runtime.expected_revision)
       if(body.llm_provider!==undefined){
         if(!db||!models)throw new ConversationStoreError(422,'模型服务尚未配置。')
         const bindings=new PostgresAgentModelStore(db,scope(user),models),previous=await bindings.get(agent.id)
@@ -74,12 +89,25 @@ export function createStoredPrivateConversationRoutes(identity:IdentityStore,rep
     return database?database.transaction(scope(user),db=>perform(new PostgresConversationStore(db,scope(user)),db)):perform(store(user))
   }
   const decorate=async(user:AuthUserRow,items:PrivateSessionRecord[])=>{
-    const links=database?await new PostgresWorkDelegationStore(database,{userId:user.id,organizationId:(user as any).__membership.organizationId}).forSessions(items.map(s=>s.id)):null
-    return items.map(s=>({...sessionDto(s),...(links?.has(s.id)?{work_delegation:links.get(s.id)}:{})}))
+    if(!database||!items.length)return items.map(sessionDto)
+    const ids=items.map(s=>s.id)
+    // A native task's content stays on its device. Only return the owning
+    // connection so a different client cannot mistake the empty shell for a new chat.
+    const [links,native]=await Promise.all([
+      new PostgresWorkDelegationStore(database,scope(user)).forSessions(ids),
+      database.withScope(scope(user),async c=>new Map((await c.query<{session_id:string;connection_id:string}>(
+        `SELECT DISTINCT ON (session_id) session_id,connection_id FROM public.native_runtime_tasks
+         WHERE session_id=ANY($1::text[]) ORDER BY session_id,created_at DESC,id DESC`,[ids]
+      )).rows.map(r=>[r.session_id,r.connection_id])))
+    ])
+    return items.map(s=>({...sessionDto(s),...(native.has(s.id)?{native_connection_id:native.get(s.id)}:{}),
+      ...(links.has(s.id)?{work_delegation:links.get(s.id)}:{})}))
   }
   router.get('/agents',async c => {
     const user = c.get('user') as AuthUserRow
-    return c.json({items:await Promise.all((await store(user).listAgents(number(c.req.query('limit'),100),number(c.req.query('offset'),0))).map(a => dto(a,user,c.req.query('view') === 'summary')))})
+    const agents=await store(user).listAgents(number(c.req.query('limit'),100),number(c.req.query('offset'),0))
+    const known=await runtimes(user,agents.map(a=>a.id))
+    return c.json({items:await Promise.all(agents.map(a=>dto(a,user,c.req.query('view')==='summary',database,known)))})
   })
   router.post('/agents',async c => {
     const user = c.get('user') as AuthUserRow, body = parse(createAgent,await c.req.json())

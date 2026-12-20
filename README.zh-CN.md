@@ -68,7 +68,7 @@
 | [Linux 沙箱](docs/zh-CN/linux-sandbox-beta.md) | 使用 Docker 和 gVisor 隔离工具执行，配置[出站网络权限](docs/zh-CN/cloud-network-egress.md)。 |
 | [授权电脑](docs/zh-CN/desktop-client.md) | 由设备主人决定允许访问的本地目录和工具。执行时设备需要在线。 |
 
-即应提供 Pi、DeepSeek Harness、OpenCode、Hermes 和 Codex 适配器。实际可用的能力取决于适配器、系统平台和部署配置。了解[运行时适配器](packages/harness/src/index.ts)和[执行服务](packages/runtime-executor/src/index.ts)。
+即应提供 Pi、DeepSeek Harness、OpenCode 和 Hermes 适配器。在 Windows 和 macOS 上，可以从「连接器」接入本机的 Codex 或 Claude Code 账号，在私聊中选择项目，接续命令行会话或新建独立分支。实际可用的能力取决于适配器、系统平台和部署配置。了解[运行时适配器](packages/harness/src/index.ts)和[执行服务](packages/runtime-executor/src/index.ts)。
 
 ## 选择客户端
 

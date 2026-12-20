@@ -16,6 +16,7 @@ const exact = (value: unknown, keys: string[]): value is Record<string, unknown>
 
 export type { NativeRuntimeConfiguration } from '@synbeat/types'
 export interface NativeRuntimeTarget {
+  harness?: NativeRuntimeRunGrant['harness']
   organizationId: string; ownerUserId: number; agentId: string; sessionId: string
   nodeId: string; nodeEpoch: string; connectionId: string; bindingRevision: number
   workspaceGrantId: string; workspaceRef: string; permissionMode: NativeRuntimeRunGrant['permissionMode']
@@ -68,15 +69,15 @@ export class NativeRuntimeTaskService {
     this.session(user, row.agent_id, row.session_id)
     const binding = this.db.prepare('SELECT connection_id,revision FROM agent_runtime_bindings WHERE organization_id=? AND agent_id=? AND owner_user_id=?')
       .get(row.organization_id, row.agent_id, user.id) as { connection_id: string; revision: number } | undefined
-    const connection = this.db.prepare("SELECT 1 FROM native_runtime_connections WHERE id=? AND organization_id=? AND owner_user_id=? AND node_id=? AND harness_kind='codex' AND revoked_at IS NULL")
-      .get(row.connection_id, row.organization_id, user.id, row.node_id)
+    const connection = this.db.prepare("SELECT harness_kind FROM native_runtime_connections WHERE id=? AND organization_id=? AND owner_user_id=? AND node_id=? AND revoked_at IS NULL")
+      .get(row.connection_id, row.organization_id, user.id, row.node_id) as {harness_kind: NativeRuntimeRunGrant['harness']} | undefined
     const node = this.db.prepare('SELECT heartbeat_at FROM desktop_execution_nodes WHERE id=? AND organization_id=? AND user_id=? AND epoch=? AND revoked=0')
       .get(row.node_id, row.organization_id, user.id, row.node_epoch) as { heartbeat_at: string } | undefined
     const workspace = this.db.prepare('SELECT read_only FROM agent_device_workspace_grants WHERE id=? AND organization_id=? AND user_id=? AND agent_id=? AND node_id=? AND workspace_ref=?')
       .get(row.workspace_grant_id, row.organization_id, user.id, row.agent_id, row.node_id, row.workspace_ref) as { read_only: number } | undefined
     if (binding?.connection_id !== row.connection_id || binding.revision !== row.binding_revision || !connection || !node
       || !(Date.parse(node.heartbeat_at) > this.now() - LEASE_MS) || !workspace) throw new HttpError(409, '原生执行来源、设备或工作空间授权已变化。')
-    return { organizationId: row.organization_id, ownerUserId: user.id, agentId: row.agent_id, sessionId: row.session_id,
+    return { ...(connection.harness_kind === 'claude-code' ? {harness: connection.harness_kind} : {}), organizationId: row.organization_id, ownerUserId: user.id, agentId: row.agent_id, sessionId: row.session_id,
       nodeId: row.node_id, nodeEpoch: row.node_epoch, connectionId: row.connection_id, bindingRevision: row.binding_revision,
       workspaceGrantId: row.workspace_grant_id, workspaceRef: row.workspace_ref, permissionMode: workspace.read_only ? 'read-only' : 'workspace-write' }
   }
@@ -118,7 +119,7 @@ export class NativeRuntimeTaskService {
     return { version: 1, kind: 'native-runtime', organizationId: target.organizationId, ownerUserId: target.ownerUserId,
       nodeId: target.nodeId, nodeEpoch: target.nodeEpoch, connectionId: target.connectionId, bindingRevision: target.bindingRevision,
       agentId: target.agentId, systemSessionId: target.sessionId, runId: row.id, workspaceRef: target.workspaceRef,
-      permissionMode: target.permissionMode, harness: 'codex', ...configuration, requestDigest: nativeRuntimeRequestDigest(row.message),
+      permissionMode: target.permissionMode, harness: target.harness ?? 'codex', ...configuration, requestDigest: nativeRuntimeRequestDigest(row.message),
       issuedAt: new Date(issued).toISOString(), expiresAt: new Date(Math.min(issued + LEASE_MS, Date.parse(row.deadline_at))).toISOString() }
   }
   private invalidate(row: TaskRow) {

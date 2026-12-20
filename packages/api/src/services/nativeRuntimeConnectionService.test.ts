@@ -39,7 +39,7 @@ describe('durable native runtime ownership and binding', () => {
   it('registers only metadata, deduplicates the same host and persists across reopen', () => {
     const connection = register()
     expect(register().id).toBe(connection.id)
-    expect(connection).toMatchObject({ ownerUserId: 1, status: 'needs_setup', execution: 'unsupported', host: { nodeId: 'node', online: true } })
+    expect(connection).toMatchObject({ ownerUserId: 1, status: 'online', host: { nodeId: 'node', online: true } })
     expect(JSON.stringify(connection)).not.toMatch(/token|epoch|credential/)
     bind(connection.id)
     closeDatabase(); initDatabase(path)
@@ -61,6 +61,14 @@ describe('durable native runtime ownership and binding', () => {
     }
     insert('agents', { id: 'bob-agent', organization_id: 'org', name: 'Bob', harness_kind: 'pi', created_by: 'bob', created_at: 'now', updated_at: 'now' })
     expect(() => service.bind(bob, 'bob-agent', { connection_id: connection.id, expected_revision: 0 })).toThrow('不存在')
+  })
+  it('allows separate Claude Code and Codex connections on the same device',()=>{
+    const codex=register()
+    const claude=service.register(alice,{device_id:device,harness_kind:'claude-code'})
+    expect(claude.harnessKind).toBe('claude-code')
+    expect(claude.id).not.toBe(codex.id)
+    expect(service.register(alice,{device_id:device,harness_kind:'claude-code'}).id).toBe(claude.id)
+    expect(service.list(alice)).toHaveLength(2)
   })
   it('rejects supplied credentials, ready flags and unsupported harnesses', () => {
     for (const extra of [{ token: 'secret' }, { status: 'ready' }, { authMode: 'native_login' }, { harness_kind: 'claude' }]) {
@@ -93,7 +101,7 @@ describe('durable native runtime ownership and binding', () => {
   it('reports offline nodes without claiming native readiness and rejects revoked nodes', () => {
     const connection = register()
     getRawDatabase().prepare("UPDATE desktop_execution_nodes SET heartbeat_at='2000-01-01',revoked=1").run()
-    expect(service.list(alice)[0]).toMatchObject({ status: 'offline', execution: 'unsupported' })
+    expect(service.list(alice)[0]).toMatchObject({ status: 'offline' })
     expect(() => bind(connection.id)).toThrow('撤销')
   })
   it('allows recovery to managed mode even if the old connection record is missing', () => {

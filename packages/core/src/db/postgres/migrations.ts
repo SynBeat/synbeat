@@ -12,6 +12,21 @@ export interface PostgresMigration {
 export const postgresMigrations: readonly PostgresMigration[] = [
   { version: 1, name: 'initial_schema', sql: initialSchema },
   { version: 2, name: 'restrict_public_schema_usage', sql: 'REVOKE USAGE ON SCHEMA public FROM PUBLIC;' },
+  { version: 3, name: 'native_claude_code', sql: `
+    ALTER TABLE public.native_runtime_connections DROP CONSTRAINT native_runtime_connections_harness_kind_check,
+      ADD CONSTRAINT native_runtime_connections_harness_kind_check CHECK (harness_kind IN ('codex','claude-code'));
+    DO $migration$
+    DECLARE original text; updated text;
+    BEGIN
+      original := pg_get_functiondef('public.synbeat_check_execution_policy(text,text,boolean,boolean)'::regprocedure);
+      updated := replace(original, $old$CASE WHEN native_runtime THEN 'codex'$old$,
+        $new$CASE WHEN native_runtime THEN COALESCE((SELECT nc.harness_kind FROM public.agent_runtime_bindings nb
+          JOIN public.native_runtime_connections nc ON nc.id=nb.connection_id AND nc.organization_id=nb.organization_id AND nc.user_id=nb.user_id
+          WHERE nb.agent_id=agent AND nb.organization_id=org AND nc.revoked_at IS NULL),'')$new$);
+      IF original = updated THEN RAISE EXCEPTION 'Unexpected native execution policy'; END IF;
+      EXECUTE updated;
+    END $migration$;
+  ` },
 ]
 
 export const migrationChecksum = (migration: PostgresMigration) => createHash('sha256').update(migration.name + '\n' + migration.sql).digest('hex')

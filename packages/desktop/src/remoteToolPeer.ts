@@ -1,7 +1,8 @@
+import type { WorkspaceResume } from './workspaceResume.js'
 import { createHash } from 'node:crypto'
 import { parseRemoteToolCall, parseRemoteToolResult, remoteToolCallJson, REMOTE_TOOL_GRANT_MAX_TTL_MS } from '@synbeat/types'
 import type { ExecutionNodeRegistration, RemoteToolCall, RemoteToolDelivery, RemoteToolPoll, RemoteToolRun } from '@synbeat/types'
-import { PrivateStore } from './privateStore.js'
+import { LocalDataError, PrivateStore } from './privateStore.js'
 import { RemoteToolDaemon, RemoteToolDenied } from './remoteToolDaemon.js'
 import type { RemoteToolEnvironment, RemoteToolSandboxFactory } from './remoteToolSandbox.js'
 
@@ -26,6 +27,7 @@ export class DesktopRemoteToolPeer {
   private timer: ReturnType<typeof setInterval>
   constructor(private readonly store: PrivateStore, private readonly input: {
     organizationId: string; userId: string
+    resume?:WorkspaceResume
     factory: RemoteToolSandboxFactory
     /** Must recheck local account, agent, session, consent generation, workspace and read-only bound. */
     authorizeRun(run: RemoteToolRun): Promise<Authorization>
@@ -54,11 +56,19 @@ export class DesktopRemoteToolPeer {
     }, 250)
     this.timer.unref()
   }
+  get restoringFolders(){return Boolean(this.input.resume?.pending)}
   connected(registration: ExecutionNodeRegistration, send: (suffix: string, body: unknown) => Promise<any>, readWorkspaceGrants?: (agent:string,after?:string)=>Promise<any>) {
     if (this.closing) throw new Error('Tool peer is closed.')
     if (this.registration && (this.registration.epoch !== registration.epoch || this.registration.nodeId !== registration.nodeId)) for (const context of this.contexts.values()) void this.stop(context).catch(() => undefined)
     this.registration = structuredClone(registration); this.send = send; this.readWorkspaceGrants=readWorkspaceGrants
+    this.input.resume?.start(registration,send)
     void this.flush().catch(() => undefined)
+  }
+  retryFolderRestore(){
+    const resume=this.input.resume
+    if(this.closing||!this.registration||!this.send||!resume||resume.pending||resume.issue!=='retry')return
+    resume.stop()
+    resume.start(this.registration,this.send)
   }
   pollInput(): RemoteToolPoll { return { version: 1, active: [...this.contexts.keys()], busyAgents: this.input.busyAgents(), stopped: [...this.pendingStops].slice(0,16) } }
   connection() { return !this.closing && this.registration ? { ...this.registration } : undefined }
@@ -202,7 +212,7 @@ export class DesktopRemoteToolPeer {
     }
   }
   close(): Promise<void> { return this.closed ??= (async () => {
-    this.closing = true; clearInterval(this.timer)
+    this.closing = true; this.input.resume?.stop(); clearInterval(this.timer)
     const stopped = await Promise.allSettled([...this.contexts.values()].map(c => this.stop(c)))
     await this.input.factory.close?.()
     await this.daemon.close(); await Promise.allSettled([...this.calls.values()]); await this.reporting

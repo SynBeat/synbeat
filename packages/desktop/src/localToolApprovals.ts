@@ -35,13 +35,15 @@ export class LocalRuntimeApprovals implements ApprovalService {
   private readonly local = new LocalToolApprovals()
   private readonly lifetime = new AbortController()
   private readonly decisions = new Map<string, Promise<ApprovalDecision>>()
-  constructor(private readonly sessionId: string,private readonly mode:()=> 'request'|'full'=()=> 'request') {}
+  constructor(private readonly sessionId: string,private readonly mode:()=> 'request'|'full'=()=> 'request',private readonly changed?:()=>void) {}
   async createRequest(input: Omit<ApprovalRequest, 'id' | 'createdAt' | 'actionDigest'>) {
     if (input.sessionId !== this.sessionId || this.decisions.size >= 32 || !Number.isSafeInteger(input.timeoutMs) || input.timeoutMs < 1) throw new Error('Invalid native approval scope.')
     const created = this.local.create(this.sessionId, structuredClone(input), this.lifetime.signal, Math.min(input.timeoutMs, 300_000))
     this.decisions.set(created.request.id, created.decision.then(allowed => allowed ? 'approved' : 'rejected'))
     // Native host validates the filesystem/network boundary before requesting approval.
     if(this.mode()==='full')this.local.decide(created.request.id,'approved')
+    else this.changed?.()
+    void created.decision.then(()=>this.changed?.())
     return structuredClone(created.request)
   }
   async waitForDecision(id: string, timeoutMs = 300_000): Promise<ApprovalDecision> {

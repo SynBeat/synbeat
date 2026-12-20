@@ -1,5 +1,16 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { DesktopProxyPolicy, environmentProxy, localDestination, matchesNoProxy } from './proxyPolicy.js'
+import { DesktopProxyPolicy, environmentProxy, localDestination, matchesNoProxy, nativeLocalProxy } from './proxyPolicy.js'
+
+it('only adopts a uniform loopback HTTP proxy without overriding user settings',()=>{
+  const route='PROXY 127.0.0.1:7890'
+  expect(nativeLocalProxy({},route,route)).toBe('http://127.0.0.1:7890')
+  for(const other of ['DIRECT','PROXY example.com:8888','PROXY localhost:99999','SOCKS5 localhost:1080',route+'; DIRECT']){
+    expect(nativeLocalProxy({},other,other)).toBeUndefined()
+    expect(nativeLocalProxy({},route,other)).toBeUndefined()
+  }
+  for(const env of [{ALL_PROXY:'socks5://localhost:3000'},{NO_PROXY:'chatgpt.com'},{https_proxy:'http://localhost:9000'}])
+    expect(nativeLocalProxy(env,route,route)).toBeUndefined()
+})
 
 afterEach(() => vi.useRealTimers())
 const publicUrl = new URL('https://hub.example.com/api/hub/health')

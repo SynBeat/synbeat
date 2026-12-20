@@ -1,5 +1,5 @@
-import { createHash, randomUUID } from 'node:crypto'
-import { lstatSync, realpathSync } from 'node:fs'
+import { randomUUID } from 'node:crypto'
+import { WorkspaceResume, workspaceIdentity } from './workspaceResume.js'
 import { deviceWorkspaceGrantId, type RemoteToolRun } from '@synbeat/types'
 import { DesktopDeviceFilePeer } from './deviceFilePeer.js'
 import type { PrivateFiles } from './privateFiles.js'
@@ -13,8 +13,9 @@ export class CloudToolConsent {
   readonly peer: DesktopRemoteToolPeer
   readonly filePeer?: DesktopDeviceFilePeer
   private readonly approvals = new LocalToolApprovals()
-  constructor(private readonly store:PrivateStore,private readonly input:{organizationId:string;userId:string;files?:PrivateFiles;factory:RemoteToolSandboxFactory;workspace(id:string):string;busyAgents():string[]}) {
-    this.peer=new DesktopRemoteToolPeer(store,{...input,authorizeRun:run=>this.authorize(run)})
+  constructor(private readonly store:PrivateStore,private readonly input:{organizationId:string;userId:string;files?:PrivateFiles;resume?:WorkspaceResume;factory:RemoteToolSandboxFactory;workspace(id:string):string;busyAgents():string[]}) {
+    this.peer=new DesktopRemoteToolPeer(store,{...input,
+      resume:input.resume??new WorkspaceResume(store,input.workspace,Boolean(input.files)),authorizeRun:run=>this.authorize(run)})
     if (input.files) this.filePeer = new DesktopDeviceFilePeer({ ...input, files: input.files, authorize: request => {
       const { grant } = this.workspaceGrant(request.agentId, request.grantId, request.nodeId, request.workspaceId)
       if (!grant.file_access) throw new LocalDataError(403, '本机未授权跨端文件访问。')
@@ -24,11 +25,6 @@ export class CloudToolConsent {
       }
     } })
   }
-  private identity(path:string) {
-    const stat=lstatSync(path)
-    if(!stat.isDirectory()||stat.isSymbolicLink())throw new LocalDataError(409,'工作文件夹已变化，请重新授权。')
-    return createHash('sha256').update(JSON.stringify([realpathSync(path),stat.dev,stat.ino])).digest('hex')
-  }
   workspaceGrant(agent: string, grantOrConsentId: string, node: string, workspaceId: string) {
     this.store.profile(agent)
     const id = deviceWorkspaceGrantId(grantOrConsentId) ?? (grantOrConsentId.trim() || undefined)
@@ -37,7 +33,7 @@ export class CloudToolConsent {
       throw new LocalDataError(403, '本机未授权智能体使用此工作空间。')
     }
     const workspace = this.input.workspace(grant.workspace_id)
-    if (this.identity(workspace) !== grant.workspace_identity) throw new LocalDataError(409, '工作文件夹已被替换，请重新授权。')
+    if (workspaceIdentity(workspace) !== grant.workspace_identity) throw new LocalDataError(409, '工作文件夹已被替换，请重新授权。')
     return { grant, workspace }
   }
   private async authorize(run:RemoteToolRun) {
@@ -54,7 +50,7 @@ export class CloudToolConsent {
     if(!c?.enabled||!link?.registered||link.deleted||!this.store.isSharedAgent(run.scope.agentId)||c.node_id!==run.scope.nodeId||c.consent_id!==run.scope.consentId||c.workspace_id!==run.scope.workspaceRef||session.workspace_id!==c.workspace_id||c.read_only&&!run.readOnly||this.input.busyAgents().includes(run.scope.agentId))throw new LocalDataError(403,'本机未授权本轮云端工具执行。')
     if(run.projectMemory&&!this.store.projectMemoryConsent(session.id,c.consent_id))throw new LocalDataError(403,'本机未允许自动读取项目记忆。')
     const workspace=this.input.workspace(c.workspace_id)
-    if(this.identity(workspace)!==c.workspace_identity)throw new LocalDataError(409,'工作文件夹已被替换，请重新授权。')
+    if(workspaceIdentity(workspace)!==c.workspace_identity)throw new LocalDataError(409,'工作文件夹已被替换，请重新授权。')
     return {workspace,approve:(request:Parameters<LocalToolApprovals['request']>[1],signal:AbortSignal)=>this.approvals.request(session.id,request,signal)}
   }
   status(agent:string,sid:string,grantOrConsentId?:string) {
@@ -77,13 +73,13 @@ export class CloudToolConsent {
     if (!workspace || !this.store.isSharedAgent(agent)) throw new LocalDataError(403, '请先同步智能体并选择本机工作空间。')
     let id = randomUUID()
     const path = this.input.workspace(workspace.id)
-    const identity=this.identity(path),versioned=node.control?.workspaceConsentVersion===2
+    const identity=workspaceIdentity(path),versioned=node.control?.workspaceConsentVersion===2
     if(!versioned)this.store.saveWorkspaceGrant(agent, id, node.nodeId, workspace.id, identity, readOnly, projectMemory, fileAccess)
     const result = await this.peer.publishWorkspaceGrant({
       id, agent_id: agent, workspace_ref: workspace.id, workspace_name: workspace.name, read_only: readOnly, project_memory: projectMemory, file_access: fileAccess,
     })
     if(versioned){
-      if(!result||typeof result.id!=='string'||!/^[a-f0-9-]{36}$/.test(result.id)||result.agent_id!==agent||result.node_id!==node.nodeId||result.node_epoch!==node.epoch||result.workspace_ref!==workspace.id||result.read_only!==readOnly||result.project_memory!==projectMemory||result.file_access!==fileAccess||!result.usable||this.peer.connection()?.epoch!==node.epoch||this.identity(path)!==identity)throw new LocalDataError(409,'空间或连接已变化，请重新授权。')
+      if(!result||typeof result.id!=='string'||!/^[a-f0-9-]{36}$/.test(result.id)||result.agent_id!==agent||result.node_id!==node.nodeId||result.node_epoch!==node.epoch||result.workspace_ref!==workspace.id||result.read_only!==readOnly||result.project_memory!==projectMemory||result.file_access!==fileAccess||!result.usable||this.peer.connection()?.epoch!==node.epoch||workspaceIdentity(path)!==identity)throw new LocalDataError(409,'空间或连接已变化，请重新授权。')
       id=result.id
       this.store.replaceWorkspaceGrant(agent,id,node.nodeId,workspace.id,identity,readOnly,projectMemory,fileAccess)
     }else if (result?.id !== id || fileAccess && result?.file_access !== true) throw new LocalDataError(409, 'Hub 尚未确认工作空间授权，请刷新后重试。')
@@ -99,7 +95,7 @@ export class CloudToolConsent {
   async allow(agent:string,sid:string,enabled:boolean,readOnly:boolean,projectMemory=false) {
     const reg=this.peer.connection(),previous=this.store.cloudToolConsent(sid)
     if(!reg&&enabled)throw new LocalDataError(503,'本机工具服务正在连接，请稍后重试。')
-    const session=this.store.session(agent,sid),consent=randomUUID(),workspace=enabled?this.input.workspace(session.workspace_id):'',identity=enabled?this.identity(workspace):previous?.workspace_identity||''
+    const session=this.store.session(agent,sid),consent=randomUUID(),workspace=enabled?this.input.workspace(session.workspace_id):'',identity=enabled?workspaceIdentity(workspace):previous?.workspace_identity||''
     this.store.setCloudToolConsent(agent,sid,reg?.nodeId||previous?.node_id||'offline',false,consent,readOnly,identity)
     this.store.setProjectMemoryConsent(sid,consent,false)
     for(const approval of this.approvals.list())if(approval.sessionId===sid)this.approvals.decide(approval.id,'rejected')
@@ -109,7 +105,7 @@ export class CloudToolConsent {
     const result=await this.peer.bind({agent_id:agent,session_id:sid,enabled,read_only:readOnly,project_memory:enabled&&projectMemory,consent_id:consent,workspace_ref:session.workspace_id,workspace_name:name})
     if(enabled&&projectMemory&&result?.binding?.projectMemory!==true)throw new LocalDataError(409,'Hub 尚未确认项目记忆授权，请更新 Hub 后重新授权。')
     const current=this.store.cloudToolConsent(sid),connection=this.peer.connection()
-    if(current?.consent_id!==consent||connection?.nodeId!==reg.nodeId||connection.epoch!==reg.epoch||enabled&&(this.store.session(agent,sid).workspace_id!==session.workspace_id||this.identity(workspace)!==identity))throw new LocalDataError(409,'连接或目录已变化，请重新授权。')
+    if(current?.consent_id!==consent||connection?.nodeId!==reg.nodeId||connection.epoch!==reg.epoch||enabled&&(this.store.session(agent,sid).workspace_id!==session.workspace_id||workspaceIdentity(workspace)!==identity))throw new LocalDataError(409,'连接或目录已变化，请重新授权。')
     if(enabled){this.store.setProjectMemoryConsent(sid,consent,projectMemory);this.store.setCloudToolConsent(agent,sid,reg.nodeId,true,consent,readOnly,identity)}
     return result
   }

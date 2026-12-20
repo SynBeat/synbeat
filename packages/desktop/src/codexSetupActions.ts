@@ -82,7 +82,7 @@ export class CodexSetupActions {
     }
     try {
       signal.throwIfAborted()
-      const installation = await this.deps.discover()
+      const installation = await this.deps.discover(signal)
       signal.throwIfAborted()
       if (installation.kind !== 'found') throw new Error('Codex not installed')
       client = operation.client = new CodexSetupClient(this.deps.launch(installation.executable), signal, { notification, failed })

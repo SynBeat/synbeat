@@ -10,7 +10,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { NativeRuntimeRunGrant, RuntimeStreamEvent } from '@synbeat/types'
 import { nativeRuntimeInstructionsDigest, nativeRuntimeRequestDigest, signNativeRuntimeRunGrant } from '@synbeat/security'
 import { ExecutorApprovalBridge } from './runtime.js'
-import { NativeCodexHost, type NativeCodexDeviceBinding, type NativeCodexHostOptions } from './nativeCodexHost.js'
+import { ClaudeSessionConflict, NativeCodexHost, type NativeCodexDeviceBinding, type NativeCodexHostOptions } from './nativeCodexHost.js'
 import { NativeCodexJournal } from './nativeCodexJournal.js'
 
 const pair = generateKeyPairSync('ed25519')
@@ -83,6 +83,68 @@ function fixture() {
   return { root, workspace, db, journal, binding, host, grant, sign, start, approve, approvals, launch, methods, processes, makeHost, options, advance: (ms: number) => { now += ms } }
 }
 describe('native device host with signed authority and durable journal', { timeout: 15_000 }, () => {
+  it('dispatches Claude Code only for a matching signed selection and local consent',async()=>{
+    const f=fixture(), claude=vi.fn(async()=> 'approved response'), host=f.makeHost({claude})
+    const payload=f.grant({harness:'claude-code'})
+    const start=(runId:string)=>host.start({grant:f.sign({...payload,runId}),query:'Fixture approval',approvals:f.approvals,emit:()=>{}})
+    await expect(start('invalid').result).resolves.toHaveProperty('error')
+    expect(claude).not.toHaveBeenCalled()
+    f.binding.harness='claude-code'
+    await expect(start('valid').result).resolves.toMatchObject({outputText:'approved response'})
+    expect(f.journal.state('invalid')).toBe('failed')
+    expect(f.journal.state('valid')).toBe('completed')
+    expect(claude).toHaveBeenCalledTimes(1)
+    expect(f.launch).not.toHaveBeenCalled()
+  })
+  it('resumes Claude only in the same authorized chat',async()=>{
+    const f=fixture()
+    f.binding.harness='claude-code'
+    const refs:unknown[]=[]
+    const host=f.makeHost({claude:async({previous,saveSession})=>{
+      refs.push(previous)
+      saveSession({type:'claude-code',id:'fixture'})
+      return 'ok'
+    }})
+    for(const runId of ['first','second']){
+      const run=host.start({grant:f.sign(f.grant({harness:'claude-code',runId})),query:'Fixture approval',approvals:f.approvals,emit:()=>{}})
+      await expect(run.result).resolves.toMatchObject({outputText:'ok'})
+    }
+    expect(refs).toEqual([undefined,{type:'claude-code',id:'fixture'}])
+  })
+  it('reopens the linked Claude branch after handoff instead of reusing a stale process or forking again',async()=>{
+    const f=fixture(),historyStarted=vi.fn()
+    f.binding.harness='claude-code'
+    f.binding.history={id:'original',mode:'fork',credentialGeneration:f.binding.credentialGeneration}
+    const previousIds:Array<string|undefined>=[]
+    const host=f.makeHost({idleMs:30000,historyStarted,claude:async({resident,previous,saveSession})=>{
+      expect(resident).toBeUndefined()
+      previousIds.push(previous?.id)
+      saveSession({type:'claude-code',id:previous?.id??'branch'})
+      return 'ok'
+    }})
+    for(const runId of ['first','after-handoff']){
+      const run=host.start({grant:f.sign(f.grant({harness:'claude-code',runId})),query:'Fixture approval',approvals:f.approvals,emit:()=>{}})
+      await expect(run.result).resolves.toMatchObject({outputText:'ok'})
+      f.binding.history.activeId='branch'
+    }
+    expect(previousIds).toEqual([undefined,'branch'])
+    expect(historyStarted.mock.calls).toEqual([['agent','session','branch'],['agent','session','branch']])
+  })
+  it('cancels a running Claude Code turn and does not dispatch Codex', async()=>{
+    const f=fixture()
+    f.binding.harness='claude-code'
+    let started!:()=>void
+    const ready=new Promise<void>(resolve=>{started=resolve})
+    const host=f.makeHost({claude:({signal})=>new Promise<string>((_,reject)=>{
+      signal.addEventListener('abort',()=>reject(Error('cancelled')),{once:true})
+      started()
+    })})
+    const run=host.start({grant:f.sign(f.grant({harness:'claude-code'})),query:'Fixture approval',approvals:f.approvals,emit:()=>{}})
+    await ready
+    await run.cancel()
+    expect(f.journal.state(run.runId)).toBe('cancelled')
+    expect(f.launch).not.toHaveBeenCalled()
+  })
   it('streams one Hub run identity, commits after process exit, and resumes the same native thread', async () => {
     const f = fixture(), first = f.start()
     await f.approve()
@@ -95,6 +157,110 @@ describe('native device host with signed authority and durable journal', { timeo
     await f.approve(); await second.run.result
     expect(f.methods.filter(method => method === 'thread/start')).toHaveLength(1)
     expect(f.methods.filter(method => method === 'thread/resume')).toHaveLength(1)
+  })
+  it('refuses a revoked grant immediately before the turn without reporting an unstarted prompt as unknown',async()=>{
+    const f=fixture()
+    const host=f.makeHost({
+      checkIntervalMs:10000,
+      binding:async()=>({...f.binding,enabled:!f.methods.includes('thread/start')}),
+    })
+    const task=f.start(f.grant(),host)
+    expect((await task.run.result).error).toBeDefined()
+    expect(f.methods).toContain('thread/start')
+    expect(f.methods).not.toContain('turn/start')
+    expect(f.journal.state('run')).toBe('failed')
+    expect(f.processes[0].exitCode).toBe(0)
+  })
+  it('keeps failed stops quarantined across handoff retries without affecting another key',async()=>{
+    const f=fixture(),close=vi.fn(async()=>{throw Error('stop failed')})
+    f.binding.harness='claude-code'
+    const host=new NativeCodexHost({...f.options,idleMs:30000,claude:async({resident,saveSession})=>{
+      resident!.worker={id:'fixture',run:async()=>'',exited:new Promise(()=>{}),close}
+      saveSession({type:'claude-code',id:'fixture'})
+      return 'done'
+    }})
+    const grant=f.grant({harness:'claude-code'})
+    const run=host.start({grant:f.sign(grant),query:'Fixture approval',approvals:f.approvals,emit:()=>{}})
+    expect((await run.result).outputText).toBe('done')
+    const key=f.journal.sessionKey(grant,f.workspace)
+    expect(await host.releaseForHandoff(key)).toBe(false)
+    expect(await host.releaseForHandoff(key)).toBe(false)
+    expect(close).toHaveBeenCalledTimes(1)
+    expect(await host.releaseForHandoff('unrelated')).toBe(true)
+    await expect(host.close()).rejects.toThrow('stop failed')
+  })
+  it('explains a Claude activity conflict before dispatch without requiring task review',async()=>{
+    const f=fixture()
+    f.binding.harness='claude-code'
+    const host=f.makeHost({claude:async()=>{throw new ClaudeSessionConflict(true)}})
+    const run=host.start({grant:f.sign(f.grant({harness:'claude-code'})),query:'Fixture approval',approvals:f.approvals,emit:()=>{}})
+    expect((await run.result).error).toBe('Claude session in use')
+    expect(f.journal.state('run')).toBe('failed')
+  })
+  it('only hands off the exact saved scope and reloads the native thread after releasing its worker',async()=>{
+    const f=fixture(),host=f.makeHost({idleMs:30000})
+    const grant=f.grant()
+    const {runId,issuedAt,expiresAt,requestDigest,nodeEpoch,...scope}=grant
+    expect(f.journal.handoff(scope,f.workspace)).toBeUndefined()
+    const first=f.start(grant,host)
+    await f.approve()
+    expect((await first.run.result).error).toBeUndefined()
+    const saved=f.journal.handoff(scope,f.workspace)!
+    expect(saved.ref.type).toBe('codex')
+    expect(saved.key).toBe(f.journal.sessionKey(grant,f.workspace))
+    for(const change of [{agentId:'other'},{systemSessionId:'other'},{credentialGeneration:2},{connectionId:'other'},
+      {nodeId:'other'},{workspaceRef:'other'},{harness:'claude-code' as const},{bindingRevision:2}]){
+      expect(f.journal.handoff({...scope,...change},f.workspace)).toBeUndefined()
+    }
+    expect(f.journal.handoff(scope,f.root)).toBeUndefined()
+    expect(await host.releaseForHandoff(saved.key)).toBe(true)
+    expect(f.processes[0].exitCode).toBe(0)
+    const next=f.start(f.grant({runId:'after-cli'}),host)
+    await f.approve()
+    expect((await next.run.result).error).toBeUndefined()
+    expect(f.launch).toHaveBeenCalledTimes(2)
+    expect(f.methods.filter(m=>m==='thread/resume')).toHaveLength(1)
+  })
+  it('keeps one Codex process across two signed turns with separate approval services',async()=>{
+    const f=fixture(),host=f.makeHost({idleMs:30000})
+    const first=f.start(f.grant(),host)
+    await f.approve()
+    await expect(first.run.result).resolves.toMatchObject({outputText:'accepted once'})
+    expect(f.processes[0].exitCode).toBeNull()
+    const next=new ExecutorApprovalBridge(()=>undefined)
+    const run=host.start({grant:f.sign(f.grant({runId:'next'})),query:'Fixture approval',approvals:next,emit:()=>{}})
+    await vi.waitFor(async()=>expect(await next.getPendingRequests('session')).toHaveLength(1),{timeout:4000})
+    expect(await f.approvals.getPendingRequests('session')).toHaveLength(0)
+    const request=(await next.getPendingRequests('session'))[0]
+    next.decide(request.id,request.actionDigest!,'approved')
+    await expect(run.result).resolves.toMatchObject({outputText:'accepted once'})
+    expect(f.launch).toHaveBeenCalledTimes(1)
+    expect(f.methods.filter(m=>m==='turn/start')).toHaveLength(2)
+    expect(f.methods).not.toContain('thread/resume')
+    await host.close()
+    expect(f.processes[0].exitCode).toBe(0)
+    next.revoke()
+  })
+  it.each(['workspaceGrantId','launchEnvironment'] as const)('restarts after %s changes without losing the thread',async field=>{
+    const f=fixture(),host=f.makeHost({idleMs:30000})
+    const first=f.start(f.grant(),host)
+    await f.approve();await first.run.result
+    f.binding[field]='changed'
+    const second=f.start(f.grant({runId:'second'}),host)
+    await f.approve();expect((await second.run.result).error).toBeUndefined()
+    expect(f.processes[0].exitCode).toBe(0)
+    expect(f.launch).toHaveBeenCalledTimes(2)
+    expect(f.methods).toContain('thread/resume')
+  })
+  it('reaps an idle worker and resumes from the saved thread',async()=>{
+    const f=fixture(),host=f.makeHost({idleMs:60})
+    const first=f.start(f.grant(),host)
+    await f.approve();await first.run.result
+    await vi.waitFor(()=>expect(f.processes[0].exitCode).toBe(0),{timeout:4000})
+    const second=f.start(f.grant({runId:'second'}),host)
+    await f.approve();await second.run.result
+    expect(f.launch).toHaveBeenCalledTimes(2)
+    expect(f.methods).toContain('thread/resume')
   })
   it('compacts the signed existing thread on device without dispatching another prompt',async()=>{
     const f=fixture()
@@ -121,7 +287,42 @@ describe('native device host with signed authority and durable journal', { timeo
     const f = fixture(); Object.assign(f.binding, changes)
     expect((await f.start().run.result).error).toBeDefined()
     expect(f.launch).not.toHaveBeenCalled()
-    expect(f.journal.state('run')).toBeUndefined()
+    expect(f.journal.state('run')).toBe('failed')
+  })
+  it('records a Claude preflight rejection without locking the folder or replaying the original request',async()=>{
+    const f=fixture()
+    f.binding.harness='claude-code'
+    const claude=vi.fn<NonNullable<NativeCodexHostOptions['claude']>>(async input=>{input.writing();return 'ok'})
+    const binding=vi.fn(f.options.binding).mockRejectedValueOnce(new Error('private path to redact'))
+    const host=f.makeHost({binding,claude})
+    const start=(runId:string)=>host.start({grant:f.sign(f.grant({runId,harness:'claude-code'})),query:'Fixture approval',approvals:f.options.approvals,emit:()=>{}})
+    expect((await start('first').result).error).toBe('Native preflight failed: access')
+    expect(binding).toHaveBeenCalledTimes(1)
+    expect(f.journal.state('first')).toBe('failed')
+    expect((await start('first').result).error).toBeDefined()
+    expect(claude).not.toHaveBeenCalled()
+    expect((await start('second').result).outputText).toBe('ok')
+    expect(claude).toHaveBeenCalledTimes(1)
+    expect(f.journal.state('second')).toBe('completed')
+  })
+  it('revalidates a transient busy resource once, with no competing watchdog or duplicate launch',async()=>{
+    const f=fixture()
+    const binding=vi.fn(f.options.binding).mockRejectedValueOnce(Object.assign(new Error('busy'),{code:'EBUSY'}))
+    const host=f.makeHost({binding,checkIntervalMs:10})
+    const first=f.start(f.grant(),host)
+    await f.approve()
+    expect((await first.run.result).error).toBeUndefined()
+    expect(f.launch).toHaveBeenCalledTimes(1)
+    expect(f.methods.filter(m=>m==='turn/start')).toHaveLength(1)
+  })
+  it('does not retry a changed grant or let the watcher race an unfinished first check',async()=>{
+    const f=fixture()
+    const binding=vi.fn(async()=>{await new Promise(resolve=>setTimeout(resolve,60));return {...f.binding,credentialGeneration:2}})
+    const host=f.makeHost({binding,checkIntervalMs:5})
+    expect((await f.start(f.grant(),host).run.result).error).toBe('Native preflight failed: account')
+    expect(binding).toHaveBeenCalledTimes(1)
+    expect(f.journal.state('run')).toBe('failed')
+    expect(f.launch).not.toHaveBeenCalled()
   })
   it('persists one-time claims and refuses duplicate task replay after a completed run', async () => {
     const f = fixture(), first = f.start(); await f.approve(); await first.run.result
@@ -140,6 +341,18 @@ describe('native device host with signed authority and durable journal', { timeo
     const next = f.start(f.grant({ runId: 'next', nodeEpoch: 'new-epoch' }), host)
     await f.approve(); expect((await next.run.result).error).toBeUndefined()
     expect(f.methods).toContain('thread/resume')
+  })
+  it('keeps separate CLI histories when switching folders and resumes the original on return',async()=>{
+    const f=fixture()
+    const first=f.start();await f.approve();await first.run.result
+    const original={...f.binding}
+    f.binding.workspace=f.root
+    f.binding.workspaceRef='another'
+    const second=f.start(f.grant({runId:'other',workspaceRef:'another'}));await f.approve();await second.run.result
+    Object.assign(f.binding,original)
+    const back=f.start(f.grant({runId:'back'}));await f.approve();await back.run.result
+    expect(f.methods.filter(m=>m==='thread/start')).toHaveLength(2)
+    expect(f.methods.filter(m=>m==='thread/resume')).toHaveLength(1)
   })
   it('never creates a replacement native thread when a conversation scope changes', async () => {
     const f = fixture(), first = f.start(); await f.approve(); await first.run.result
@@ -179,11 +392,17 @@ describe('native device host with signed authority and durable journal', { timeo
     await f.host.close()
     expect(() => f.start()).toThrow('closed')
   })
+  it('validates startup and control deadlines independently',()=>{
+    const f=fixture()
+    expect(()=>f.makeHost({controlTimeoutMs:500,startupTimeoutMs:30000})).not.toThrow()
+    for(const startupTimeoutMs of [0,60001,NaN])expect(()=>f.makeHost({startupTimeoutMs})).toThrow('startup deadline')
+    expect(()=>f.makeHost({controlTimeoutMs:30000})).toThrow('host deadline')
+  })
   it('holds an uncertain launch claim and stops a process that appears after timeout', async () => {
     const f = fixture()
     let finish!: (value: Awaited<ReturnType<NativeCodexHostOptions['launch']>>) => void
     const launch = vi.fn<NativeCodexHostOptions['launch']>(() => new Promise(resolve => { finish = resolve }))
-    const host = f.makeHost({ launch, controlTimeoutMs: 500 })
+    const host = f.makeHost({ launch, startupTimeoutMs: 500 })
     const task = f.start(f.grant(), host)
     await vi.waitFor(() => expect(launch).toHaveBeenCalledOnce(), { timeout: 2000 })
     expect((await task.run.result).error).toBeDefined()

@@ -1,9 +1,9 @@
 {
   "name": "@synbeat/mobile",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "license": "Apache-2.0",
   "synbeat": {
-    "androidVersionCode": 9,
+    "androidVersionCode": 10,
     "releaseAppId": "app.synbeat.team",
     "updateFeedUrl": "https://github.com/SynBeat/synbeat/releases/download/android-{channel}/android-{channel}.json"
   },

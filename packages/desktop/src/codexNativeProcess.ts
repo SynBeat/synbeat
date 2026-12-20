@@ -22,6 +22,11 @@ export async function launchCodexNativeProcess(input: CodexNativeProcessConfigur
     || !input.env.CODEX_HOME || !isAbsolute(input.env.CODEX_HOME) || !Number.isSafeInteger(input.timeoutMs) || input.timeoutMs < 1 || input.timeoutMs > 30 * 60_000) throw new Error('Invalid native Codex launch configuration.')
   const configuration = structuredClone(input)
   const args = [...codexNativePolicy(configuration.readOnly).args, 'app-server', '--listen', 'stdio://']
+  return launchOwnedCLI(configuration,args,signal)
+}
+
+export async function launchOwnedCLI(configuration: Pick<CodexNativeProcessConfiguration,'executable'|'env'|'cwd'|'timeoutMs'>, args:string[],signal:AbortSignal) {
+  signal.throwIfAborted()
   if (process.platform === 'win32') {
     const child = await launchWindowsProcess({ executable: configuration.executable, args, cwd: configuration.cwd, env: configuration.env, timeoutMs: configuration.timeoutMs }, 'command', { signal, startupTimeoutMs: 10000, stopTimeoutMs: 10000 })
     child.stderr.resume()

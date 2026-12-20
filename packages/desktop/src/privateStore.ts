@@ -2,6 +2,7 @@ import type { SharedConversationUpload, SharedConversationRun, PrivateTask, Priv
 import { conversationTitle } from '@synbeat/types'
 import { parseRemoteToolCall, remoteToolCallJson, parseRemoteToolResult, type RemoteToolResult, type RemoteToolCall } from '@synbeat/types'
 import { DatabaseSync } from 'node:sqlite'
+import { NativeProjects } from './nativeProjects.js'
 import { NativeTaskReceipts } from './nativeTaskReceipts.js'
 import { createHash, randomUUID } from 'node:crypto'
 import { chmodSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync } from 'node:fs'
@@ -27,6 +28,9 @@ export function privateDirectory(path: string) {
 export interface PrivateAgent { id: string; name: string }
 export interface PrivateAgentProfile extends PrivateAgent {
   nativeRuntimeConnectionId?: string | null
+  nativeRuntimeRevision?: number
+  nativeHarness?: 'codex' | 'claude-code' | null
+  hubRevision?: number
   harnessKind: string; harnessConfigJson: string; llmProvider: string; llmModel: string
   capabilitiesJson: string; avatarDataUrl: string | null; createdBy: string; createdAt: string; updatedAt: string
   revision: number
@@ -47,6 +51,7 @@ export const privateWorkspaceId = (id: string) => `local-agent:${id}`
 
 /** One database per verified Hub / organization / user profile. Never mounted in a tool workspace. */
 export class PrivateStore {
+  readonly nativeProjects:NativeProjects
   readonly nativeTasks: NativeTaskReceipts
   private readonly db: DatabaseSync
   private closed = false
@@ -81,6 +86,7 @@ export class PrivateStore {
         CREATE TABLE IF NOT EXISTS session_read_cursors (session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,message_id INTEGER NOT NULL DEFAULT 0);
         CREATE TABLE IF NOT EXISTS run_timings (run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,phase TEXT NOT NULL,elapsed_ms INTEGER NOT NULL,PRIMARY KEY(run_id,phase));
         CREATE TABLE IF NOT EXISTS local_workspaces (id TEXT PRIMARY KEY,name TEXT NOT NULL,path TEXT,device TEXT,inode TEXT,created_at TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS pending_folder_grants (workspace_id TEXT PRIMARY KEY REFERENCES local_workspaces(id) ON DELETE CASCADE,read_only INTEGER NOT NULL,project_memory INTEGER NOT NULL,file_access INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS agent_workspace_defaults (agent_id TEXT PRIMARY KEY REFERENCES agents(id),workspace_id TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS session_workspaces (session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,workspace_id TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS run_workspaces (run_id TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,workspace_id TEXT NOT NULL);
@@ -105,6 +111,7 @@ export class PrivateStore {
       this.db.exec(`UPDATE runs SET failure_message='应用已重新启动，运行已中断。' WHERE id IN (SELECT run_id FROM execution_runs WHERE state IN ('running','cancelling'));
         UPDATE execution_runs SET state='failed',ended_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE state IN ('running','cancelling');`)
       for (const suffix of ['', '-wal', '-shm']) { try { chmodSync(path + suffix, 0o600) } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error } }
+      this.nativeProjects = new NativeProjects(this.db,()=>this.assertOpen())
       this.nativeTasks = new NativeTaskReceipts(this.db, () => this.assertOpen())
     } catch (error) { this.db.close(); throw error }
   }
@@ -270,6 +277,18 @@ export class PrivateStore {
     const id = `local-space:${randomUUID()}`
     this.db.prepare('INSERT INTO local_workspaces VALUES (?,?,?,?,?,?)').run(id, input.name.trim(), input.path || null, input.device || null, input.inode || null, new Date().toISOString())
     return id
+  }
+  folderPolicies(){
+    this.assertOpen()
+    return this.db.prepare('SELECT w.id,w.name,w.path,p.read_only,p.project_memory,p.file_access FROM local_workspaces w LEFT JOIN pending_folder_grants p ON p.workspace_id=w.id WHERE w.path IS NOT NULL').all().map(row=>({
+      workspace_id:String(row.id),workspace_name:String(row.name),location:String(row.path),pending:row.read_only!=null,
+      read_only:Boolean(row.read_only),project_memory:Boolean(row.project_memory),file_access:Boolean(row.file_access)
+    }))
+  }
+  setPendingFolder(id:string,policy?:{read_only:boolean;project_memory:boolean;file_access:boolean}){
+    this.assertOpen()
+    if(!policy)this.db.prepare('DELETE FROM pending_folder_grants WHERE workspace_id=?').run(id)
+    else this.db.prepare('INSERT OR REPLACE INTO pending_folder_grants VALUES (?,?,?,?)').run(id,+policy.read_only,+policy.project_memory,+policy.file_access)
   }
   workspaceIdForPath(path: string) {
     this.assertOpen()
@@ -499,11 +518,27 @@ export class PrivateStore {
     this.db.prepare('INSERT INTO execution_preferences VALUES (?,?,?) ON CONFLICT(session_id) DO UPDATE SET mode=excluded.mode,ready=excluded.ready').run(sid,mode,Number(ready))
   }
   cloudToolConsent(sid:string) { this.assertOpen();return this.db.prepare('SELECT * FROM cloud_tool_consents WHERE session_id=?').get(sid) as {session_id:string;node_id:string;workspace_id:string;consent_id:string;enabled:number;read_only:number;workspace_identity:string}|undefined }
+  workspaceGrantsForDevice(node:string) {
+    this.assertOpen()
+    return this.db.prepare(`SELECT g.*, EXISTS(SELECT 1 FROM agent_workspace_file_access WHERE grant_id=g.id) AS file_access
+      FROM agent_workspace_grants g JOIN shared_agent_ids USING(agent_id)
+      WHERE g.node_id=? AND g.workspace_id GLOB 'local-space:*'`).all(node) as Array<NonNullable<ReturnType<PrivateStore['workspaceGrant']>> & {agent_id:string}>
+  }
   workspaceGrant(agent: string, id: string) {
     this.assertOpen()
     return this.db.prepare('SELECT *, EXISTS(SELECT 1 FROM agent_workspace_file_access WHERE grant_id=g.id) AS file_access FROM agent_workspace_grants g WHERE agent_id=? AND id=?').get(agent, id) as {
       id: string; node_id: string; workspace_id: string; workspace_identity: string; read_only: number; project_memory: number; file_access: number
     } | undefined
+  }
+  nativeConsents(){
+    this.assertOpen()
+    if(!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='native_runtime_consents'").get())return []
+    return this.db.prepare('SELECT connection_id,policy FROM native_runtime_consents').all() as {connection_id:string;policy:string}[]
+  }
+  hasNativePolicy(policy:string) {
+    this.assertOpen()
+    if (!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='native_runtime_consents'").get()) return false
+    return Boolean(this.db.prepare('SELECT 1 FROM native_runtime_consents WHERE policy=? LIMIT 1').get(policy))
   }
   nativeConsent(connection: string, policy: string, accept = false) {
     this.assertOpen()

@@ -51,6 +51,9 @@ export class PostgresDeviceStore {
       await c.query('SELECT pg_advisory_xact_lock(hashtextextended($1,1937337963))',[`${this.scope.organizationId}:${this.scope.userId}:${deviceId}`])
       const id=randomUUID(),epoch=randomUUID(),token=randomBytes(32).toString('base64url')
       const authority=(await c.query('SELECT m.access_version AS version,u.token_version FROM public.memberships m JOIN public.users u ON u.id=m.user_id WHERE m.organization_id=$1 AND m.user_id=$2',[this.scope.organizationId,this.scope.userId])).rows[0]
+      // A change of account authority ends persisted consent, even on the same computer.
+      const previous=(await c.query('SELECT id,membership_version,user_token_version FROM public.execution_devices WHERE organization_id=$1 AND user_id=$2 AND device_id=$3 FOR UPDATE',[this.scope.organizationId,this.scope.userId,deviceId])).rows[0]
+      if(previous&&(previous.membership_version!==authority.version||previous.user_token_version!==authority.token_version))await this.disableFolders(c,previous.id)
       const row=(await c.query(`INSERT INTO public.execution_devices(id,organization_id,user_id,device_id,epoch,token_hash,name,capabilities,membership_version,user_token_version)
         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT(organization_id,user_id,device_id) DO UPDATE SET
         epoch=excluded.epoch,token_hash=excluded.token_hash,name=excluded.name,capabilities=excluded.capabilities,revoked_at=NULL,heartbeat_at=clock_timestamp(),cloud_tool_heartbeat_at=NULL,
@@ -116,7 +119,7 @@ export class PostgresDeviceStore {
           'workspace_id',g.workspace_ref,'workspace_name',g.workspace_name,'read_only',g.read_only,'project_memory',g.project_memory,
           'file_access',g.file_access,'online',n.current AND n.recent AND g.node_epoch=n.epoch,
           'usable',n.current AND g.node_epoch=n.epoch,'native_dsh',false,'version',g.version,'grant_id',g.grant_id)
-        FROM public.device_workspace_grants g JOIN nodes n ON n.id=g.node_id WHERE g.enabled
+        FROM public.device_workspace_grants g JOIN nodes n ON n.id=g.node_id WHERE g.enabled AND g.workspace_ref NOT LIKE 'native-project:%'
         UNION ALL
         SELECT 'p:'||p.device_id::text,'phones',jsonb_build_object('id',p.device_id,'platform',p.platform,'last_seen_at',p.last_seen_at,
           'online',p.last_seen_at>clock_timestamp()-interval '90 seconds' AND p.membership_version=m.access_version AND p.user_token_version=u.token_version)
@@ -144,9 +147,25 @@ export class PostgresDeviceStore {
       online:row.online as boolean,last_seen_at:row.heartbeat_at.toISOString() as string,revoked_at:row.revoked_at?.toISOString()??null,
     }))}
   })}
+  private async disableFolders(c:PoolClient,node:string){
+    await c.query('UPDATE public.device_workspace_grants SET enabled=false,version=version+1,grant_id=gen_random_uuid() WHERE node_id=$1 AND enabled',[node])
+  }
+  // Registration alone grants nothing. Only renew unchanged, still-enabled local consents.
+  restoreWorkspaces(credential:DeviceCredential,items:{id:string;agent_id:string;workspace_ref:string;read_only:boolean;project_memory:boolean;file_access:boolean}[]){
+    return this.withDevice(credential,async(c,node)=>{
+      if(node.capabilities.remoteToolExecution!==1)throw invalid()
+      const result=await c.query(`UPDATE public.device_workspace_grants g SET node_epoch=$2
+        FROM jsonb_to_recordset($3::jsonb) AS local(id text,agent_id text,workspace_ref text,read_only boolean,project_memory boolean,file_access boolean)
+        WHERE g.node_id=$1 AND g.enabled AND g.node_epoch<>$2 AND g.id=local.id AND g.agent_id=local.agent_id
+          AND g.workspace_ref=local.workspace_ref AND g.read_only=local.read_only AND g.project_memory=local.project_memory
+          AND g.file_access=local.file_access AND (NOT g.file_access OR $4::boolean)`,[node.id,node.epoch,JSON.stringify(items),node.capabilities.deviceFiles===1])
+      return {restored:result.rowCount}
+    })
+  }
   revoke(id:string,epoch:string){
     if(!uuid(epoch))throw invalid()
     return this.transaction(async c=>{const row=await this.node(c,id);if(row.epoch!==epoch)throw stale()
+      await this.disableFolders(c,id)
       await c.query('UPDATE public.execution_devices SET revoked_at=coalesce(revoked_at,clock_timestamp()) WHERE id=$1',[id])
       return {ok:true as const}
     })
@@ -163,12 +182,12 @@ export class PostgresDeviceStore {
     const rows=(await c.query(`SELECT g.*,n.name AS device_name,n.heartbeat_at>clock_timestamp()-interval '45 seconds' AS recent,n.epoch AS current_epoch,n.revoked_at,n.membership_version=m.access_version AND n.user_token_version=u.token_version AS authority_current
       FROM public.device_workspace_grants g JOIN public.execution_devices n ON n.id=g.node_id
       JOIN public.memberships m ON m.organization_id=n.organization_id AND m.user_id=n.user_id JOIN public.users u ON u.id=n.user_id
-      WHERE g.agent_id=$1 AND ($2::text IS NULL OR g.id>$2) ORDER BY g.id LIMIT $3`,[agent,after??null,limit+1])).rows
+      WHERE g.agent_id=$1 AND g.workspace_ref NOT LIKE 'native-project:%' AND ($2::text IS NULL OR g.id>$2) ORDER BY g.id LIMIT $3`,[agent,after??null,limit+1])).rows
     return {next_cursor:rows.length>limit?rows[limit-1].id as string:null,items:rows.slice(0,limit).map(row=>this.grantView(row))}
   })}
   authorize(credential:DeviceCredential,input:{agentId:string;workspaceRef:string;workspaceName:string;readOnly:boolean;projectMemory:boolean;fileAccess:boolean;enabled:boolean;version:number;grantId?:string}){
     input=structuredClone(input)
-    if(!input||!label(input.agentId,200)||!label(input.workspaceName,160)||typeof input.workspaceRef!=='string'||!/^[-\w.:-]{1,160}$/.test(input.workspaceRef)||
+    if(!input||!label(input.agentId,200)||!label(input.workspaceName,160)||typeof input.workspaceRef!=='string'||input.workspaceRef.startsWith('native-project:')||!/^[-\w.:-]{1,160}$/.test(input.workspaceRef)||
       [input.readOnly,input.projectMemory,input.fileAccess,input.enabled].some(value=>typeof value!=='boolean')||!Number.isInteger(input.version)||input.version<0||input.version>=2147483646||input.grantId!==undefined&&!uuid(input.grantId))throw invalid()
     return this.withDevice(credential,async(c,node)=>{
       if(input.enabled&&(node.capabilities.remoteToolExecution!==1||input.fileAccess&&node.capabilities.deviceFiles!==1))throw new DeviceStoreError(409,'设备尚未提供所需的执行或文件能力。')

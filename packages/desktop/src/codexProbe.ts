@@ -1,7 +1,8 @@
+import {SharedCheck} from './sharedCheck.js'
 import { execFile, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { homedir } from 'node:os'
 import type { NativeRuntimeProbe } from '@synbeat/types'
-import { discoverCodex, type CodexInstallation } from './codexDiscovery.js'
+import { currentCodex, type CodexInstallation } from './codexDiscovery.js'
 
 type Issue = NonNullable<NativeRuntimeProbe['issue']>
 class ProbeError extends Error { constructor(readonly issue: Issue) { super(issue) } }
@@ -17,7 +18,7 @@ export class CodexSetupClient {
   private readonly ended: Promise<void>
   private readonly pending = new Map<number, { resolve(value: unknown): void; reject(error: Error): void }>()
   constructor(private readonly child: ChildProcessWithoutNullStreams, private readonly signal: AbortSignal,
-    private readonly hooks: { notification?(method: string, params: unknown): void; failed?(): void } = {}) {
+    private readonly hooks: { notification?(method: string, params: unknown): void; failed?(): void } = {},private readonly maxBytes=512*1024) {
     child.stdout.setEncoding('utf8')
     child.stdout.on('data', (chunk: string) => this.receive(chunk))
     // Consume diagnostics without storing, logging or sending native output to the Hub/UI.
@@ -50,7 +51,7 @@ export class CodexSetupClient {
   private receive(chunk: string) {
     if (this.failure) return
     this.bytes += Buffer.byteLength(chunk)
-    if (this.bytes > 512 * 1024) { this.fail(new ProbeError('protocol_failed')); return }
+    if (this.bytes > this.maxBytes) { this.fail(new ProbeError('protocol_failed')); return }
     this.buffer += chunk
     let newline: number
     while ((newline = this.buffer.indexOf('\n')) >= 0) {
@@ -75,7 +76,7 @@ export class CodexSetupClient {
       } catch { this.fail(new ProbeError('protocol_failed')); return }
     }
   }
-  request(method: 'initialize' | 'account/read' | 'config/read' | 'model/list' | 'windowsSandbox/readiness' | 'account/login/start' | 'account/login/cancel' | 'windowsSandbox/setupStart', params: unknown): Promise<unknown> {
+  request(method: 'thread/read' | 'thread/turns/list' | 'thread/list' | 'initialize' | 'account/read' | 'config/read' | 'model/list' | 'windowsSandbox/readiness' | 'account/login/start' | 'account/login/cancel' | 'windowsSandbox/setupStart', params: unknown): Promise<unknown> {
     if (this.failure) return Promise.reject(this.failure)
     const id = ++this.sequence
     return new Promise((resolve, reject) => {
@@ -84,6 +85,8 @@ export class CodexSetupClient {
       catch (error) { this.pending.delete(id); reject(error) }
     })
   }
+  // Only hand off a healthy, drained transport with ample headroom for the next read.
+  get reusable() { return !this.failure&&!this.exited&&!this.pending.size&&!this.buffer&&this.bytes<this.maxBytes/8 }
   initialized() { this.send({ method: 'initialized' }) }
   async close() {
     this.signal.removeEventListener('abort', this.abort)
@@ -98,7 +101,7 @@ export class CodexSetupClient {
 
 export interface CodexProbeDependencies {
   platform: NodeJS.Platform
-  discover(): Promise<CodexInstallation>
+  discover(signal?:AbortSignal): Promise<CodexInstallation>
   version(executable: string, signal: AbortSignal): Promise<string>
   launch(executable: string): ChildProcessWithoutNullStreams
   timeoutMs: number
@@ -106,7 +109,7 @@ export interface CodexProbeDependencies {
 
 export const codexSetupDefaults: CodexProbeDependencies = {
   platform: process.platform,
-  discover: () => discoverCodex({ executable: process.env.SYNBEAT_CODEX_BINARY }),
+  discover: signal => currentCodex(signal),
   version: (executable, signal) => new Promise((resolve, reject) => {
     execFile(executable, ['--version'], { cwd: homedir(), windowsHide: true, timeout: 5_000, maxBuffer: 16 * 1024, signal }, (error, stdout) => {
       if (error) reject(new ProbeError('version_failed')); else resolve(stdout)
@@ -114,7 +117,7 @@ export const codexSetupDefaults: CodexProbeDependencies = {
   }),
   // Launch from the user's home, never from an Agent workspace with project configuration.
   launch: executable => spawn(executable, ['app-server', '--listen', 'stdio://'], { cwd: homedir(), windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] }),
-  timeoutMs: 10_000,
+  timeoutMs: 65_000,
 }
 
 /** No auth files, credentials, account identity, or native paths leave this function. */
@@ -123,16 +126,17 @@ export async function probeCodex(signal: AbortSignal, dependencies: Partial<Code
   const lifetime = AbortSignal.any([signal, AbortSignal.timeout(deps.timeoutMs)])
   const result: NativeRuntimeProbe = {
     harnessKind: 'codex', checkedAt: new Date().toISOString(), installation: 'not_found',
-    protocol: 'not_checked', authentication: 'unknown', execution: 'unsupported',
+    protocol: 'not_checked', authentication: 'unknown',
     ...(deps.platform === 'win32' ? { windowsSandbox: 'not_checked' as const } : {}),
   }
   let client: CodexSetupClient | undefined
   try {
     lifetime.throwIfAborted()
-    const installation = await deps.discover()
+    const installation = await deps.discover(lifetime)
     lifetime.throwIfAborted()
     result.installation = installation.kind
-    if (installation.kind !== 'found') return result
+    if (installation.kind !== 'found') {if(installation.issue)result.issue=installation.issue;return result}
+    if (installation.source) result.installationSource = installation.source
     const version = (await deps.version(installation.executable, lifetime)).trim()
     lifetime.throwIfAborted()
     const match = /^codex-cli ([0-9]+\.[0-9]+\.[0-9]+(?:[-+][A-Za-z0-9.-]+)?)$/.exec(version)
@@ -179,19 +183,40 @@ export async function probeCodex(signal: AbortSignal, dependencies: Partial<Code
 /** Per desktop login lifetime. Concurrent clicks share a single probe process. */
 export class NativeRuntimeSetup {
   private readonly lifetime = new AbortController()
-  private pending?: Promise<NativeRuntimeProbe>
+  private pending?: SharedCheck<NativeRuntimeProbe>
+  get signal(){return this.lifetime.signal}
   private latest: NativeRuntimeProbe | null = null
+  private completedAt = -Infinity
+  forConnection(){
+    if(!this.pending&&this.latest&&!this.lifetime.signal.aborted&&performance.now()-this.completedAt<60000)
+      return Promise.resolve(this.latest)
+    return this.check()
+  }
   constructor(private readonly probe = probeCodex) {}
   snapshot() { return this.latest }
+  // Reading an observation may join an in-flight check but never starts a CLI.
+  async observation() {
+    const result = await (this.pending?.cancelled?this.latest:this.pending?.result ?? this.latest)
+    this.lifetime.signal.throwIfAborted()
+    return result
+  }
   get busy() { return Boolean(this.pending) }
   clear() { this.latest = null }
-  check() {
+  check(signal?:AbortSignal) {
     if (this.lifetime.signal.aborted) return Promise.reject(new Error('Setup session closed'))
-    if (!this.pending) this.pending = this.probe(this.lifetime.signal).then(result => {
-      if (!this.lifetime.signal.aborted) this.latest = result
-      return result
-    }).finally(() => { this.pending = undefined })
-    return this.pending
+    signal?.throwIfAborted()
+    if (!this.pending||this.pending.cancelled) {
+      this.completedAt=-Infinity
+      const check:SharedCheck<NativeRuntimeProbe>=new SharedCheck(abort=>{
+        const combined=AbortSignal.any([abort,this.lifetime.signal])
+        return this.probe(combined).then(result=>{
+          if(!combined.aborted&&result.issue!=='cancelled'){this.latest=result;this.completedAt=performance.now()}
+          return result
+        }).finally(()=>{if(this.pending===check)this.pending=undefined})
+      })
+      this.pending=check
+    }
+    return this.pending.join(signal)
   }
   close() { this.latest = null; this.lifetime.abort() }
 }

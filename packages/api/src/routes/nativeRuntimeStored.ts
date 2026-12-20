@@ -20,7 +20,7 @@ export function createStoredNativeRuntimeRoutes(identity:IdentityStore,database:
     return c.json(await store(c).list(query.limit,query.after))
   })
   router.post(connections,async c=>{
-    const body=parse(z.object({device_id:z.string().max(64),harness_kind:z.literal('codex')}).strict(),await c.req.json())
+    const body=parse(z.object({device_id:z.string().max(64),harness_kind:z.enum(['codex','claude-code'])}).strict(),await c.req.json())
     return c.json(await store(c).register(body.device_id,body.harness_kind),201)
   })
   router.delete(connections+'/:id',async c=>c.json(await store(c).revoke(c.req.param('id')!)))
@@ -30,7 +30,7 @@ export function createStoredNativeRuntimeRoutes(identity:IdentityStore,database:
     return c.json(await store(c).bind(c.req.param('agentId')!,body.connection_id,body.expected_revision))
   })
   const taskPath='/agents/:agentId/sessions/:sessionId/native-tasks'
-  for(const path of [taskPath,taskPath+'/*','/hub/runtime/nodes/:nodeId/native-configurations','/hub/runtime/nodes/:nodeId/native-tasks/*']){
+  for(const path of [taskPath,taskPath+'/*','/hub/runtime/nodes/:nodeId/native-projects','/hub/runtime/nodes/:nodeId/native-configurations','/hub/runtime/nodes/:nodeId/native-tasks/*']){
     router.use(path,async(c,next)=>{c.header('Cache-Control','no-store');await next()})
     router.use(path,requireAuth(identity))
     router.use(path,bodyLimit({maxSize:path.startsWith('/agents/')?1024*1024:8192,onError:c=>c.json({detail:'原生任务请求过大。'},413)}))
@@ -41,6 +41,7 @@ export function createStoredNativeRuntimeRoutes(identity:IdentityStore,database:
   router.get(taskPath+'/:taskId',async c=>c.json(await tasks(c).get(c.req.param('agentId')!,c.req.param('sessionId')!,c.req.param('taskId')!)))
   router.post(taskPath+'/:taskId/cancel',async c=>c.json(await tasks(c).cancel(c.req.param('agentId')!,c.req.param('sessionId')!,c.req.param('taskId')!)))
   router.post(taskPath+'/:taskId/review',async c=>c.json(await tasks(c).review(c.req.param('agentId')!,c.req.param('sessionId')!,c.req.param('taskId')!,await c.req.json())))
+  router.post('/hub/runtime/nodes/:nodeId/native-projects',async c=>c.json(await tasks(c).project(credential(c),await c.req.json())))
   router.post('/hub/runtime/nodes/:nodeId/native-configurations',async c=>c.json(await tasks(c).prepare(credential(c),await c.req.json())))
   router.post('/hub/runtime/nodes/:nodeId/native-tasks/poll',async c=>c.json({items:await tasks(c).poll(credential(c),await c.req.json(),c.req.header('X-Synbeat-Native-Compaction')==='1')}))
   router.post('/hub/runtime/nodes/:nodeId/native-tasks/:taskId/report',async c=>c.json(await tasks(c).report(credential(c),c.req.param('taskId'),await c.req.json())))

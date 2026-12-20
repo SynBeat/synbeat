@@ -1,10 +1,11 @@
 import { net, session, type Session } from 'electron'
 import { randomUUID } from 'node:crypto'
-import { abortable, DesktopProxyPolicy, type ProxyRoute } from './proxyPolicy.js'
+import { abortable, nativeLocalProxy, DesktopProxyPolicy, type ProxyRoute } from './proxyPolicy.js'
 import { chromiumFetch } from './chromiumFetch.js'
 
 export type DesktopSocket = Pick<Electron.WebSocket, 'close' | 'onmessage' | 'onerror' | 'onclose'>
 export interface DesktopNetwork {
+  nativeProxy?(): Promise<string|undefined>
   fetch: typeof fetch
   openWebSocket(url: URL, signal: AbortSignal): Promise<DesktopSocket>
   dispose(): Promise<void>
@@ -53,6 +54,10 @@ export async function createDesktopNetwork(options: { env?: NodeJS.ProcessEnv; p
     return { target, proxy: route }
   }
   return {
+    async nativeProxy(){
+      const [chat,api]=await Promise.all(['https://chatgpt.com','https://api.openai.com'].map(url=>system.resolveProxy(url)))
+      return nativeLocalProxy(options.env||process.env,chat,api)
+    },
     fetch: async (input, init) => {
       const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url)
       const signal = init?.signal || (input instanceof Request ? input.signal : undefined)

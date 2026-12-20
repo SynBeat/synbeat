@@ -21,6 +21,8 @@ export interface CodexAuthorityScope {
   runId?: string
 }
 export interface CodexRuntimeOptions {
+  /** Only populated by the local host after the user selects a verified, matching CLI conversation. */
+  history?:{id:string;mode:'resume'|'fork'}
   connectionId: string
   ownerId: string
   hostId: string
@@ -33,12 +35,15 @@ export interface CodexRuntimeOptions {
   /** Bound at thread creation/resume; changing instructions requires a new scope. */
   instructions?: string
   approvals: ApprovalService
+  /** Resolve the approval service once per request, including its cleanup. */
+  currentApprovals?(): ApprovalService
   /** The host verifies current connection ownership, grant, lease and restore mapping.
    * For approval it must also enforce the maximum allowed tool scope, independently
    * of the user's decision. A human approval cannot enlarge the enclosing grant. */
   authorize(scope: CodexAuthorityScope, action: 'create' | 'resume' | 'turn' | 'steer' | 'approval', signal: AbortSignal, approval?: { method: string; params: CodexRecord; item: CodexRecord }): Promise<void>
   /** One owned execution boundary per session. Never share a user's interactive process. */
   open(scope: CodexAuthorityScope, handlers: CodexHandlers, signal: AbortSignal): Promise<CodexClient>
+  startupTimeoutMs?: number
   controlTimeoutMs?: number
   cancelTimeoutMs?: number
   maxTurnMs?: number
@@ -98,7 +103,7 @@ async function bounded<T>(promise: Promise<T>, timeoutMs: number, operation: str
 }
 function output(turn: Turn) {
   const messages = [...turn.items.values()].filter(item => item.type === 'agentMessage')
-  const final = messages.filter(item => item.phase === 'final_answer')
+  const final = messages.filter(item => item.phase === 'final_answer'&&item.text.trim())
   return (final.length ? final : messages).map(item => item.text).join('\n')
 }
 function toolName(item: CodexRecord): string | undefined {
@@ -137,7 +142,7 @@ export class CodexRuntimeDriver implements RuntimeDriver {
       || !['read-only', 'workspace-write'].includes(options.permissionMode)
       || typeof options.authorize !== 'function' || typeof options.open !== 'function'
       || !options.approvals) throw new Error('Codex requires a scoped native host and approval service.')
-    for (const value of [options.controlTimeoutMs, options.cancelTimeoutMs, options.maxTurnMs]) {
+    for (const value of [options.startupTimeoutMs, options.controlTimeoutMs, options.cancelTimeoutMs, options.maxTurnMs]) {
       if (value !== undefined && (!Number.isSafeInteger(value) || value < 1)) throw new Error('Invalid Codex deadline.')
     }
     if (options.permissionProfile && (!/^[a-zA-Z][a-zA-Z0-9_-]{0,63}$/.test(options.permissionProfile.id) || !/^[a-f0-9]{64}$/.test(options.permissionProfile.digest))) throw new Error('Codex requires a verified named permission profile.')
@@ -162,6 +167,8 @@ export class CodexRuntimeDriver implements RuntimeDriver {
     })
     const digest = createHash('sha256').update(JSON.stringify({ ...scope, model: this.options.model ?? null, instructions: this.options.instructions ?? null })).digest('hex')
     const previous = request.runtimeSession
+    const history = this.options.history
+    if(history&&(!identifier(history.id)||!['resume','fork'].includes(history.mode)))throw Error('Invalid local history selection.')
     if (previous && (previous.type !== 'codex' || !identifier(previous.id) || previous.metadata?.scopeDigest !== digest || previous.metadata?.version !== 1)) throw new Error('Codex session belongs to a different native scope.')
     if (this.openingSessions.has(scope.systemSessionId) || [...this.sessions.values()].some(session => session.scope.systemSessionId === scope.systemSessionId && !session.poisoned)) throw new Error('Codex session is already open.')
     this.openingSessions.add(scope.systemSessionId)
@@ -169,11 +176,11 @@ export class CodexRuntimeDriver implements RuntimeDriver {
       scope, digest, ref: { type: 'codex', id: previous?.id || '', metadata: { version: 1, scopeDigest: digest, connectionId: scope.connectionId } },
       lifetime: new AbortController(), poisoned: false,
     }
-    const deadline = Math.min(request.deadlineAt ?? Infinity, Date.now() + this.controlMs)
+    const deadline = Math.min(request.deadlineAt ?? Infinity, Date.now() + (this.options.startupTimeoutMs ?? this.controlMs))
     const timeLeft = () => Math.max(1, deadline - Date.now())
     let opening: Promise<CodexClient> | undefined
     try {
-      await bounded(this.authorize(session, previous ? 'resume' : 'create'), timeLeft(), 'session authorization')
+      await bounded(this.authorize(session, previous || history ? 'resume' : 'create'), timeLeft(), 'session authorization')
       opening = this.options.open(scope, {
         notification: (method, params) => this.notification(session, method, params),
         request: (method, params, signal) => this.approval(session, method, params, signal),
@@ -184,15 +191,23 @@ export class CodexRuntimeDriver implements RuntimeDriver {
       const initialized = await bounded(session.client.request('initialize', { clientInfo: { name: 'synbeat_team', title: 'SynBeat', version: '0.1.0' }, capabilities: { experimentalApi: Boolean(this.options.permissionProfile) } }), timeLeft(), 'initialization')
       if (!codexRecord(initialized) || typeof initialized.userAgent !== 'string') throw new Error('Invalid Codex initialization response.')
       session.client.notify('initialized')
-      const result = record(await bounded(session.client.request(previous ? 'thread/resume' : 'thread/start', {
-        ...(previous ? { threadId: previous.id, excludeTurns: true } : {}),
+      const source=previous?.id??history?.id
+      const fork=!previous&&history?.mode==='fork'
+      if(history&&source){
+        const saved=record(record(await bounded(session.client.request('thread/read',{threadId:source,includeTurns:false}),timeLeft(),'history check')).thread)
+        if(saved.id!==source||typeof saved.cwd!=='string'||resolve(saved.cwd)!==scope.workspace||
+          record(saved.status).type==='active'||saved.ephemeral||Array.isArray(saved.dynamicTools)&&saved.dynamicTools.length)
+          throw Error('The selected Codex conversation is unavailable or active.')
+      }
+      const result = record(await bounded(session.client.request(fork?'thread/fork':source?'thread/resume':'thread/start', {
+        ...(source ? { threadId: source, excludeTurns: true } : {}),
         cwd: scope.workspace, approvalPolicy: 'on-request', approvalsReviewer: 'user',
         ...(this.options.permissionProfile ? { permissions: this.options.permissionProfile.id } : { sandbox: scope.permissionMode }),
         ...(this.options.model ? { model: this.options.model } : {}),
         ...(this.options.instructions ? { developerInstructions: this.options.instructions } : {}),
       }), timeLeft(), 'thread startup'))
       const thread = record(result.thread)
-      if (!identifier(thread.id) || (previous && previous.id !== thread.id)) throw new Error('Invalid Codex thread identity.')
+      if (!identifier(thread.id) || (source && (fork ? source===thread.id : source!==thread.id))) throw new Error('Invalid Codex thread identity.')
       if (this.sessions.has(thread.id)) throw new Error('Codex returned an already loaded thread.')
       if ((typeof result.cwd === 'string' && resolve(result.cwd) !== scope.workspace)
         || record(thread.status).type === 'active'
@@ -351,7 +366,12 @@ export class CodexRuntimeDriver implements RuntimeDriver {
     if (item.type !== native.type) { this.lost(session, 'Codex item identity changed.'); return }
     item.native = native
     item.phase = text(native.phase) || item.phase
-    if (item.type === 'agentMessage' && typeof native.text === 'string' && (method === 'item/completed' || !item.text)) item.text = native.text
+    if (item.type === 'agentMessage' && typeof native.text === 'string' && native.text.trim() && (method === 'item/completed' || !item.text)) {
+      // Some app-server versions send only the completed item, or omit its final delta.
+      if(native.text.startsWith(item.text)&&native.text.length>item.text.length)
+        this.emit(turn,{type:'text_delta',runId:turn.id,source:'codex',delta:native.text.slice(item.text.length)})
+      item.text=native.text
+    }
     const name = toolName(native)
     if (name && !item.toolName) {
       item.toolName = name
@@ -410,9 +430,10 @@ export class CodexRuntimeDriver implements RuntimeDriver {
     if (!current() || !identifier(params.itemId)) return { decision: 'decline' }
     const item = turn.items.get(params.itemId)
     if (!item || item.completed || (method.includes('commandExecution') ? item.type !== 'commandExecution' : item.type !== 'fileChange')) return { decision: 'decline' }
+    const approvals = this.options.currentApprovals?.() ?? this.options.approvals
     let approvalId: string | undefined
     let awaitingCreation = true
-    const cancel = () => { if (approvalId) void this.cancelApproval(approvalId).catch(() => undefined) }
+    const cancel = () => { if (approvalId) void this.cancelApproval(approvals, approvalId).catch(() => undefined) }
     const lifetime = AbortSignal.any([signal, turn.lifetime.signal, session.lifetime.signal, item.lifetime.signal])
     lifetime.addEventListener('abort', cancel, { once: true })
     try {
@@ -422,7 +443,7 @@ export class CodexRuntimeDriver implements RuntimeDriver {
       if (!current()) return { decision: 'decline' }
       const input = { ...payload.params, item: structuredClone(item.native) }
       const network = record(params.networkApprovalContext)
-      const creation = this.options.approvals.createRequest({
+      const creation = approvals.createRequest({
         sessionId: session.scope.systemSessionId,
         toolName: params.networkApprovalContext ? 'codex.network' : item.toolName!,
         toolInput: input, severity: 'high',
@@ -430,23 +451,23 @@ export class CodexRuntimeDriver implements RuntimeDriver {
           : method.includes('fileChange') ? 'Approve the proposed Codex file changes once.' : 'Approve this Codex command once.',
         timeoutMs: 120_000,
       }, turn.id)
-      void creation.then(value => { if (!awaitingCreation) return this.cancelApproval(value.id) }).catch(() => undefined)
+      void creation.then(value => { if (!awaitingCreation) return this.cancelApproval(approvals, value.id) }).catch(() => undefined)
       const approval = await bounded(creation, this.controlMs, 'approval creation')
       approvalId = approval.id
       if (!current()) return { decision: 'decline' }
-      const decision = await bounded(this.options.approvals.waitForDecision(approval.id, 120_000), 120_500, 'approval decision')
+      const decision = await bounded(approvals.waitForDecision(approval.id, 120_000), 120_500, 'approval decision')
       if (decision !== 'approved' || !current()) return { decision: 'decline' }
       if (Array.isArray(params.availableDecisions) && !params.availableDecisions.includes('accept')) return { decision: 'decline' }
       await this.authorize(session, 'approval', turn, payload)
       return { decision: current() ? 'accept' : 'decline' } // Never persist session-wide grants or exec-policy amendments.
     } catch { return { decision: 'decline' } }
-    finally { awaitingCreation = false; lifetime.removeEventListener('abort', cancel); if (approvalId) await this.cancelApproval(approvalId).catch(() => undefined) }
+    finally { awaitingCreation = false; lifetime.removeEventListener('abort', cancel); if (approvalId) await this.cancelApproval(approvals, approvalId).catch(() => undefined) }
   }
-  private async cancelApproval(id: string) {
-    if (this.options.approvals.cancelRequest) await this.options.approvals.cancelRequest(id, 'Codex request settled.')
-    else await this.options.approvals.reject(id, 'Codex request settled.')
+  private async cancelApproval(approvals: ApprovalService, id: string) {
+    if (approvals.cancelRequest) await approvals.cancelRequest(id, 'Codex request settled.')
+    else await approvals.reject(id, 'Codex request settled.')
     // Drain services that retain a decision until their first waiter arrives.
-    await this.options.approvals.waitForDecision(id, 1).catch(() => undefined)
+    await approvals.waitForDecision(id, 1).catch(() => undefined)
   }
   private cancel(session: Session, turn: Turn): Promise<void> {
     if (turn.cancellation) return turn.cancellation

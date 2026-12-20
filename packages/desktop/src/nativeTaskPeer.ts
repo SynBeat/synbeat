@@ -1,4 +1,4 @@
-import type { ApprovalService, ExecutionNodeRegistration, NativeRuntimeConfiguration, NativeRuntimeSelection, NativeRuntimeTask, NativeRuntimeTaskContent, NativeRuntimeTaskView, NativeRuntimeTaskDelivery, NativeRuntimeTaskPoll, RuntimeStreamEvent, SignedNativeRuntimeRunGrant } from '@synbeat/types'
+import type { NativeTaskDelta, ApprovalService, ExecutionNodeRegistration, NativeRuntimeConfiguration, NativeRuntimeSelection, NativeRuntimeTask, NativeRuntimeTaskContent, NativeRuntimeTaskView, NativeRuntimeTaskDelivery, NativeRuntimeTaskPoll, RuntimeStreamEvent, SignedNativeRuntimeRunGrant } from '@synbeat/types'
 import { LocalRuntimeApprovals } from './localToolApprovals.js'
 import { emptyNativeTaskContent, presentNativeTaskEvent } from './nativeTaskContent.js'
 import { nativeRuntimeGrantBoundary, nativeRuntimeRequestDigest, verifyNativeRuntimeRunGrant } from '@synbeat/security'
@@ -14,9 +14,13 @@ export interface NativeTaskHostRun {
  * on the host, and acquires the shared directory lease under the disclosed native policy. */
 export interface NativeTaskHost {
   /** Rechecks local installation, consent and platform support; never uses renderer configuration. */
-  prepare?(selection: NativeRuntimeSelection, signal: AbortSignal): Promise<NativeRuntimeConfiguration>
+  warm?(selection: NativeRuntimeSelection): Promise<void|{harness:'codex'|'claude-code';configuration:NativeRuntimeConfiguration}>
+  prepare?(selection: NativeRuntimeSelection, signal: AbortSignal, verifiedHarness?:'codex'|'claude-code'): Promise<NativeRuntimeConfiguration>
   start(input: { grant: SignedNativeRuntimeRunGrant; query: string; approvals: ApprovalService; emit(event: RuntimeStreamEvent): void }): NativeTaskHostRun
   /** Read the durable host journal after result settles; result text cannot prove success. */
+  releaseReviewed?(runId: string): void
+  knownSessionIds?(ids:string[]):Set<string>
+  handoff?(selection:NativeRuntimeSelection,harness:'codex'|'claude-code',signal:AbortSignal):Promise<{id:string;legacy?:boolean}|{blocked:true}|undefined>
   outcome(runId: string): NativeTaskOutcome | undefined
   /** Recover interrupted attempts conservatively; unknown work keeps its review lock. */
   recoverStopped(): Promise<void>
@@ -25,6 +29,20 @@ export interface NativeTaskHost {
   close(): Promise<void>
 }
 export type NativeTaskHostFactory = (registration: ExecutionNodeRegistration, signal: AbortSignal) => Promise<NativeTaskHost>
+// Never accept early or change the signed lease. A small clock offset must not
+// discard the only delivery containing the user's query.
+export async function waitForNativeDelivery(items: NativeRuntimeTaskDelivery[], now = Date.now, sleep = (ms:number) => new Promise<void>(resolve=>setTimeout(resolve,ms))) {
+  if (!Array.isArray(items) || items.length > 80) throw Error('Invalid native batch')
+  const start = now()
+  let ready = start
+  for (const item of items) {
+    const grant = item?.start?.grant ?? item?.renewal
+    if (!grant) continue
+    const issued = Date.parse(grant.payload?.issuedAt)
+    if (Number.isFinite(issued)) ready = Math.max(ready, issued)
+  }
+  if (ready > start && ready - start <= 8000) await sleep(ready - start + 10)
+}
 export interface NativeTaskPeer {
   connected(registration: ExecutionNodeRegistration, send: (suffix: string, body: unknown) => Promise<unknown>): Promise<void>
   pollInput(): NativeRuntimeTaskPoll | undefined
@@ -33,7 +51,10 @@ export interface NativeTaskPeer {
   blocks(agentId: string, workspaceRef: string): boolean
   close(): Promise<void>
 }
-type Presentation = { content: NativeRuntimeTaskContent; approvals: LocalRuntimeApprovals; dirty: boolean; sealed: boolean }
+type Presentation = {
+  toolsRevision:number
+  last?:{cursor:number;output:string;reasoning:string;toolsRevision:number}
+  content: NativeRuntimeTaskContent; approvals: LocalRuntimeApprovals; dirty: boolean; sealed: boolean }
 type Active = { task: NativeRuntimeTask; grant: SignedNativeRuntimeRunGrant; run: NativeTaskHostRun; done: Promise<void>; stopping: boolean; uncertain: boolean; settled: boolean; presentation: Presentation }
 const states = ['queued','running','cancelling','completed','failed','cancelled','unknown']
 const terminal = (state: string) => ['completed','failed','cancelled','unknown'].includes(state)
@@ -62,6 +83,8 @@ export class DesktopNativeTaskPeer implements NativeTaskPeer {
   private closed?: Promise<void>
   private closing = false
   private ready = false
+  private readonly publications = new Map<string,{fingerprint:string;at:number;harness:'codex'|'claude-code';done:Promise<void>;confirmed:boolean}>()
+  private readonly preparing = new Set<string>()
   private readonly preparations = new Map<string, { selection: NativeRuntimeSelection; refreshed: number }>()
   private refreshing = false
   private canReport = false
@@ -69,6 +92,7 @@ export class DesktopNativeTaskPeer implements NativeTaskPeer {
     organizationId: string; publicUserId: string; openHost: NativeTaskHostFactory
     permissionMode?(agentId:string,sessionId:string):'request'|'full'
     busyAgents?(): string[]
+    changed?(agent:string,session:string,working?:boolean):void
     emit?(task: NativeRuntimeTask, event: RuntimeStreamEvent): void
     now?(): number
     controlTimeoutMs?: number
@@ -76,9 +100,9 @@ export class DesktopNativeTaskPeer implements NativeTaskPeer {
     if (!Number.isSafeInteger(input.controlTimeoutMs ?? 10_000) || (input.controlTimeoutMs ?? 10_000) < 1 || (input.controlTimeoutMs ?? 10_000) > 10_000) throw new Error('Invalid native peer deadline.')
   }
   private now() { return this.input.now?.() ?? Date.now() }
-  private async bounded<T>(operation: Promise<T>): Promise<T> {
+  private async bounded<T>(operation: Promise<T>, defaultMs = 10_000): Promise<T> {
     let timer: ReturnType<typeof setTimeout> | undefined
-    try { return await Promise.race([operation, new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('Native device operation timed out.')), this.input.controlTimeoutMs ?? 10_000) })]) }
+    try { return await Promise.race([operation, new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('Native device operation timed out.')), this.input.controlTimeoutMs ?? defaultMs) })]) }
     finally { clearTimeout(timer) }
   }
   connected(registration: ExecutionNodeRegistration, send: (suffix: string, body: unknown) => Promise<unknown>): Promise<void> {
@@ -116,14 +140,71 @@ export class DesktopNativeTaskPeer implements NativeTaskPeer {
     } catch (error) { this.abort.abort(); await this.bounded(this.host?.close() ?? Promise.resolve()).catch(() => undefined); throw error }
   }
   pollInput(): NativeRuntimeTaskPoll | undefined { return this.ready && !this.closing ? { version: 1, active: [...this.active.keys()] } : undefined }
+  async authorizeProject(input:{agentId:string;connectionId:string;bindingRevision:number;projectId:string;restore:boolean}){
+    if(!this.nodeId||!this.send)throw Error('Device is offline')
+    const result=await this.bounded(this.send('/native-projects',input)) as {id:string;workspaceRef:string;nodeId:string;agentId:string}
+    if(!result||typeof result.id!=='string'||!/^[a-f0-9-]{36}$/i.test(result.id)||result.nodeId!==this.nodeId||
+        result.agentId!==input.agentId||result.workspaceRef!=='native-project:'+input.connectionId+':'+input.projectId)throw Error('Project authorization changed')
+    return result.id
+  }
+  async handoff(selection:NativeRuntimeSelection,harness:'codex'|'claude-code',signal:AbortSignal){
+    if(!this.nodeId||!this.host?.handoff)return
+    return this.host.handoff(selection,harness,signal)
+  }
+  knownSessionIds(ids:string[]){return this.host?.knownSessionIds?.(ids)??new Set<string>()}
+  get ownerUserId(){return this.nodeId?this.registration?.nativeIdentity?.ownerUserId:undefined}
   get nodeId() { return this.ready && !this.closing ? this.registration?.nodeId : undefined }
-  async prepare(selection: NativeRuntimeSelection) {
+  private selectionKey(s:NativeRuntimeSelection){
+    return JSON.stringify([s.agentId,s.sessionId,s.connectionId,s.bindingRevision,s.workspaceGrantId])
+  }
+  // A confirmed publication is a hint only. The Hub validates the exact target
+  // on submit, then signs the task. Local credentials and permissions are rechecked.
+  recentHarness(s:NativeRuntimeSelection){
+    const item=this.publications.get(this.selectionKey(s))
+    const age=item?this.now()-item.at:Infinity
+    return this.ready&&!this.closing&&item?.confirmed&&age>=0&&age<12000?item.harness:undefined
+  }
+  private async publish(selection:NativeRuntimeSelection,configuration:NativeRuntimeConfiguration,harness:'codex'|'claude-code'){
+    const key=this.selectionKey(selection),fingerprint=JSON.stringify([harness,configuration])
+    const old=this.publications.get(key)
+    if(old&&old.fingerprint===fingerprint&&(!old.confirmed||this.recentHarness(selection)))return old.done
+    const done=(async()=>{
+      if(old&&!old.confirmed)await old.done.catch(()=>{})
+      this.abort.signal.throwIfAborted()
+      await this.bounded(this.send!('/native-configurations',{version:1,...selection,configuration}))
+      this.abort.signal.throwIfAborted()
+    })()
+    const item={fingerprint,harness,at:this.now(),done,confirmed:false}
+    this.publications.set(key,item)
+    try{
+      await done
+      item.confirmed=true
+      for(const [id,row] of this.publications){
+        if(row.confirmed&&(this.publications.size>32||this.now()-row.at>=12000))this.publications.delete(id)
+      }
+    }catch(error){
+      if(this.publications.get(key)===item)this.publications.delete(key)
+      throw error
+    }
+  }
+  async warm(selection: NativeRuntimeSelection,publish=false) {
+    if(!this.ready||this.closing||!this.host?.warm||this.workingAgents().includes(selection.agentId))return
+    const start=this.now()
+    const result=await this.bounded(this.host.warm(selection),45000)
+    if(!publish||!result||this.closing||this.preparing.has(selection.agentId)||this.workingAgents().includes(selection.agentId))return
+    const prior=this.publications.get(this.selectionKey(selection))
+    if(prior&&prior.at>=start)return
+    await this.publish(selection,result.configuration,result.harness)
+  }
+  async prepare(selection: NativeRuntimeSelection, verifiedHarness?:'codex'|'claude-code') {
     if (!this.ready || this.closing || !this.host?.prepare || !this.send) throw new Error('此设备尚无通过验收的原生启动器。')
     const copy = structuredClone(selection)
-    const configuration = await this.bounded(this.host.prepare(copy, this.abort.signal))
-    this.abort.signal.throwIfAborted()
-    await this.bounded(this.send('/native-configurations', { version: 1, ...copy, configuration }))
-    this.abort.signal.throwIfAborted()
+    this.preparing.add(copy.agentId)
+    try{
+      const configuration=await this.bounded(this.host.prepare(copy,this.abort.signal,verifiedHarness),45000)
+      this.abort.signal.throwIfAborted()
+      await this.publish(copy,configuration,verifiedHarness??'codex')
+    }finally{this.preparing.delete(copy.agentId)}
     const key = JSON.stringify([copy.agentId, copy.sessionId])
     if (!this.preparations.has(key) && this.preparations.size >= 32) {
       const idle = [...this.preparations].find(([, item]) => ![...this.active.values()].some(active => active.task.agentId === item.selection.agentId && active.task.sessionId === item.selection.sessionId))
@@ -138,17 +219,24 @@ export class DesktopNativeTaskPeer implements NativeTaskPeer {
     try {
       for (const [key, item] of this.preparations) {
         if (this.now() - item.refreshed < 15_000) continue
-        // Keep an initial publication alive long enough for its first claim; idle selections expire.
-        if (![...this.active.values()].some(active => active.task.agentId === item.selection.agentId && active.task.sessionId === item.selection.sessionId)) {
+        // The Hub rechecks the short-lived prepared configuration on every
+        // renewal. Refresh active entries before expiry even with a healthy lease.
+        // Idle selections expire after their initial claim window.
+        const activeTask=[...this.active.values()].find(active=>active.task.agentId===item.selection.agentId&&active.task.sessionId===item.selection.sessionId)
+        if (!activeTask) {
           this.preparations.delete(key); continue
         }
-        try { await this.prepare(item.selection) }
+        try { await this.prepare(item.selection,activeTask.grant.payload.harness) }
         catch {
           this.preparations.delete(key)
           for (const active of this.active.values()) if (active.task.agentId === item.selection.agentId && active.task.sessionId === item.selection.sessionId) { active.uncertain = true; this.stop(active) }
         }
       }
     } finally { this.refreshing = false }
+  }
+  // Unreviewed tasks can block execution without being in progress.
+  workingAgents() {
+    return [...new Set([...this.active.values()].map(run=>run.task.agentId))]
   }
   busyAgents() { return this.receipts.busyAgents() }
   blocks(agentId: string, workspaceRef: string) { return this.receipts.blocks(agentId, workspaceRef) }
@@ -197,15 +285,27 @@ export class DesktopNativeTaskPeer implements NativeTaskPeer {
         if (!this.ready || !item.start || this.active.has(item.task.id)) continue
         const claimed = this.receipts.claim(item.start.grant.payload, item.task, this.active.size >= 16 || [...busyAgents, ...(this.input.busyAgents?.() ?? [])].includes(item.task.agentId))
         if (!claimed.fresh || claimed.receipt.state !== 'claimed') continue
-        const presentation: Presentation = { content: emptyNativeTaskContent(), approvals: new LocalRuntimeApprovals(item.task.sessionId,()=>this.input.permissionMode?.(item.task.agentId,item.task.sessionId)??'request'), dirty: false, sealed: false }
+        let notify:ReturnType<typeof setTimeout>|undefined
+        const changed=()=>{
+          if(!this.input.changed||this.closing||notify)return
+          notify=setTimeout(()=>{
+            notify=undefined
+            if(!this.closing)this.input.changed?.(item.task.agentId,item.task.sessionId)
+          },80)
+          notify.unref()
+        }
+        const presentation: Presentation = { toolsRevision:0, content: {...emptyNativeTaskContent(),startedAt:this.now()}, approvals: new LocalRuntimeApprovals(item.task.sessionId,item.start.grant.payload.harness === 'claude-code' ? ()=>'request' : ()=>this.input.permissionMode?.(item.task.agentId,item.task.sessionId)??'request',changed), dirty: false, sealed: false }
         try {
           const run = this.host!.start({ ...item.start, approvals: presentation.approvals, emit: event => {
             if (presentation.sealed || event.runId !== item.task.id) return
             presentNativeTaskEvent(presentation.content, event); presentation.dirty = true
+            if(event.type!=='text_delta'&&event.type!=='reasoning_delta')presentation.toolsRevision++
+            changed()
             if (!this.closing) this.input.emit?.(structuredClone(item.task), event)
           } })
           const active: Active = { task: item.task, grant: item.start.grant, run, done: Promise.resolve(), stopping: false, uncertain: false, settled: false, presentation }
           this.active.set(item.task.id, active)
+          this.input.changed?.(item.task.agentId,item.task.sessionId,true)
           active.done = Promise.resolve(run.result).then(() => this.finish(active), () => this.finish(active)).catch(() => { this.ready = false })
           if (run.runId !== item.task.id) { active.uncertain = true; this.stop(active) }
         } catch {
@@ -231,6 +331,9 @@ export class DesktopNativeTaskPeer implements NativeTaskPeer {
   private finish(active: Active) {
     if (active.settled) return
     active.presentation.sealed = true; active.presentation.approvals.revoke()
+    active.presentation.content.endedAt=this.now()
+    active.presentation.content.reviewAfter=Date.parse(active.grant.payload.expiresAt)
+    active.presentation.dirty=true
     this.savePresentation(active)
     let outcome: NativeTaskOutcome = 'unknown'
     try {
@@ -240,12 +343,30 @@ export class DesktopNativeTaskPeer implements NativeTaskPeer {
     this.receipts.finish(active.task.id, outcome)
     active.settled = true
     this.active.delete(active.task.id)
+    if(!this.closing)this.input.changed?.(active.task.agentId,active.task.sessionId,this.workingAgents().includes(active.task.agentId))
     if (!this.closing) void this.flush().catch(() => undefined)
   }
   private savePresentation(active: Active) {
     if (!active.presentation.dirty) return
     this.receipts.saveContent(active.task.id, active.presentation.content)
     active.presentation.dirty = false
+  }
+  async delta(agentId:string,sessionId:string,id:string,cursor:number):Promise<NativeTaskDelta|undefined>{
+    const active=this.active.get(id)
+    if(!active||active.task.agentId!==agentId||active.task.sessionId!==sessionId)return
+    const p=active.presentation
+    const approvals=await p.approvals.getPendingRequests(sessionId)
+    if(this.closing||p.sealed||this.active.get(id)!==active)return
+    const {outputText:output,reasoningSummary:reasoning,tools,...status}=p.content
+    const last=p.last?.cursor===cursor?p.last:undefined
+    const append=!!last&&output.startsWith(last.output)&&reasoning.startsWith(last.reasoning)
+    const next=(p.last?.cursor??0)+1
+    p.last={cursor:next,output,reasoning,toolsRevision:p.toolsRevision}
+    const controllable=!active.stopping&&Date.parse(active.grant.payload.expiresAt)>this.now()
+    return {id,cursor:next,append,status:structuredClone(status),output:append?output.slice(last!.output.length):output,
+      reasoning:append?reasoning.slice(last!.reasoning.length):reasoning,
+      ...(last?.toolsRevision===p.toolsRevision?{}:{tools:structuredClone(tools)}),
+      state:active.stopping?'cancelling':'running',controllable,approvals:controllable?structuredClone(approvals):[]}
   }
   async views(agentId: string, sessionId: string): Promise<NativeRuntimeTaskView[]> {
     const views = this.receipts.views(agentId, sessionId)
@@ -275,6 +396,10 @@ export class DesktopNativeTaskPeer implements NativeTaskPeer {
       || !active.presentation.approvals.decide(requestId, digest, decision)) throw new Error('Native approval is stale.')
   }
   cancel(agentId: string, sessionId: string, id: string) { this.stop(this.current(agentId, sessionId, id)) }
+  releaseReviewed(id: string) {
+    this.assertReviewable(id)
+    this.host?.releaseReviewed?.(id)
+  }
   assertReviewable(id: string) {
     if (this.active.has(id)) throw new Error('Native process has not stopped.')
   }

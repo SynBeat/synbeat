@@ -5,6 +5,38 @@ import { describe, expect, it, vi } from 'vitest'
 import { DesktopGroupNode } from './groupNode.js'
 
 describe('group device binding confirmation', () => {
+  it.each([true,false])('registers native tools early and gates all task polls on bundle verification (%s)',async valid=>{
+    const root=realpathSync(mkdtempSync(join(tmpdir(),'ax-registration-'))),paths:string[]=[]
+    const native={connected:vi.fn(),pollInput:vi.fn(),close:vi.fn().mockResolvedValue(undefined)}
+    const factory=vi.fn(()=>{throw Error('Unexpected executor')})
+    const node=new DesktopGroupNode({stateRoot:join(root,'state'),filesRoot:join(root,'files'),deviceId:'device',
+      user:{organization_id:'org',user_id:'owner',username:'owner'} as never,nativeTasks:native as never,factory,
+      request:async path=>{
+        paths.push(path)
+        if(path.endsWith('/register'))return Response.json({version:2,nodeId:'node',epoch:'epoch',token:'token',publicKey:'key',
+          leaseMs:45000,control:{managedTasks:false,nativeTasks:true,workspaceConsentVersion:2}})
+        return Response.json({ok:true})
+      }})
+    try{
+      const resume=vi.fn()
+      const start=node.start({tools:true,files:false,resume,verified:async()=>{
+        expect(resume).toHaveBeenCalledWith(expect.objectContaining({nodeId:'node',epoch:'epoch'}),expect.any(Function))
+        expect(native.connected).toHaveBeenCalledOnce()
+        expect(paths).toEqual(['/api/hub/runtime/nodes/register'])
+        expect(native.pollInput).not.toHaveBeenCalled()
+        if(!valid)throw Error('Damaged bundle')
+        return {}
+      }})
+      if(valid){
+        await start
+        await vi.waitFor(()=>expect(native.pollInput).toHaveBeenCalled())
+      }else{
+        await expect(start).rejects.toThrow('Damaged bundle')
+        expect(native.pollInput).not.toHaveBeenCalled()
+      }
+      expect(factory).not.toHaveBeenCalled()
+    }finally{await node.close();rmSync(root,{recursive:true,force:true})}
+  })
   it('never polls retired SQL managed (device_loop) tasks and uses the tool/file/native poll loop',async()=>{
     const root=realpathSync(mkdtempSync(join(tmpdir(),'ax-sql-poll-'))),paths:string[]=[]
     const node=new DesktopGroupNode({stateRoot:join(root,'state'),filesRoot:join(root,'files'),deviceId:'device',user:{organization_id:'org',user_id:'owner',username:'owner'} as never,

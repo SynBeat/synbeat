@@ -2,7 +2,7 @@
 export const nativeRuntimeConnectionSQL = [
   `CREATE TABLE IF NOT EXISTS native_runtime_connections (
     id TEXT PRIMARY KEY, organization_id TEXT NOT NULL, owner_user_id INTEGER NOT NULL,
-    node_id TEXT NOT NULL, harness_kind TEXT NOT NULL CHECK(harness_kind='codex'),
+    node_id TEXT NOT NULL, harness_kind TEXT NOT NULL CHECK(harness_kind IN ('codex','claude-code')),
     created_at TEXT NOT NULL, revoked_at TEXT
   )`,
   `CREATE UNIQUE INDEX IF NOT EXISTS native_runtime_connection_active

@@ -1,3 +1,4 @@
+import { LocalDataError } from './privateStore.js'
 import { createHash } from 'node:crypto'
 import { lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -91,6 +92,32 @@ describe('PostgreSQL Hub workspace_grant_id device file binding', () => {
     const identity = createHash('sha256').update(JSON.stringify([realpathSync(folder), stat.dev, stat.ino])).digest('hex')
     service.store.saveWorkspaceGrant('agent-1', grantId, nodeId, workspaceId, identity, false, true, true)
 
+    const send=vi.fn(async (_url:string,_body:unknown)=>({restored:1}))
+    const reg=service.remoteTools!.connection()!
+    const reconnect=(epoch:string)=>service.remoteTools!.connected({...reg,epoch,control:{...reg.control!,workspaceResume:true}},send)
+    service.folderResume.start({...reg,epoch:'earlier',control:{...reg.control!,workspaceResume:false}},send)
+    expect(service.folderResume.issue).toBe('update_hub')
+    expect(send).not.toHaveBeenCalled()
+    service.folderResume.start({...reg,epoch:'epoch-2',control:{...reg.control!,workspaceResume:true}},send)
+    expect(send).toHaveBeenCalledTimes(1)
+    expect(service.folderResume.issue).toBeUndefined()
+    reconnect('epoch-2')
+    await vi.waitFor(()=>expect(service.remoteTools!.restoringFolders).toBe(false))
+    expect(send).toHaveBeenCalledWith('/restore-workspaces',{items:[{id:grantId,agent_id:'agent-1',workspace_ref:workspaceId,read_only:false,project_memory:true,file_access:true}]})
+    service.store.replaceWorkspaceGrant('agent-1',grantId,nodeId,workspaceId,'different-directory',false,true,true)
+    reconnect('epoch-3')
+    await vi.waitFor(()=>expect(service.remoteTools!.restoringFolders).toBe(false))
+    expect(send).toHaveBeenCalledTimes(1)
+    service.store.replaceWorkspaceGrant('agent-1',grantId,nodeId,workspaceId,identity,false,true,true)
+
+    const retry=vi.fn().mockRejectedValueOnce(new LocalDataError(409,'Retry later')).mockResolvedValueOnce({restored:1})
+    service.remoteTools!.connected({...reg,epoch:'epoch-4',control:{...reg.control!,workspaceResume:true}},retry)
+    await vi.waitFor(()=>expect(service.folderResume.issue).toBe('retry'))
+    const response=await service.handle(new Request('synbeat://team/api/desktop/private/local-folders/restore',{method:'POST'}))
+    expect(response?.status).toBe(200)
+    await vi.waitFor(()=>expect(service.folderResume.pending).toBe(false))
+    expect(service.folderResume.issue).toBeUndefined()
+    expect(retry).toHaveBeenCalledTimes(2)
     // 1. tool-execution status lookup using plain PG Hub grant UUID must return workspace_grant_id.
     const statusRes = await service.handle(new Request(
       `synbeat://team/api/desktop/private/agents/agent-1/sessions/${sessionId}/tool-execution?grant_id=${grantId}`,

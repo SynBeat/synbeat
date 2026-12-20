@@ -1,3 +1,4 @@
+import {nativeTaskBlocks} from './agentTurnPresentation'
 import { setLanguage } from './language'
 import { beforeAll, afterAll, describe, expect, it } from 'vitest'
 import { discardResponseTail, finishAgentTools, splitAgentTurn, groupProcessBlocks, processSegmentSummary, roomJobBlocks, privateTaskBlocks, toolFailureNotice, type AgentBlock } from './agentTurnPresentation'
@@ -26,6 +27,17 @@ it('keeps a tool dispatch failure visible when the reply completed', () => {
   expect(toolFailureNotice(turn.process)).toBe('1 项工具未执行')
   expect(toolFailureNotice([tool])).toBeUndefined()
   expect(toolFailureNotice([{ ...failed, result: 'Path not found' }])).toBe('1 项工具调用失败')
+})
+it('keeps interleaved local commentary and tools in order while streaming and after reload',()=>{
+  const tool={id:'1',name:'Claude Code · read',arguments:'{}',result:'OK',state:'completed' as const}
+  const live={outputText:'beforeafter',reasoningSummary:'think',tools:[tool],error:null,truncated:false,
+    timeline:[{kind:'text' as const,end:6},{kind:'tool' as const,index:0},{kind:'thinking' as const,end:5},{kind:'text' as const,end:11}]}
+  const blocks=nativeTaskBlocks(live,'running')
+  expect(blocks.map(b=>b.kind)).toEqual(['text','tool','thinking','text'])
+  expect(blocks[1]).toMatchObject({name:'read'})
+  const restored=nativeTaskBlocks(JSON.parse(JSON.stringify({...live,streamText:live.outputText,outputText:'after'})),'completed')
+  expect(restored).toEqual(blocks)
+  expect(nativeTaskBlocks({...live,timeline:undefined},'completed').map(b=>b.kind)).toEqual(['thinking','tool','text'])
 })
 it('renders cloud and device progress through the same ordered blocks, with text-only output',()=>{
   expect(privateTaskBlocks({phase:'working',output:'flattened',approvals:[],events:[{kind:'text',text:'先检查'},{kind:'tool',id:'read',name:'read',input:'{"path":"a.md"}',result:'文件内容',state:'completed'},{kind:'text',text:'继续'}]})).toEqual([text('先检查'),{...tool,input:'{"path":"a.md"}',result:'文件内容'},text('继续')])

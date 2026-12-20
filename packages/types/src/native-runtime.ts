@@ -2,17 +2,16 @@ import type { ApprovalRequest } from './index.js'
 
 /** A local observation only. It neither grants execution nor proves plan entitlement. */
 export interface NativeRuntimeProbe {
-  harnessKind: 'codex'
+  harnessKind: 'codex' | 'claude-code'
   checkedAt: string
-  installation: 'found' | 'not_found' | 'launcher_only'
+  installation: 'found' | 'not_found' | 'launcher_only' | 'unverified' | 'configured_missing'
+  installationSource?: 'desktop' | 'manual' | 'npm' | 'cli'
   version?: string
   protocol: 'available' | 'unavailable' | 'not_checked'
   authentication: 'present' | 'required' | 'not_required' | 'unknown'
   accountType?: 'chatgpt' | 'apiKey' | 'amazonBedrock'
   /** Codex's Windows setup observation, not proof that SynBeat's permission profile is enforceable. */
   windowsSandbox?: 'not_checked' | 'ready' | 'not_configured' | 'update_required' | 'check_unavailable'
-  /** Setup checks must never advertise an unimplemented execution adapter. */
-  execution: 'unsupported'
   issue?: 'version_failed' | 'protocol_failed' | 'timeout' | 'cancelled' | 'process_failed'
 }
 
@@ -25,15 +24,14 @@ export interface NativeRuntimeSetupAction {
   authUrl?: string
 }
 
-/** Enrollment is durable; this release does not authorize native execution. */
+/** Device availability only. Execution requires separate consent and a signed task grant. */
 export interface NativeRuntimeConnection {
   id: string
   organizationId: string
   ownerUserId: number
-  harnessKind: 'codex'
+  harnessKind: 'codex' | 'claude-code'
   host: { kind: 'device'; nodeId: string; name: string; online: boolean }
-  status: 'needs_setup' | 'offline' | 'revoked'
-  execution: 'unsupported'
+  status: 'online' | 'offline' | 'revoked'
   createdAt: string
   revokedAt: string | null
 }
@@ -62,7 +60,7 @@ export interface NativeRuntimeRunGrant {
   runId: string
   workspaceRef: string
   permissionMode: 'read-only' | 'workspace-write'
-  harness: 'codex'
+  harness: 'codex' | 'claude-code'
   runtimeVersion: string
   binaryDigest: string
   permissionProfileId: string
@@ -128,12 +126,47 @@ export interface NativeRuntimeTaskReport {
 
 /** Bounded presentation stored only in the owner's desktop profile, never a Hub report. */
 export interface NativeRuntimeTaskContent {
+  /** Last signed lease deadline, for local review UI only. Hub decides eligibility. */
+  reviewAfter?: number
+  startedAt?: number
+  endedAt?: number
   outputText: string
   reasoningSummary: string
-  tools: Array<{ id: string; name: string; state: 'running' | 'completed' | 'failed'; arguments: string; result: string }>
+  /** Ordered positions in the streamed text/reasoning and stable tool array. Absent on older receipts. */
+  timeline?: Array<{kind:'text'|'thinking';end:number}|{kind:'tool';index:number}>
+  /** Preserved only when a terminal answer differs from the combined text stream. */
+  streamText?:string
+  tools: Array<{ id: string; name: string; state: 'running' | 'completed' | 'failed'; arguments: string; result: string; startedAt?: number; endedAt?: number }>
   error: string | null
   truncated: boolean
 }
+export interface NativeTaskDelta {
+  id:string
+  cursor:number
+  output:string
+  reasoning:string
+  append:boolean
+  tools?:NativeRuntimeTaskContent['tools']
+  status:Omit<NativeRuntimeTaskContent,'outputText'|'reasoningSummary'|'tools'>
+  approvals:ApprovalRequest[]
+  controllable:boolean
+  state:'running'|'cancelling'
+}
+/** A local choice, never included in a Hub submission or a managed agent configuration. */
+export interface NativeHistoryLink {
+  id:string
+  mode:'resume'|'fork'
+  activeId?:string
+  linkedAt?:number
+  credentialGeneration:number
+}
+/** null means we have no reliable activity snapshot. Only false allows attaching. */
+export type NativeHistoryEntry={id:string;title:string;updatedAt:number;busy:boolean|null}
+export type NativeProject={id:string;name:string;location:string;updatedAt:number;previouslySelected?:boolean;directoryOnly?:boolean}
+export type NativeProjectList={enabled:boolean;projects:NativeProject[];runtimeOverlap?:boolean}
+export type NativeHistoryMessage={role:'user'|'assistant';text:string;at?:number}
+export type NativeHistoryResponse={items:NativeHistoryEntry[];emptyReason?:'no-transcripts'|'already-listed';handoff?:{id:string;harness:'codex'|'claude-code';legacy?:boolean};messages?:NativeHistoryMessage[];link?:Pick<NativeHistoryLink,'id'|'mode'|'activeId'>;cancelled?:boolean;needsConsent?:boolean}
+
 export interface NativeRuntimeTaskView {
   task: NativeRuntimeTask
   requestText?: string
