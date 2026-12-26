@@ -1,13 +1,82 @@
 import { setLanguage } from './language'
+import * as React from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
+import { PrivateEnvironmentTrigger, type Control } from './components/PrivateExecutionControl'
 import { beforeAll, afterAll, afterEach, describe, expect, it, vi } from 'vitest'
 import { api, defaultModelForProvider, isUnregisteredOfficialModel, selectableProviderModels, unregisteredOfficialModels, type LlmProvider } from './api'
-import { boundEnvironmentChoice, environmentMode, environmentStatus, preferCloudForNewSession } from './executionEnvironment'
+import { boundEnvironmentChoice, environmentMode, environmentStatus, preferCloudForNewSession, savedFolderIssue } from './executionEnvironment'
 import type { LocalExecutionEnvironment, PrivateExecutionView } from '@synbeat/types'
 
 const local:LocalExecutionEnvironment={device_name:'Fixture PC',cloud_available:true,device_available:true,preference:'cloud_loop',setup_required:true,current_id:'project',items:[{id:'project',name:'Project',storage:'local'}]}
 const view:PrivateExecutionView={available:true,cloud_supported:true,task:null}
 afterEach(()=>vi.unstubAllGlobals())
 describe('execution environment presentation and requests',()=>{
+  const website = {id:'web',agent_id:'agent',device_id:'pc',device_name:'PC',workspace_id:'folder',workspace_name:'website',
+    version:4,read_only:false,project_memory:false,online:true,usable:true,native_dsh:false}
+  const saved:PrivateExecutionView = {...view,available:false,settings:{device_grant_id:'web',device_grant_version:4},
+    device_workspaces:[{...website,id:'other',workspace_name:'unrelated'},website]}
+  const device = {enabled:true,node_id:'pc',device_name:'PC',workspace_name:'website',workspace_grant_id:'web',
+    consent_id:'consent',execution_target:'device' as const,execution_mode:'cloud_loop' as const,online:false}
+  it('shows a revoked local folder from the exact saved selection without restoring access',()=>{
+    const revoked = {...saved,device_workspaces:[saved.device_workspaces![0],{...website,version:5,online:false,usable:false}]}
+    for(const binding of [undefined,device]){
+      const state = {...revoked,binding}
+      expect(savedFolderIssue(state)).toMatchObject({name:'website',device:'PC',label:'待授权'})
+      expect(environmentStatus(state,null)).toEqual({ready:false,label:'待授权'})
+    }
+    expect(boundEnvironmentChoice(revoked)).toBe('')
+    expect(savedFolderIssue(saved)).toMatchObject({name:'website',label:'待确认'})
+    expect(savedFolderIssue({...saved,device_workspaces:[saved.device_workspaces![0]]})).toMatchObject({name:'上次的本地目录',label:'暂不可用'})
+  })
+  it('distinguishes reconnecting, offline and restored folders from revoked access',()=>{
+    const state = {...saved,binding:device}
+    expect(savedFolderIssue({...state,device_workspaces:[{...website,usable:false,online:false}]})).toMatchObject({name:'website',label:'暂不可用'})
+    expect(environmentStatus({...state,device_workspaces:[{...website,online:false}]},null)).toEqual({ready:false,label:'设备离线，暂不能执行'})
+    expect(savedFolderIssue(state)).toMatchObject({name:'website',label:'待确认'})
+    expect(savedFolderIssue({...state,binding:{...device,online:true}})).toBeUndefined()
+    expect(environmentStatus({...state,binding:{...device,online:true}},null)).toEqual({ready:true,label:'在线'})
+  })
+  it('renders the last folder and its access state in the sidebar even with a pinned model',()=>{
+    vi.stubGlobal('React',React)
+    const state = {...saved,device_workspaces:[{...website,version:5,online:false,usable:false}],
+      cloud_config_overridden:true,agent_model:{provider_id:'a',model:'a'},cloud_config:{provider_id:'b',model:'b'}}
+    const render=()=>{
+      const control={eligible:true,view:state,folderIssue:savedFolderIssue(state)} as Control
+      return renderToStaticMarkup(React.createElement(PrivateEnvironmentTrigger,{control}))
+    }
+    expect(render()).toContain('data-ready="false"')
+    expect(render().replace(/<[^>]*>/g,'')).toContain('website· 待授权')
+    try {
+      setLanguage('en')
+      expect(render().replace(/<[^>]*>/g,'')).toContain('website· Access required')
+    } finally { setLanguage('zh-CN') }
+  })
+  it('does not infer a previous device from the roster or a cloud workspace',()=>{
+    expect(savedFolderIssue({...saved,settings:null})).toBeUndefined()
+    expect(environmentStatus({...saved,settings:null},null)).toEqual({ready:false,label:'待选择执行环境'})
+    expect(savedFolderIssue({...saved,binding:{...device,execution_target:'cloud_sandbox'}})).toBeUndefined()
+  })
+  it('labels a legacy chat workspace as unconfirmed without granting file access or picking a device',()=>{
+    const chat={id:'old',agent_id:'agent',workspace_id:'web',has_managed_history:true}
+    const legacy={...saved,settings:null,cloud_sandbox:{available:true,items:[{id:'different',name:'Other'},{id:'web',name:'website'}]}}
+    const issue=savedFolderIssue(legacy,chat)
+    expect(issue).toMatchObject({name:'website',label:'待确认'})
+    expect(issue?.hint).toContain('会话所属')
+    vi.stubGlobal('React',React)
+    const render=(folderIssue:Control['folderIssue'])=>renderToStaticMarkup(React.createElement(PrivateEnvironmentTrigger,
+      {control:{eligible:true,view:legacy,folderIssue} as Control})).replace(/<[^>]*>/g,'')
+    expect(render(issue)).toBe('website· 待确认')
+    expect(render(undefined)).toBe('待选择执行环境')
+    expect(environmentStatus(legacy,null,false,issue)).toEqual({ready:false,label:'待确认'})
+    expect(boundEnvironmentChoice(legacy)).toBe('')
+    expect(savedFolderIssue(legacy,{...chat,has_managed_history:false})).toBeUndefined()
+    expect(savedFolderIssue(legacy,{...chat,workspace_id:'missing'})).toBeUndefined()
+    const task={session_id:'old',agent_id:'agent',execution_target:'device',node_id:'pc',workspace_ref:'folder'} as NonNullable<PrivateExecutionView['task']>
+    expect(savedFolderIssue({...legacy,task,device_workspaces:[website]},chat)).toMatchObject({name:'website',device:'PC'})
+    expect(savedFolderIssue({...legacy,task},chat)?.name).toBe('上次的本地目录')
+    expect(savedFolderIssue({...legacy,task:{...task,node_id:'other'}},chat)?.name).toBe('上次的本地目录')
+    expect(savedFolderIssue({...legacy,task:{...task,session_id:'new'}},chat)).toBeUndefined()
+  })
   it('preserves device consent revisions and never calls an online device ready before dispatch is available',async()=>{
     vi.stubGlobal('window',{location:{origin:'https://hub.test'}});vi.stubGlobal('localStorage',{getItem:()=>null})
     const fetch=vi.fn(async(_input:RequestInfo|URL,_init?:RequestInit)=>Response.json(view));vi.stubGlobal('fetch',fetch)

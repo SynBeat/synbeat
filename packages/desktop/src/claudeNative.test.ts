@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { launchOwnedCLI } from './codexNativeProcess.js'
-import { ClaudeInstallation, claudeActivity, claudeRunner, openClaudeStream, claudeMcp, checkedPath } from './claudeNative.js'
+import { ClaudeInstallation, claudeActivity, claudeHistoryQuery, claudeRunner, openClaudeStream, claudeMcp, checkedPath } from './claudeNative.js'
 import { LocalRuntimeApprovals } from './localToolApprovals.js'
 
 async function runClaudeStream(turn:Parameters<typeof claudeMcp>[0],executable:string,cwd:string,sessionId:string,resume:boolean) {
@@ -30,7 +30,12 @@ describe('Claude stream protocol',()=>{
       else if(frame.type==='user')emit({type:'result',session_id:'chat',subtype:'success',result:frame.message.content.split('\n').at(-1)})
     })
     vi.mocked(launchOwnedCLI).mockResolvedValueOnce({stdin,stdout,stop,exited:new Promise(()=>{})} as unknown as Awaited<ReturnType<typeof launchOwnedCLI>>)
-    const worker=await openClaudeStream('fixture','empty','chat',false)
+    for(const variable of ['HTTP_PROXY','HTTPS_PROXY','ALL_PROXY','NO_PROXY']) {
+      vi.stubEnv(variable,undefined)
+      vi.stubEnv(variable.toLowerCase(),undefined)
+    }
+    const worker=await openClaudeStream('fixture','empty','chat',false,undefined,'http://localhost:8888')
+    expect(vi.mocked(launchOwnedCLI).mock.calls.at(-1)![0].env).toMatchObject({HTTPS_PROXY:'http://localhost:8888',NO_PROXY:'localhost,127.0.0.1,::1'})
     const first=fixture(),second=fixture()
     await expect(worker.run({...first.turn,query:'one'})).resolves.toBe('one')
     expect(frames[1].message.content).toContain(JSON.stringify(basename(first.turn.binding.workspace)))
@@ -77,7 +82,25 @@ describe('Claude stream protocol',()=>{
     expect(launchOwnedCLI).toHaveBeenCalledTimes(before)
     expect(turn.writing).not.toHaveBeenCalled()
   })
-  it.each(['new','resume','legacy'])('runs a %s Claude chat in the correct project and keeps the launcher separate',async mode=>{
+  it('keeps startup stage and system error code without logging paths or arguments',async()=>{
+    const {turn}=fixture()
+    const leaseRoot=mkdtempSync(join(tmpdir(),'synbeat-test-lease-'));roots.push(leaseRoot)
+    const install=new ClaudeInstallation(),diagnostic=vi.fn()
+    vi.spyOn(install,'inspect').mockResolvedValue({executable:'fixture',binaryDigest:turn.grant.binaryDigest} as Awaited<ReturnType<typeof install.inspect>>)
+    vi.mocked(launchOwnedCLI).mockRejectedValueOnce(Object.assign(Error('secret path and arguments'),{code:'EACCES'}))
+    await expect(claudeRunner(install,leaseRoot,diagnostic)(turn)).rejects.toMatchObject({publicCode:'native-tool/claude-code/start'})
+    expect(diagnostic.mock.calls).toEqual([['native-start/claude-code/process/EACCES']])
+  })
+  it('stops before launching a new Claude stream if login changed after preparation',async()=>{
+    const {turn}=fixture()
+    const leaseRoot=mkdtempSync(join(tmpdir(),'synbeat-test-lease-'));roots.push(leaseRoot)
+    const install=new ClaudeInstallation()
+    vi.spyOn(install,'inspect').mockResolvedValue({executable:'fixture',binaryDigest:turn.grant.binaryDigest,credentialGeneration:2} as Awaited<ReturnType<typeof install.inspect>>)
+    const before=vi.mocked(launchOwnedCLI).mock.calls.length
+    await expect(claudeRunner(install,leaseRoot)(turn)).rejects.toThrow('Claude Code changed')
+    expect(launchOwnedCLI).toHaveBeenCalledTimes(before)
+  })
+  it.each(['new','resume','legacy','unattended','continued','revoked'])('runs a %s Claude chat in the correct project and keeps the launcher separate',async mode=>{
     const {turn}=fixture()
     const leaseRoot=mkdtempSync(join(tmpdir(),'synbeat-test-lease-'));roots.push(leaseRoot)
     const install=new ClaudeInstallation()
@@ -85,28 +108,53 @@ describe('Claude stream protocol',()=>{
     const inspect=vi.spyOn(install,'inspect')
     inspect.mockResolvedValue({executable:'fixture',binaryDigest:turn.grant.binaryDigest} as Awaited<ReturnType<typeof install.inspect>>)
     const previousId='14141414-1234-4132-8234-141414141414'
-    if(mode!=='new')turn.previous={type:'claude-code',id:previousId,...(mode==='resume'?{metadata:{projectScoped:true}}:{})}
+    if(mode!=='new')turn.previous={type:'claude-code',id:previousId,...(mode!=='legacy'?{metadata:{projectScoped:true}}:{})}
+    const native=mode==='unattended'||mode==='continued'
+    if(native)turn.binding.unattended='full'
+    if(mode==='continued'||mode==='revoked')turn.previous!.metadata!.lastToolSet='native'
+    if(mode==='unattended')turn.query='请检查进程号'
     turn.saveSession=vi.fn()
     const stdin=new PassThrough(),stdout=new PassThrough()
     const exited=new Promise<void>(resolve=>stdin.once('finish',resolve))
+    const submitted:string[]=[]
     stdin.on('data',chunk=>{
       const frame=JSON.parse(String(chunk))
+      if(frame.type==='user')submitted.push(frame.message.content)
       stdout.write(JSON.stringify(frame.type==='control_request'
         ?{type:'control_response',response:{request_id:frame.request_id,subtype:'success'}}
         :{type:'result',session_id:frame.session_id,subtype:'success',result:'done'})+'\n')
     })
-    vi.mocked(launchOwnedCLI).mockResolvedValueOnce({stdin,stdout,stop:async()=>{},exited} as unknown as Awaited<ReturnType<typeof launchOwnedCLI>>)
+    let policy=''
+    vi.mocked(launchOwnedCLI).mockImplementationOnce(async(_options,args)=>{
+      const index=args.indexOf('--append-system-prompt-file')
+      if(index>=0)policy=readFileSync(args[index+1],'utf8')
+      return {stdin,stdout,stop:async()=>{},exited} as unknown as Awaited<ReturnType<typeof launchOwnedCLI>>
+    })
     await expect(claudeRunner(install,leaseRoot)(turn)).resolves.toBe('done')
     const [options,args]=vi.mocked(launchOwnedCLI).mock.calls.at(-1)!
     expect(activity).toHaveBeenCalledTimes(mode==='new'?0:1)
     expect(options.cwd===turn.binding.workspace).toBe(mode!=='legacy')
     expect(args).toContain(mode==='new'?'--session-id':'--resume')
     expect(args.includes('--append-system-prompt-file')).toBe(mode!=='legacy')
-    expect(args[args.indexOf('--tools')+1]).toBe('')
+    expect(submitted).toHaveLength(1)
+    if(mode!=='legacy')expect(claudeHistoryQuery(submitted[0])).toBe(turn.query)
+    if(mode==='unattended')expect(submitted[0]).toContain('确认了“无人值守”')
+    else if(mode==='revoked')expect(submitted[0]).toContain('Request approval mode is active')
+    else if(mode!=='legacy')expect(submitted[0]).toBe(turn.query)
+    if(native){
+      expect(args).toContain('bypassPermissions')
+      expect(args).not.toContain('--tools')
+      expect(policy).toContain('including Bash')
+      expect(policy).not.toContain('Use only the SynBeat workspace tools')
+    }else{
+      expect(args[args.indexOf('--tools')+1]).toBe('')
+      expect(args).not.toContain('bypassPermissions')
+      if(mode!=='legacy')expect(policy).toContain('Use only the SynBeat workspace tools')
+    }
     expect(existsSync(join(turn.binding.workspace,'launch.json'))).toBe(false)
     expect(existsSync(join(turn.binding.workspace,'instructions.txt'))).toBe(false)
     expect(turn.saveSession).toHaveBeenCalledWith({type:'claude-code',id:mode==='new'?expect.any(String):previousId,
-      ...(mode!=='legacy'?{metadata:{projectScoped:true}}:{})})
+      ...(mode!=='legacy'?{metadata:{projectScoped:true,...(native?{lastToolSet:'native'}:{})}}:{})})
   })
   it('lets a completed linked CLI finish writing the transcript before stopping the process',async()=>{
     const stdin=new PassThrough(),stdout=new PassThrough(),turn=fixture(false).turn
@@ -171,6 +219,23 @@ describe('Claude stream protocol',()=>{
     expect(calls.map(e=>e.isError)).toEqual([true,false])
     expect(calls[0].toolCallId).not.toBe(calls[1].toolCallId)
   })
+  it('identifies a rejected Claude turn without leaking raw diagnostics or sending twice',async()=>{
+    const f=fixture(false),stdin=new PassThrough(),stdout=new PassThrough()
+    const send=(frame:unknown)=>stdout.write(JSON.stringify(frame)+'\n')
+    let sent=0
+    stdin.on('data',chunk=>{
+      const frame=JSON.parse(String(chunk))
+      if(frame.type==='control_request')send({type:'control_response',response:{request_id:frame.request_id,subtype:'success'}})
+      if(frame.type==='user'){
+        sent++
+        send({type:'assistant',error:'rate_limit'})
+        send({type:'result',session_id:'chat',is_error:true,subtype:'success',result:'sensitive cli details'})
+      }
+    })
+    vi.mocked(launchOwnedCLI).mockResolvedValueOnce({stdin,stdout,stop:async()=>{},exited:Promise.resolve()} as unknown as Awaited<ReturnType<typeof launchOwnedCLI>>)
+    await expect(runClaudeStream(f.turn,'fixture',f.turn.binding.workspace,'chat',true)).rejects.toMatchObject({reason:'rate-limit',message:'Claude turn failed'})
+    expect(sent).toBe(1)
+  })
   it.each([true,false])('restricts permissions and validates result session (matches=%s)',async matches=>{
     const f=fixture(false)
     const stdin=new PassThrough(),stdout=new PassThrough(),stop=vi.fn(async()=>{})
@@ -198,7 +263,7 @@ describe('Claude stream protocol',()=>{
 })
 
 const roots:string[]=[]
-afterEach(()=>{ for(const path of roots.splice(0))rmSync(path,{recursive:true,force:true}) })
+afterEach(()=>{ vi.unstubAllEnvs();for(const path of roots.splice(0))rmSync(path,{recursive:true,force:true}) })
 function fixture(write=true){
   const workspace=realpathSync(mkdtempSync(join(tmpdir(),'claude-files-')))
   roots.push(workspace)

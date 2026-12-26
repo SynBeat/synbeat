@@ -75,6 +75,12 @@ describe('Codex JSONL transport', () => {
     duplicate.send({ id: 'same', method: 'approval', params: {} })
     expect(duplicate.handlers.failure).toHaveBeenCalledOnce()
   })
+  it.each(['thread/resume','thread/fork','initialize'])('sanitizes writer conflicts on %s',async method=>{
+    const f=fixture(),pending=f.client.request(method,{})
+    const rejected=expect(pending).rejects.toMatchObject({writerBusy:method!=='initialize',message:'Codex rejected '+method+' (-32600).'})
+    f.send({id:1,error:{code:-32600,message:'thread private-id already has an active writer in private-path'}})
+    await rejected
+  })
   it('does not expose native error text or diagnostics to the caller', async () => {
     const f = fixture(), pending = f.client.request('thread/resume', {})
     const rejected = expect(pending).rejects.toMatchObject({ code: -32600, message: 'Codex rejected thread/resume (-32600).' })

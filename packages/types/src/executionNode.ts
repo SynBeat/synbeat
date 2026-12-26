@@ -22,7 +22,15 @@ export interface ExecutionNodeRegistration {
   /** Authenticated registration identity; never inferred from a task payload. */
   nativeIdentity?: { organizationId: string; ownerUserId: number; publicUserId: string }
   /** Explicit control capabilities; omitted by older servers. */
-  control?: { managedTasks: boolean; nativeTasks: boolean; deviceFiles?:boolean; sqlManagedTasks?:boolean; sqlCloudTools?:boolean; workspaceResume?:boolean; workspaceConsentVersion: 2 }
+  control?: { managedTasks: boolean; nativeTasks: boolean; deviceFiles?:boolean; sqlManagedTasks?:boolean; sqlCloudTools?:boolean; workspaceResume?:boolean; workspaceConsentVersion: 2
+    /** The Hub accepts a node channel socket; clients without it keep polling. */
+    nodeWebSocket?:boolean
+    /** The Hub carries streamed relay replies on that socket; clients without it post them over HTTP. */
+    remoteReply?:boolean
+    /** The Hub polls the cloud tool and device file queues in the same frame; clients without it keep two HTTP polls. */
+    nodeChannelPolls?:boolean
+    /** The Hub pushes the signed-in account's event pages on that socket; clients without it keep polling for them. */
+    nodeChannelEvents?:boolean }
 }
 export interface NodePollResponse {
   file_requests?: import('./deviceFiles.js').DeviceFileRequest[]

@@ -4,6 +4,8 @@ import {waitForService} from './deviceReady'
 import {api} from '../api'
 import {appendDeviceRoster} from '../deviceRoster'
 import {localText} from '../language'
+import {createRequestSignal} from '../requestSignal'
+import type { SharedFolderLists } from './nativeProjectLists'
 
 export async function ownerRoster(signal:AbortSignal){
   let roster=await api.executionDevices(signal)
@@ -74,20 +76,29 @@ async function available(agent:string,signal:AbortSignal){
   return folderChoices([...rows,...pendingFolders(device)],agent,device.node_id,new Set(device.items.map(i=>i.workspace_id)))
     .map(g=>({...g,location:device.items.find(i=>i.workspace_id===g.workspace_id)?.location}))
 }
-export function useSharedFolders(agent?:string){
-  const [result,setResult]=useState<{agent:string;items:Awaited<ReturnType<typeof available>>}>()
+export function useSharedFolders(agent?:string,cache?:SharedFolderLists,scope=agent,refresh=0){
+  const [result,setResult]=useState<{scope:string;items:(Grant&{location?:string})[]}>()
   useEffect(()=>{
-    if(!window.synbeatDesktop||!agent)return
+    if(!window.synbeatDesktop||!agent||!scope)return
+    if(!refresh&&cache?.peek(scope)?.fresh)return
     const controller=new AbortController()
-    void available(agent,controller.signal).then(items=>{if(!controller.signal.aborted)setResult({agent,items})}).catch(()=>{})
+    const load=cache?cache.load(scope,signal=>available(agent,signal)):available(agent,controller.signal)
+    void load.then(items=>{if(!controller.signal.aborted)setResult({scope,items})})
+      .catch(()=>{if(!controller.signal.aborted)setResult(undefined)})
     return ()=>controller.abort()
-  },[agent])
-  return result&&result.agent===agent?result.items:[]
+  },[agent,cache,scope,refresh])
+  if(!agent||!scope)return []
+  return cache?.peek(scope)?.list??(result?.scope===scope?result.items:[])
 }
 
 export async function selectFolder(agent:string,source:Grant){
   if(source.agent_id===agent)return source
-  const signal=AbortSignal.timeout(15000)
+  const deadline=createRequestSignal(15000)
+  try { return await authorizeFolder(agent,source,deadline.signal!) }
+  finally { deadline.dispose() }
+}
+
+async function authorizeFolder(agent:string,source:Grant,signal:AbortSignal){
   const fresh=(await available(agent,signal)).find(g=>g.id===source.id&&g.device_id===source.device_id&&g.workspace_id===source.workspace_id&&g.version===source.version&&g.read_only===source.read_only&&g.file_access===source.file_access&&g.project_memory===source.project_memory)
   const changed=()=>new Error(localText('Folder permissions changed. Reopen the picker.','目录权限已变化，请重新打开选择器。'))
   if(!fresh)throw changed()

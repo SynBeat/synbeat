@@ -7,7 +7,7 @@ export type AgentBlock =
   | { kind: 'text'; text: string }
   | { kind: 'thinking'; text: string }
   | { kind: 'steering'; text: string; author: string; id?:string; delivery?:'sending'|'pending'; time?:string; avatar?:string; accent?:string; avatarDataUrl?:string|null; avatarId?:string }
-  | { kind: 'tool'; id: string; name: string; input: string; state: 'running' | 'success' | 'error' | 'cancelled'; result?: string; startedAt?: number; endedAt?: number }
+  | { kind: 'tool'; id: string; name: string; input: string; state: 'running' | 'success' | 'error' | 'cancelled'; result?: string; startedAt?: number; endedAt?: number; detail?: import('@synbeat/types').NativeToolDetailRef; readDetail?:(ref:import('@synbeat/types').NativeToolDetailRef,signal:AbortSignal)=>Promise<import('@synbeat/types').NativeToolDetail> }
 
 export function toolResultState(error:unknown,result:string){return error?result.endsWith('用户已中断，本工具未完成。')?'cancelled' as const:'error' as const:'success' as const}
 
@@ -28,7 +28,7 @@ export function nativeTaskBlocks(content:NativeRuntimeTaskContent,state:string):
     const result=tool.state==='failed'&&tool.result==='Could not confirm authorization. The tool stopped.'
       ?localText(tool.result,'未能确认当前授权，工具已停止。'):tool.result
     blocks.push({kind:'tool',id:tool.id,name:tool.name.replace(/^Claude Code · /,''),input:tool.arguments,
-      result,startedAt:tool.startedAt,endedAt:tool.endedAt,
+      result,startedAt:tool.startedAt,endedAt:tool.endedAt,...(tool.detail?{detail:tool.detail}:{}),
       state:tool.state==='running'?'running':toolResultState(tool.state==='failed',tool.result)})
   }
   if(content.timeline){

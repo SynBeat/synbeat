@@ -2,6 +2,7 @@ import type { SharedConversationUpload, SharedConversationRun, PrivateTask, Priv
 import { conversationTitle } from '@synbeat/types'
 import { parseRemoteToolCall, remoteToolCallJson, parseRemoteToolResult, type RemoteToolResult, type RemoteToolCall } from '@synbeat/types'
 import { DatabaseSync } from 'node:sqlite'
+import { NativeAccounts } from './nativeAccounts.js'
 import { NativeProjects } from './nativeProjects.js'
 import { NativeTaskReceipts } from './nativeTaskReceipts.js'
 import { createHash, randomUUID } from 'node:crypto'
@@ -51,6 +52,7 @@ export const privateWorkspaceId = (id: string) => `local-agent:${id}`
 
 /** One database per verified Hub / organization / user profile. Never mounted in a tool workspace. */
 export class PrivateStore {
+  readonly nativeAccounts:NativeAccounts
   readonly nativeProjects:NativeProjects
   readonly nativeTasks: NativeTaskReceipts
   private readonly db: DatabaseSync
@@ -103,6 +105,7 @@ export class PrivateStore {
         CREATE TABLE IF NOT EXISTS agent_workspace_grants (id TEXT PRIMARY KEY,agent_id TEXT NOT NULL REFERENCES agents(id),node_id TEXT NOT NULL,workspace_id TEXT NOT NULL,workspace_identity TEXT NOT NULL,read_only INTEGER NOT NULL,project_memory INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS agent_workspace_file_access (grant_id TEXT PRIMARY KEY REFERENCES agent_workspace_grants(id) ON DELETE CASCADE);
         CREATE TABLE IF NOT EXISTS project_memory_consents (session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,consent_id TEXT NOT NULL,enabled INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS native_remote_disabled(connection_id TEXT PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS native_permission_preferences (session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,mode TEXT NOT NULL CHECK(mode IN ('request','full')));
         CREATE TABLE IF NOT EXISTS execution_preferences (session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,mode TEXT NOT NULL,ready INTEGER NOT NULL);
         PRAGMA user_version=15;
@@ -111,6 +114,7 @@ export class PrivateStore {
       this.db.exec(`UPDATE runs SET failure_message='应用已重新启动，运行已中断。' WHERE id IN (SELECT run_id FROM execution_runs WHERE state IN ('running','cancelling'));
         UPDATE execution_runs SET state='failed',ended_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE state IN ('running','cancelling');`)
       for (const suffix of ['', '-wal', '-shm']) { try { chmodSync(path + suffix, 0o600) } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error } }
+      this.nativeAccounts = new NativeAccounts(this.db)
       this.nativeProjects = new NativeProjects(this.db,()=>this.assertOpen())
       this.nativeTasks = new NativeTaskReceipts(this.db, () => this.assertOpen())
     } catch (error) { this.db.close(); throw error }
@@ -529,6 +533,12 @@ export class PrivateStore {
     return this.db.prepare('SELECT *, EXISTS(SELECT 1 FROM agent_workspace_file_access WHERE grant_id=g.id) AS file_access FROM agent_workspace_grants g WHERE agent_id=? AND id=?').get(agent, id) as {
       id: string; node_id: string; workspace_id: string; workspace_identity: string; read_only: number; project_memory: number; file_access: number
     } | undefined
+  }
+  remoteNativeAccess(connection:string,enabled?:boolean){
+    this.assertOpen()
+    if(enabled===false)this.db.prepare('INSERT OR IGNORE INTO native_remote_disabled VALUES (?)').run(connection)
+    if(enabled===true)this.db.prepare('DELETE FROM native_remote_disabled WHERE connection_id=?').run(connection)
+    return !this.db.prepare('SELECT 1 FROM native_remote_disabled WHERE connection_id=?').get(connection)
   }
   nativeConsents(){
     this.assertOpen()

@@ -27,6 +27,245 @@ export const postgresMigrations: readonly PostgresMigration[] = [
       EXECUTE updated;
     END $migration$;
   ` },
+  { version: 4, name: 'hub_event_outbox_notify', sql: `
+    CREATE OR REPLACE FUNCTION public.synbeat_notify_hub_event() RETURNS trigger
+      LANGUAGE plpgsql SET search_path = 'pg_catalog' AS $$
+    BEGIN
+      -- Only the organization identifier crosses the channel, never the payload.
+      PERFORM pg_notify('synbeat_hub_events', NEW.organization_id);
+      RETURN NEW;
+    END $$;
+    REVOKE ALL ON FUNCTION public.synbeat_notify_hub_event() FROM PUBLIC;
+    DROP TRIGGER IF EXISTS hub_event_notify ON public.hub_event_outbox;
+    CREATE TRIGGER hub_event_notify AFTER INSERT ON public.hub_event_outbox
+      FOR EACH ROW EXECUTE FUNCTION public.synbeat_notify_hub_event();
+  ` },
+  { version: 5, name: 'session_events', sql: `
+    -- A change to one member's own session is an event for that member alone:
+    -- no room, thread or job, and the only reader is the session's owner.
+    ALTER TABLE public.hub_event_outbox DROP CONSTRAINT hub_event_target;
+    ALTER TABLE public.hub_event_outbox ADD CONSTRAINT hub_event_target CHECK (((((direct_thread_id IS NULL) AND (workspace_id IS NOT NULL) AND ((room_id IS NOT NULL) OR ((job_id IS NOT NULL) AND (audience_user_id IS NOT NULL)) OR ((kind = 'workspace.access.changed'::text) AND (audience_user_id IS NOT NULL) AND (workflow_id IS NULL) AND (approval_id IS NULL)) OR ((kind = ANY (ARRAY['workspace.changed'::text, 'workspace.files.changed'::text])) AND (job_id IS NULL) AND (workflow_id IS NULL) AND (approval_id IS NULL)))) OR ((direct_thread_id IS NOT NULL) AND (audience_user_id IS NOT NULL) AND (workspace_id IS NULL) AND (room_id IS NULL) AND (job_id IS NULL) AND (approval_id IS NULL) AND (workflow_id IS NULL) AND (kind = ANY (ARRAY['team.direct.message'::text, 'team.direct.read'::text]))) OR ((kind = 'team.avatar.updated'::text) AND (direct_thread_id IS NULL) AND (workspace_id IS NULL) AND (room_id IS NULL) AND (job_id IS NULL) AND (approval_id IS NULL) AND (workflow_id IS NULL) AND (audience_user_id IS NULL)))) OR (
+      (kind = 'session.changed'::text) AND (direct_thread_id IS NULL) AND (workspace_id IS NOT NULL) AND (room_id IS NULL)
+      AND (job_id IS NULL) AND (approval_id IS NULL) AND (workflow_id IS NULL) AND (audience_user_id IS NOT NULL)));
+    CREATE OR REPLACE FUNCTION public.synbeat_capture_session_event() RETURNS trigger
+      LANGUAGE plpgsql SECURITY DEFINER SET search_path TO 'pg_catalog' AS $$
+    DECLARE s public.sessions%ROWTYPE; state text;
+    BEGIN
+      s := CASE WHEN TG_OP = 'DELETE' THEN OLD ELSE NEW END;
+      state := CASE WHEN TG_OP = 'DELETE' OR s.deleted_at IS NOT NULL THEN 'deleted' WHEN TG_OP = 'UPDATE' THEN 'updated' ELSE 'created' END;
+      -- Identifiers only. The reader fetches the session itself and checks it again there.
+      INSERT INTO public.hub_event_outbox(organization_id,workspace_id,audience_user_id,kind,payload)
+        VALUES (s.organization_id,s.workspace_id,s.user_id,'session.changed',
+          jsonb_build_object('type','session.changed','organization_id',s.organization_id,'session_id',s.id,'agent_id',s.agent_id,'state',state));
+      RETURN CASE WHEN TG_OP = 'DELETE' THEN OLD ELSE NEW END;
+    END $$;
+    REVOKE ALL ON FUNCTION public.synbeat_capture_session_event() FROM PUBLIC;
+    DROP TRIGGER IF EXISTS session_event ON public.sessions;
+    -- Every way a session changes for its owner: it is created, renamed, moved, closed,
+    -- deleted, receives a message, or is read on another device.
+    CREATE TRIGGER session_event AFTER INSERT OR DELETE OR UPDATE OF title, closed_at, deleted_at, last_sequence, last_read_message_id, workspace_id
+      ON public.sessions FOR EACH ROW EXECUTE FUNCTION public.synbeat_capture_session_event();
+  ` },
+  { version: 6, name: 'binding_and_device_events', sql: `
+    -- A change to a member's execution settings, or to one of that member's
+    -- computers, is an event for that member alone.
+    ALTER TABLE public.hub_event_outbox DROP CONSTRAINT hub_event_target;
+    ALTER TABLE public.hub_event_outbox ADD CONSTRAINT hub_event_target CHECK (((((direct_thread_id IS NULL) AND (workspace_id IS NOT NULL) AND ((room_id IS NOT NULL) OR ((job_id IS NOT NULL) AND (audience_user_id IS NOT NULL)) OR ((kind = 'workspace.access.changed'::text) AND (audience_user_id IS NOT NULL) AND (workflow_id IS NULL) AND (approval_id IS NULL)) OR ((kind = ANY (ARRAY['workspace.changed'::text, 'workspace.files.changed'::text])) AND (job_id IS NULL) AND (workflow_id IS NULL) AND (approval_id IS NULL)))) OR ((direct_thread_id IS NOT NULL) AND (audience_user_id IS NOT NULL) AND (workspace_id IS NULL) AND (room_id IS NULL) AND (job_id IS NULL) AND (approval_id IS NULL) AND (workflow_id IS NULL) AND (kind = ANY (ARRAY['team.direct.message'::text, 'team.direct.read'::text]))) OR ((kind = 'team.avatar.updated'::text) AND (direct_thread_id IS NULL) AND (workspace_id IS NULL) AND (room_id IS NULL) AND (job_id IS NULL) AND (approval_id IS NULL) AND (workflow_id IS NULL) AND (audience_user_id IS NULL)))) OR (
+      (kind = ANY (ARRAY['session.changed'::text, 'binding.changed'::text])) AND (direct_thread_id IS NULL) AND (workspace_id IS NOT NULL) AND (room_id IS NULL)
+      AND (job_id IS NULL) AND (approval_id IS NULL) AND (workflow_id IS NULL) AND (audience_user_id IS NOT NULL) OR (
+      (kind = 'device.changed'::text) AND (direct_thread_id IS NULL) AND (workspace_id IS NULL) AND (room_id IS NULL)
+      AND (job_id IS NULL) AND (approval_id IS NULL) AND (workflow_id IS NULL) AND (audience_user_id IS NOT NULL))));
+    CREATE OR REPLACE FUNCTION public.synbeat_capture_binding_event() RETURNS trigger
+      LANGUAGE plpgsql SECURITY DEFINER SET search_path TO 'pg_catalog' AS $$
+    BEGIN
+      -- Identifiers only. The reader asks for the settings again and checks them there.
+      INSERT INTO public.hub_event_outbox(organization_id,workspace_id,audience_user_id,kind,payload)
+        VALUES (NEW.organization_id,NEW.workspace_id,NEW.user_id,'binding.changed',
+          jsonb_build_object('type','binding.changed','organization_id',NEW.organization_id,'agent_id',NEW.agent_id,'session_id',NEW.session_id));
+      RETURN NEW;
+    END $$;
+    REVOKE ALL ON FUNCTION public.synbeat_capture_binding_event() FROM PUBLIC;
+    DROP TRIGGER IF EXISTS binding_event ON public.session_execution_settings;
+    CREATE TRIGGER binding_event AFTER INSERT OR UPDATE ON public.session_execution_settings
+      FOR EACH ROW EXECUTE FUNCTION public.synbeat_capture_binding_event();
+    CREATE OR REPLACE FUNCTION public.synbeat_capture_device_event() RETURNS trigger
+      LANGUAGE plpgsql SECURITY DEFINER SET search_path TO 'pg_catalog' AS $$
+    BEGIN
+      -- Identifiers only. Heartbeats do not fire this trigger: they say nothing new.
+      INSERT INTO public.hub_event_outbox(organization_id,audience_user_id,kind,payload)
+        VALUES (NEW.organization_id,NEW.user_id,'device.changed',
+          jsonb_build_object('type','device.changed','organization_id',NEW.organization_id,'device_id',NEW.id,'state',
+            CASE WHEN NEW.revoked_at IS NOT NULL THEN 'revoked'
+                 WHEN TG_OP = 'INSERT' OR OLD.revoked_at IS NOT NULL THEN 'registered'
+                 WHEN NEW.epoch IS DISTINCT FROM OLD.epoch THEN 'replaced'
+                 ELSE 'updated' END));
+      RETURN NEW;
+    END $$;
+    REVOKE ALL ON FUNCTION public.synbeat_capture_device_event() FROM PUBLIC;
+    DROP TRIGGER IF EXISTS device_event ON public.execution_devices;
+    CREATE TRIGGER device_event AFTER INSERT OR UPDATE OF revoked_at, epoch, name, capabilities ON public.execution_devices
+      FOR EACH ROW EXECUTE FUNCTION public.synbeat_capture_device_event();
+    -- A computer belongs to no workspace, so the workspace-based read policy does
+    -- not reach these events. The member who owns the computer reads them.
+    DROP POLICY IF EXISTS hub_device_event_reader ON public.hub_event_outbox;
+    CREATE POLICY hub_device_event_reader ON public.hub_event_outbox FOR SELECT USING (
+      (kind = 'device.changed'::text) AND (organization_id = current_setting('synbeat.organization_id'::text, true))
+      AND (audience_user_id = (NULLIF(current_setting('synbeat.user_id'::text, true), ''::text))::integer)
+      AND (EXISTS (SELECT 1 FROM public.memberships m JOIN public.users u ON u.id = m.user_id
+        WHERE m.organization_id = hub_event_outbox.organization_id AND m.user_id = hub_event_outbox.audience_user_id
+          AND m.status = 'active'::text AND u.status = 'active'::text)));
+  ` },
+  { version: 7, name: 'device_presence_events', sql: `
+    -- A computer is online while its heartbeat is fresh. Nothing is written at the
+    -- moment it stops being fresh, so no trigger can see a computer go offline.
+    -- The Hub compares this table with the fresh heartbeats from time to time:
+    -- a computer that left it went offline, one that joined it came online.
+    CREATE TABLE public.device_presence (
+      node_id text PRIMARY KEY,
+      organization_id text NOT NULL,
+      user_id integer NOT NULL
+    );
+    REVOKE ALL ON public.device_presence FROM PUBLIC;
+    -- The sweep spans all organizations and runs as the migration owner.
+    -- Bind access to that role, never to the caller of the definer function.
+    ALTER TABLE public.device_presence ENABLE ROW LEVEL SECURITY;
+    ALTER TABLE public.device_presence FORCE ROW LEVEL SECURITY;
+    CREATE POLICY device_presence_owner ON public.device_presence TO CURRENT_USER USING (true) WITH CHECK (true);
+    -- Swept is false until the first comparison has recorded the computers that
+    -- are online, so that a restart never announces every computer as newly arrived.
+    CREATE TABLE public.device_presence_sweep (
+      single boolean PRIMARY KEY DEFAULT true CHECK (single),
+      swept boolean NOT NULL DEFAULT false
+    );
+    REVOKE ALL ON public.device_presence_sweep FROM PUBLIC;
+    ALTER TABLE public.device_presence_sweep ENABLE ROW LEVEL SECURITY;
+    ALTER TABLE public.device_presence_sweep FORCE ROW LEVEL SECURITY;
+    CREATE POLICY device_presence_sweep_owner ON public.device_presence_sweep TO CURRENT_USER USING (true) WITH CHECK (true);
+    INSERT INTO public.device_presence_sweep DEFAULT VALUES;
+    CREATE OR REPLACE FUNCTION public.synbeat_sweep_device_presence() RETURNS integer
+      LANGUAGE plpgsql SECURITY DEFINER SET search_path TO 'pg_catalog' AS $$
+    BEGIN
+      -- One comparison at a time, whichever Hub process asks for it.
+      PERFORM pg_advisory_xact_lock(hashtext('synbeat_device_presence'));
+      IF NOT (SELECT swept FROM public.device_presence_sweep) THEN
+        INSERT INTO public.device_presence(node_id,organization_id,user_id)
+          SELECT d.id,d.organization_id,d.user_id FROM public.execution_devices d
+          WHERE d.revoked_at IS NULL AND d.heartbeat_at>clock_timestamp()-interval '45 seconds'
+          ON CONFLICT (node_id) DO NOTHING;
+        UPDATE public.device_presence_sweep SET swept=true;
+        RETURN 0;
+      END IF;
+      WITH gone AS (
+        DELETE FROM public.device_presence p
+        WHERE NOT EXISTS (SELECT 1 FROM public.execution_devices d WHERE d.id=p.node_id AND d.revoked_at IS NULL
+          AND d.heartbeat_at>clock_timestamp()-interval '45 seconds')
+        RETURNING p.node_id,p.organization_id,p.user_id),
+      arrived AS (
+        INSERT INTO public.device_presence(node_id,organization_id,user_id)
+        SELECT d.id,d.organization_id,d.user_id FROM public.execution_devices d
+        WHERE d.revoked_at IS NULL AND d.heartbeat_at>clock_timestamp()-interval '45 seconds'
+          AND NOT EXISTS (SELECT 1 FROM public.device_presence p WHERE p.node_id=d.id)
+        ON CONFLICT (node_id) DO NOTHING
+        RETURNING node_id,organization_id,user_id),
+      events AS (
+        SELECT p.node_id AS device_id,p.organization_id,p.user_id,'offline'::text AS state FROM gone p
+        UNION ALL
+        SELECT p.node_id,p.organization_id,p.user_id,'online'::text FROM arrived p)
+      INSERT INTO public.hub_event_outbox(organization_id,audience_user_id,kind,payload)
+        SELECT e.organization_id,e.user_id,'device.changed',
+          jsonb_build_object('type','device.changed','organization_id',e.organization_id,'device_id',e.device_id,'state',e.state)
+        FROM events e;
+      RETURN 1;
+    END $$;
+    REVOKE ALL ON FUNCTION public.synbeat_sweep_device_presence() FROM PUBLIC;
+  ` },
+  { version: 8, name: 'device_grant_events', sql: `
+    -- Which folders of a computer an Agent may use is a fact about that computer
+    -- for its owner. Every change to such a grant tells the owner the same way a
+    -- registration or a revocation does, as the same kind of event.
+    CREATE OR REPLACE FUNCTION public.synbeat_capture_device_grant_event() RETURNS trigger
+      LANGUAGE plpgsql SECURITY DEFINER SET search_path TO 'pg_catalog' AS $$
+    DECLARE g public.device_workspace_grants%ROWTYPE;
+    BEGIN
+      g := CASE WHEN TG_OP = 'DELETE' THEN OLD ELSE NEW END;
+      -- Identifiers only. The reader asks for the grants again and checks them there.
+      INSERT INTO public.hub_event_outbox(organization_id,audience_user_id,kind,payload)
+        VALUES (g.organization_id,g.user_id,'device.changed',
+          jsonb_build_object('type','device.changed','organization_id',g.organization_id,'device_id',g.node_id,'agent_id',g.agent_id,'state','grants'));
+      RETURN CASE WHEN TG_OP = 'DELETE' THEN OLD ELSE NEW END;
+    END $$;
+    REVOKE ALL ON FUNCTION public.synbeat_capture_device_grant_event() FROM PUBLIC;
+    DROP TRIGGER IF EXISTS device_grant_event ON public.device_workspace_grants;
+    CREATE TRIGGER device_grant_event AFTER INSERT OR DELETE OR UPDATE ON public.device_workspace_grants
+      FOR EACH ROW EXECUTE FUNCTION public.synbeat_capture_device_grant_event();
+  ` },
+  { version: 9, name: 'room_activity', sql: `
+    -- What is running in the rooms of the member, for the conversation list of every open app.
+    -- The rooms with a running task are found first and only those are read, so a member of many
+    -- rooms with long histories costs what is running and not what ran. The member is the one the
+    -- transaction speaks for, and synbeat_room_tasks checks for each room that they may read it,
+    -- exactly as when the list asked for that room alone.
+    CREATE FUNCTION public.synbeat_room_activity(max_jobs integer) RETURNS SETOF jsonb
+      LANGUAGE plpgsql SECURITY DEFINER SET search_path TO 'pg_catalog' AS $$
+    BEGIN
+      IF max_jobs IS NULL OR max_jobs<1 OR max_jobs>200 THEN RAISE EXCEPTION 'invalid_room_batch'; END IF;
+      RETURN QUERY SELECT t.task FROM (
+        SELECT DISTINCT j.room_id FROM public.execution_jobs j
+        JOIN public.execution_dispatch d ON d.job_id=j.id AND d.kind='room-cloud'
+        JOIN public.team_rooms r ON r.id=j.room_id
+        WHERE j.organization_id=current_setting('synbeat.organization_id',true)
+          AND j.state IN ('queued','leased','retry_wait','running','cancel_requested')
+          AND public.synbeat_workspace_access(r.workspace_id)
+        ) rooms CROSS JOIN LATERAL public.synbeat_room_tasks(rooms.room_id,NULL,20) AS t(task)
+      WHERE t.task->>'state' IN ('queued','leased','retry_wait','running','cancel_requested')
+      ORDER BY t.task->>'created_at' DESC LIMIT max_jobs;
+    END $$;
+    REVOKE ALL ON FUNCTION public.synbeat_room_activity(INTEGER) FROM PUBLIC;
+  ` },
+  { version: 10, name: 'native_review_scope', sql: `
+    -- A native task whose result awaits review held its whole agent and its whole folder
+    -- until an owner closed it. The device now says in its report when the process tree it
+    -- started has stopped. A result whose process did stop holds only its own conversation,
+    -- which the native task service checks: the turn may have changed files, and its owner
+    -- checks that there. A result whose stop is unconfirmed may still be running, so it
+    -- keeps holding the agent. Reports from devices that do not say it are read as before.
+    CREATE OR REPLACE FUNCTION public.synbeat_agent_source_busy(target text) RETURNS boolean
+        LANGUAGE sql STABLE SECURITY DEFINER
+        SET search_path TO 'pg_catalog'
+        AS $_$
+        SELECT public.synbeat_managed_source_busy($1) OR EXISTS(SELECT 1 FROM public.native_runtime_tasks
+          WHERE organization_id=current_setting('synbeat.organization_id',true) AND user_id=nullif(current_setting('synbeat.user_id',true),'')::integer
+          AND agent_id=$1 AND (state IN ('queued','running','cancelling') OR state='unknown' AND report_json->>'stopped' IS DISTINCT FROM 'true')) OR EXISTS(
+          SELECT 1 FROM public.execution_jobs j WHERE j.organization_id=current_setting('synbeat.organization_id',true)
+            AND j.agent_owner_user_id=nullif(current_setting('synbeat.user_id',true),'')::integer AND j.agent_id=$1
+            AND j.state='interrupted' AND j.authorization_snapshot ? 'deviceNodeId' AND EXISTS(
+              SELECT 1 FROM public.execution_attempts a WHERE a.job_id=j.id AND a.started_at IS NOT NULL
+              AND NOT EXISTS(SELECT 1 FROM public.execution_review_acknowledgements r WHERE r.job_id=a.job_id AND r.attempt=a.attempt)));
+      $_$;
+  ` },
+  { version: 11, name: 'active_room_workspaces', sql: `
+    -- The definer can read archived rooms. Enforce the member's room visibility
+    -- before projecting tasks and applying the global limit.
+    CREATE OR REPLACE FUNCTION public.synbeat_room_activity(max_jobs integer) RETURNS SETOF jsonb
+      LANGUAGE plpgsql SECURITY DEFINER SET search_path TO 'pg_catalog' AS $$
+    BEGIN
+      IF max_jobs IS NULL OR max_jobs<1 OR max_jobs>200 THEN RAISE EXCEPTION 'invalid_room_batch'; END IF;
+      RETURN QUERY SELECT t.task FROM (
+        SELECT DISTINCT j.room_id FROM public.execution_jobs j
+        JOIN public.execution_dispatch d ON d.job_id=j.id AND d.kind='room-cloud'
+        JOIN public.team_rooms r ON r.id=j.room_id AND r.organization_id=j.organization_id AND r.workspace_id=j.workspace_id
+        JOIN public.workspaces w ON w.id=r.workspace_id AND w.organization_id=r.organization_id
+        WHERE j.organization_id=current_setting('synbeat.organization_id',true)
+          AND j.state IN ('queued','leased','retry_wait','running','cancel_requested')
+          AND w.visibility='members' AND w.status='active' AND r.archive_deleted_at IS NULL
+          AND (r.conversation_kind='collaboration' OR r.created_by_user_id=NULLIF(current_setting('synbeat.user_id',true),'')::integer)
+          AND public.synbeat_workspace_access(r.workspace_id)
+        ) rooms CROSS JOIN LATERAL public.synbeat_room_tasks(rooms.room_id,NULL,20) AS t(task)
+      WHERE t.task->>'state' IN ('queued','leased','retry_wait','running','cancel_requested')
+      ORDER BY t.task->>'created_at' DESC,t.task->>'id' DESC LIMIT max_jobs;
+    END $$;
+    REVOKE ALL ON FUNCTION public.synbeat_room_activity(INTEGER) FROM PUBLIC;
+  ` }
 ]
 
 export const migrationChecksum = (migration: PostgresMigration) => createHash('sha256').update(migration.name + '\n' + migration.sql).digest('hex')
@@ -285,6 +524,9 @@ export async function grantPostgresExecutionRole(pool:Pool,role:string):Promise<
       GRANT SELECT,INSERT ON public.execution_schedule_runs,public.execution_schedule_calls,public.execution_schedule_checks TO "${role}";
       GRANT EXECUTE ON FUNCTION public.synbeat_schedule_history(TEXT) TO "${role}";
       GRANT EXECUTE ON FUNCTION public.synbeat_room_tasks(TEXT,TEXT,INTEGER),public.synbeat_room_workspace_unsettled(TEXT,TEXT),public.synbeat_private_workspace_busy(TEXT) TO "${role}";
+      -- Released after the baseline, so a database still on the pre-release ledger does not have it.
+      DO $grant$ BEGIN IF to_regprocedure('public.synbeat_room_activity(integer)') IS NOT NULL
+        THEN EXECUTE 'GRANT EXECUTE ON FUNCTION public.synbeat_room_activity(INTEGER) TO "${role}"'; END IF; END $grant$;
       GRANT EXECUTE ON FUNCTION public.synbeat_control_room_task(TEXT,TEXT,TEXT,INTEGER,INTEGER) TO "${role}";
       GRANT EXECUTE ON FUNCTION public.synbeat_revoke_room_executions(TEXT,TEXT) TO "${role}";
       GRANT SELECT,INSERT ON public.execution_review_acknowledgements TO "${role}";
@@ -318,6 +560,7 @@ export async function grantPostgresExecutionMaintenanceRole(pool:Pool,role:strin
     await c.query(`GRANT EXECUTE ON FUNCTION public.synbeat_expire_execution_approvals(INTEGER) TO "${role}"`)
     await c.query(`GRANT EXECUTE ON FUNCTION public.synbeat_claim_environment_recovery(TEXT,TEXT,INTEGER),public.synbeat_environment_transition(TEXT,TEXT,TEXT,TEXT,TEXT) TO "${role}"`)
     await c.query(`GRANT EXECUTE ON FUNCTION public.synbeat_recover_tool_calls(INTEGER) TO "${role}"`)
+    await c.query(`GRANT EXECUTE ON FUNCTION public.synbeat_sweep_device_presence() TO "${role}"`)
     await c.query(`GRANT EXECUTE ON FUNCTION public.synbeat_private_dispatch_scopes(INTEGER) TO "${role}"`)
     await c.query(`GRANT EXECUTE ON FUNCTION public.synbeat_cloud_dispatch_scopes(INTEGER) TO "${role}"`)
     await c.query(`GRANT EXECUTE ON FUNCTION public.synbeat_schedule_scopes(INTEGER) TO "${role}"`)

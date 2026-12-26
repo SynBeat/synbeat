@@ -1,6 +1,7 @@
 import { useMessages } from '../messages.i18n'
 import { useEffect, useRef, useState } from 'react'
 import { api, type RunUsage as Usage } from '../api'
+import { completedRunUsage, rememberRunUsage } from '../runUsageCache'
 import { shortTokens, tokenNumber } from '../usagePresentation'
 
 export function RunUsage({ runId, running = false, enabled = true, inline = false }: { runId?: string | null; running?: boolean; enabled?: boolean; inline?: boolean }) {
@@ -22,13 +23,17 @@ export function RunUsage({ runId, running = false, enabled = true, inline = fals
   useEffect(() => {
     setUsage(null); setError(false)
     if (!runId || !shouldLoad) return
+    // A finished run with complete accounting never reports again, so scrolling
+    // back to its message must not read it a second time.
+    const finished = running ? undefined : completedRunUsage(runId)
     let disposed = false, fetching = false
     const controller = new AbortController()
+    if (finished) { setUsage(finished); return }
     setLoading(true)
     const load = async () => {
       if (fetching) return
       fetching = true
-      try { const data = await api.runUsage(runId, controller.signal); if (!disposed) { setUsage(data); setError(false) } }
+      try { const data = await api.runUsage(runId, controller.signal); if (!disposed) { setUsage(data); setError(false); if (!running) rememberRunUsage(runId, data) } }
       catch { if (!disposed) setError(true) }
       finally { fetching = false; if (!disposed) setLoading(false) }
     }

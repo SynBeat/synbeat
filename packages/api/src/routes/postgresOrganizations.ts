@@ -3,8 +3,10 @@ import { AuthError, createAccessToken, type AuthUserRow } from '@synbeat/core'
 import type { PostgresIdentityStore } from '@synbeat/core/postgres'
 import { requireAuth } from './auth.js'
 
-/** Account and organization endpoints backed by PostgreSQL. */
-export function createPostgresOrganizationRoutes(store: PostgresIdentityStore) {
+/** Account and organization endpoints backed by PostgreSQL. `memberRemoved`
+ * runs after a member loses this organization, so work that was admitting them
+ * stops at once instead of at its next identity check. */
+export function createPostgresOrganizationRoutes(store: PostgresIdentityStore, memberRemoved?: (member: { organizationId: string; userId: number }) => void) {
   const router = new Hono()
   router.use('*', requireAuth(store))
   const scope = (user: AuthUserRow) => (user as any).__membership.organizationId as string
@@ -23,7 +25,7 @@ export function createPostgresOrganizationRoutes(store: PostgresIdentityStore) {
   router.get('/current', async c => c.json(await store.organization(c.get('user').id,scope(c.get('user')))))
   router.get('/current/members', async c => {
     const user: AuthUserRow = c.get('user'), organizationId = scope(user)
-    const rows = await store.listMembers(user.id,organizationId), status = c.req.query('status') || 'active'
+    const status = c.req.query('status') || 'active', rows = await store.listMembers(user.id,organizationId,status)
     return c.json({ organization_id: organizationId, items: rows.filter(row => row.membership.status === status).map(row => ({
       user_id: row.user.publicId, membership_id: row.membership.id, username: row.user.username, avatar_data_url: row.user.avatarDataUrl || null,
       email: row.user.id === user.id ? row.user.email : undefined, role: row.user.role, membership_role: row.membership.role,
@@ -37,8 +39,11 @@ export function createPostgresOrganizationRoutes(store: PostgresIdentityStore) {
     return c.json(await store.changeMemberRole(user.id,scope(user),c.req.param('userId'),body.role))
   })
   router.delete('/current/members/:userId', async c => {
-    const user: AuthUserRow = c.get('user')
-    await store.removeMember(user.id,scope(user),c.req.param('userId'))
+    const user: AuthUserRow = c.get('user'), organizationId = scope(user), target = c.req.param('userId')
+    // Resolve the account before the removal takes it out of the directory.
+    const removed = memberRemoved ? (await store.listMembers(user.id,organizationId)).find(row => row.user.publicId === target)?.user.id : undefined
+    await store.removeMember(user.id,organizationId,target)
+    if (removed !== undefined) memberRemoved!({ organizationId, userId: removed })
     return c.json({ ok: true })
   })
   router.post('/current/members/:userId/reset-password', c => c.json({ detail: 'Organization administrators cannot reset account passwords.' }, 403))
@@ -66,7 +71,9 @@ export function createPostgresOrganizationRoutes(store: PostgresIdentityStore) {
     return c.json({ ...identity, access_token: token, token_type: 'bearer' })
   })
   router.post('/:orgId/leave', async c => {
-    await store.leave(c.get('user').id,c.req.param('orgId'))
+    const user: AuthUserRow = c.get('user'), organizationId = c.req.param('orgId')
+    await store.leave(user.id,organizationId)
+    memberRemoved?.({ organizationId, userId: user.id })
     return c.json({ ok: true, sign_in_required: false })
   })
   return router

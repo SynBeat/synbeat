@@ -1,7 +1,18 @@
 import { afterEach, expect, it, vi } from 'vitest'
-import { clearPhoneRoute, readPhoneRoute } from './usePhoneNavigation'
+import { clearPhoneRoute, readPhoneRoute, restorePhoneSelection } from './usePhoneNavigation'
 
 afterEach(() => vi.unstubAllGlobals())
+
+it('keeps the selected folder’s chat when leaving details via the close button or browser Back', () => {
+  const parent = {view:'messages',subjectId:'agent:one',page:'chat',sessionId:'old'} as const
+  for(const page of ['details','chat','workbench'] as const){
+    const current={...parent,page,sessionId:'new'}
+    expect(restorePhoneSelection(parent,current)).toEqual({...parent,sessionId:'new'})
+    expect(restorePhoneSelection(parent,{...current,sessionId:'native-draft'})).toEqual({...parent,sessionId:'native-draft'})
+    expect(restorePhoneSelection(parent,{...current,subjectId:'agent:two'})).toBe(parent)
+    expect(restorePhoneSelection(parent,{...current,view:'settings'})).toBe(parent)
+  }
+})
 function storage() {
   const values = new Map<string, string>()
   vi.stubGlobal('window', { matchMedia: () => ({ matches: true }) })

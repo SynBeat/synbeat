@@ -27,6 +27,10 @@ describe('PostgreSQL Hub hub_capabilities parity', () => {
       expect(bodyEnabled.hub_capabilities, `missing hub_capabilities.${key}`).toHaveProperty(key)
     }
     expect(bodyEnabled.hub_capabilities.device_file_access).toBe(true)
+    // Clients ask for the newest turns of a long chat only when the Hub says it serves them.
+    expect(bodyEnabled.hub_capabilities.newest_private_history).toBe(true)
+    // The list of rooms asks for every running task at once only where the task service answers.
+    expect(bodyEnabled.hub_capabilities.room_activity).toBe(false)
 
     const withoutTransfer = createPostgresIdentityApp(identity, database, {} as unknown as BlobBackend)
     const resDisabled = await withoutTransfer.fetch(new Request('http://hub.test/api/hub/auth/me', {

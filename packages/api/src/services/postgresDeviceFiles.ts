@@ -6,6 +6,7 @@ import {DEVICE_FILE_LIMIT,type DeviceFileOperation,type DeviceFileMutation} from
 import type {BlobBackend} from '../storage/blobStore.js'
 import {PostgresDeviceFilePayloads} from '../storage/postgresDeviceFilePayloads.js'
 import {validateDeviceFileResult} from './deviceFileResult.js'
+import {signalNodeWork} from './nodeWorkSignals.js'
 
 export class PostgresDeviceFileService {
   readonly store:PostgresDeviceFileStore
@@ -23,6 +24,10 @@ export class PostgresDeviceFileService {
     signal?.throwIfAborted()
     const bytes=mutation?Buffer.from(JSON.stringify(mutation)):undefined
     const task=await this.store.enqueue({requestId:randomUUID(),grantId,operation,path,...(bytes?{inputDigest:createHash('sha256').update(bytes).digest('hex')}:{})},true)
+    // The request is committed and someone is waiting on it. Wake its node now
+    // instead of leaving the wait to the node's next poll.
+    const node=await this.store.nodeOf(task.id).catch(()=>undefined)
+    if(node)signalNodeWork(node)
     try{
       if(bytes)await this.payloads.put(task.id,'input',bytes)
       while(true){

@@ -1,14 +1,19 @@
-<p align="center"><img src="packages/team/public/icons/synbeat-mark.png" width="76" alt=""></p>
+<h1 align="center">
+  <img src="packages/team/public/icons/synbeat-mark.png" width="88" alt=""><br>
+  SynBeat
+</h1>
 
-# SynBeat
-
-English · [简体中文](README.zh-CN.md)
-
-**A self-hosted workspace where people and AI agents work together.**
+<p align="center">English · <a href="README.zh-CN.md">简体中文</a></p>
+<p align="center"><strong>A self-hosted workspace where people and AI agents work together.</strong></p>
+<p align="center">
+  <a href="https://team.synbeat.app/">Open the web app</a> ·
+  <a href="https://github.com/SynBeat/synbeat/releases">Get the apps</a> ·
+  <a href="#run-your-own-hub">Self-host</a> ·
+  <a href="CONTRIBUTING.md">Contribute</a> ·
+  <a href="https://synbeat.app/">Website</a>
+</p>
 
 Bring teammates and several agents into one group chat, or build an agent team of your own. Give them a goal, decide who does what, and review the files they deliver in the same workspace.
-
-[Open the web app](https://team.synbeat.app/) · [Get the apps](https://github.com/SynBeat/synbeat/releases) · [Self-host](#run-your-own-hub) · [Contribute](CONTRIBUTING.md) · [Website](https://synbeat.app/)
 
 ![Maya and Leo working with Atlas and Iris on a product research brief in SynBeat](docs/images/workspace.png)
 
@@ -68,7 +73,17 @@ The **Hub** keeps conversations, membership, work records, and approvals in sync
 | [Linux sandbox](docs/linux-sandbox-beta.md) | Enable isolated execution with Docker and gVisor. Set [outbound network access](docs/cloud-network-egress.md) for tools. |
 | [Authorized computer](docs/desktop-client.md) | The device owner chooses which local directories and tools an agent may use. The device must be online. |
 
-SynBeat includes adapters for Pi, DeepSeek Harness, OpenCode, and Hermes. On Windows and macOS, open **Connectors** to use your local Codex or Claude Code account in private chats. Choose a project to continue a CLI chat or start a separate branch. Available tools and features depend on the adapter, host platform, and configuration. Explore the [runtime adapters](packages/harness/src/index.ts) and [execution service](packages/runtime-executor/src/index.ts).
+SynBeat includes adapters for Pi, DeepSeek Harness, OpenCode, and Hermes.
+
+### Continue a Codex or Claude Code session
+
+On Windows or macOS, open **Connectors** and connect your local installation of Codex or Claude Code. Choose the tool in your agent’s profile. In a private chat, select a project under **Execution environment** to start a new chat, resume an existing CLI session, or branch off without changing the original conversation.
+
+**On your phone or in a browser**, sign in to the same SynBeat account and keep the desktop app online. You can browse the selected project’s files and chat history, send messages, follow replies, approve or reject tool actions, and stop tasks. The tool runs on your computer using the account signed in there.
+
+Remote access is on by default for new and existing connections. You can turn it off for each tool on the computer under **Connectors → Remote access**.
+
+Available tools and features depend on the adapter, host platform, and configuration. Explore the [runtime adapters](packages/harness/src/index.ts) and [execution service](packages/runtime-executor/src/index.ts).
 
 ## Choose a client
 

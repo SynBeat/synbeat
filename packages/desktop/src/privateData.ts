@@ -4,12 +4,13 @@ import { WorkspaceResume, workspaceIdentity } from './workspaceResume.js'
 import { setTimeout as retryDelay } from 'node:timers/promises'
 import { randomUUID } from 'node:crypto'
 import { DesktopPrivateTaskPeer } from './privateTaskPeer.js'
-import { DesktopNativeTaskPeer, type NativeTaskHostFactory } from './nativeTaskPeer.js'
+import { DesktopNativeTaskPeer, type NativeDiagnosticFields, type NativeTaskHostFactory } from './nativeTaskPeer.js'
 import { CloudToolConsent } from './cloudToolConsent.js'
 import type { RemoteToolSandboxFactory } from './remoteToolSandbox.js'
 import type { AgentRuntimeBinding, ExecutionNodeRegistration, NativeRuntimeConnection, NativeRuntimeSelection, NativeRuntimeTask, PrivateTask } from '@synbeat/types'
 import { SharedConversations } from './sharedConversations.js'
 import type { DesktopIdentity } from './hubClient.js'
+import { runNativeRemote } from './nativeRemote.js'
 import { LocalDataError, PrivateStore, privateWorkspaceId } from './privateStore.js'
 import { PrivateFiles, localDownloadHeaders } from './privateFiles.js'
 import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path'
@@ -25,8 +26,10 @@ import type { LocalExecutionFactory } from './nativeExecution.js'
 import { createHash } from 'node:crypto'
 import { NativeRuntimeSetup, probeCodex } from './codexProbe.js'
 import { CodexSetupActions } from './codexSetupActions.js'
+import { NATIVE_DRAFT_SESSION_ID, validProjectFilePath, NativeToolError, type NativeToolKind } from '@synbeat/types'
+import { retryNativeRead } from './nativeToolChecks.js'
 import { CLAUDE_POLICY, probeClaude } from './claudeNative.js'
-import { CODEX_NATIVE_POLICY } from './codexNativeProcess.js'
+import { CODEX_NATIVE_POLICY, prepareWindowsCodexWorkspace } from './codexNativeProcess.js'
 import type {LocalExecutionInput} from './nativeExecution.js'
 
 const UNAVAILABLE = '此设备尚未启用智能体执行。'
@@ -64,28 +67,76 @@ export class DesktopPrivateData {
   private readonly files: PrivateFiles
   private readonly agents: PrivateAgentService
   private readonly skills: PrivateSkills
-  private readonly nativeSetup: NativeRuntimeSetup
-  private readonly claudeSetup: NativeRuntimeSetup
+  private readonly tools:Record<NativeToolKind,{
+    policy:string
+    setup:NativeRuntimeSetup
+    warm:(signal:AbortSignal)=>Promise<unknown>
+  }>
+  private readonly toolLifetime=new AbortController()
   private readonly nativeSetupActions: CodexSetupActions
   private readonly execution?: PrivateExecution
   private storageClosed = false
   private closeStorage(){this.storageClosed=true;this.store.close()}
   readonly privateTasks?: DesktopPrivateTaskPeer
   private nativePeer?: DesktopNativeTaskPeer
+  // Owner consent for this desktop login only. The old persisted 'full'
+  // preference and every relay payload are deliberately incapable of setting it.
+  private readonly unattended=new Map<string,{scope:string;sandbox:'workspace'|'full';credentialGeneration:number;configurationDigest:string}>()
+  private readonly sandboxPreparations=new Map<string,{controller:AbortController;chats:Set<string>}>()
+  private releaseSandboxPreparation(chat:string){
+    for(const [key,job] of this.sandboxPreparations){
+      if(job.chats.delete(chat)&&!job.chats.size){
+        this.sandboxPreparations.delete(key)
+        job.controller.abort()
+      }
+    }
+  }
+  private prepareSandbox(chat:string,workspace:string,identity:string,executable:string){
+    const existing=this.sandboxPreparations.get(identity)
+    if(existing){existing.chats.add(chat);return}
+    const job={controller:new AbortController(),chats:new Set([chat])}
+    this.sandboxPreparations.set(identity,job)
+    const signal=AbortSignal.any([this.toolLifetime.signal,job.controller.signal])
+    const started=performance.now()
+    const finish=(ok:boolean)=>{
+      if(this.sandboxPreparations.get(identity)===job)this.sandboxPreparations.delete(identity)
+      this.input.onDiagnostic?.('native.sandbox-preparation',{harness:'codex',outcome:signal.aborted?'cancelled':ok?'ready':'failed',durationMs:Math.round(performance.now()-started)})
+    }
+    // Best effort, independent of the submission and its lease. Only the
+    // Windows broker owns the child; revoking consent or signing out stops it.
+    void prepareWindowsCodexWorkspace({executable,cwd:workspace,env:this.nativeInstallations.codex.env},signal)
+      .then(()=>finish(true),()=>finish(false))
+  }
+  private nativeMode(agent:string,sid:string){
+    const mode=this.store.nativePermissionMode(agent,sid)
+    return this.unattended.has(JSON.stringify([agent,sid]))?'auto':mode
+  }
+  private unattendedScope(selection:NativeRuntimeSelection,nodeId:string,harness:NativeToolKind,identity:string){
+    return JSON.stringify([nodeId,selection.agentId,selection.sessionId,selection.connectionId,selection.bindingRevision,selection.workspaceGrantId,harness,identity])
+  }
   get nativeTasks(){return this.nativePeer}
   /** Internal main-process integration only; installation probes never call this. */
   private onNativeSubmitted?:()=>void
+  private nativeChanged?:(agent:string,session:string)=>void
+  // A node poll may arrive before the Hub acknowledges the local POST. Track
+  // only explicit desktop sends during that gap, never a warm-up or a phone request.
+  private readonly localSends=new Set<(task:NativeRuntimeTask,message:string)=>boolean>()
   private readonly recentSubmissions=new Map<string,number>()
   enableNativeTasks(openHost:NativeTaskHostFactory,onSubmitted?:()=>void,changed?:(agent:string,session:string,working?:boolean)=>void){
     this.onNativeSubmitted=onSubmitted
+    this.nativeChanged=changed
     if(this.nativePeer)throw new Error('Native task host is already configured.')
     // Verify signatures for previously authorized tools on login, without
     // starting either CLI, loading account details or opening a workspace.
     if (process.platform==='win32'||process.platform==='darwin') {
-      if(this.store.hasNativePolicy(CODEX_NATIVE_POLICY))void import('./codexDiscovery.js').then(m=>m.currentCodex(this.nativeSetup.signal)).catch(()=>undefined)
-      if(this.store.hasNativePolicy(CLAUDE_POLICY))void import('./claudeNative.js').then(m=>m.findClaude(this.claudeSetup.signal)).catch(()=>undefined)
+      for(const tool of Object.values(this.tools)){
+        if(this.store.hasNativePolicy(tool.policy))void tool.warm(tool.setup.signal).catch(()=>undefined)
+      }
     }
-    this.nativePeer=new DesktopNativeTaskPeer(this.store.nativeTasks,{organizationId:this.input.user.organization_id,publicUserId:this.input.user.user_id,openHost,changed,permissionMode:(agent,sid)=>this.store.nativePermissionMode(agent,sid),busyAgents:()=>[...(this.execution?.activity().map(r=>r.agent_id)||[]),...(this.remoteTools?.busyAgents()||[])]})
+    this.nativePeer=new DesktopNativeTaskPeer(this.store.nativeTasks,{organizationId:this.input.user.organization_id,publicUserId:this.input.user.user_id,openHost,changed,remote:(command,signal)=>this.remoteChat(command,signal),
+      allowStart:(task,message)=>this.store.remoteNativeAccess(task.connectionId)||
+        this.store.nativeTasks.matchesSubmission(task,message)||[...this.localSends].some(matches=>matches(task,message)),
+      permissionMode:(agent,sid)=>this.store.nativePermissionMode(agent,sid),busyAgents:()=>[...(this.execution?.activity().map(r=>r.agent_id)||[]),...(this.remoteTools?.busyAgents()||[])],onDiagnostic:this.input.onDiagnostic,reviewScope:this.input.user.hub_capabilities?.native_review_scope===true})
   }
   private executionStage:'verifying'|'registering'|'registered'|'unavailable'|'failed'='verifying'
   setExecutionStage(stage:DesktopPrivateData['executionStage']){this.executionStage=stage}
@@ -97,11 +148,19 @@ export class DesktopPrivateData {
     this.cloudTools=new CloudToolConsent(this.store,{resume:this.folderResume,organizationId:this.input.user.organization_id,userId:this.input.user.user_id,files:this.input.user.hub_capabilities?.device_file_access?this.files:undefined,factory,workspace:id=>this.files.executionRoot(id),busyAgents:()=>[...(this.execution?.activity().map(r=>r.agent_id)||[]),...this.store.nativeTasks.busyAgents()]})
   }
   private readonly remoteRequests=new WeakMap<Request,{task:PrivateTask;validate:()=>Promise<void>}>()
+  private defaultReader?:NativeHistoryReader
+  private get nativeReader(){return this.defaultReader??=new NativeHistoryReader(undefined,this.store.nativeAccounts.generation)}
+  get nativeInstallations(){return this.nativeReader.installations}
   private readonly shared?: SharedConversations
-  constructor(input: { confirmProjects?:(kind:string)=>Promise<boolean>; confirmHistory?:(kind:string,folder:string)=>Promise<boolean>; historyReader?:Pick<NativeHistoryReader,'read'>&Partial<Pick<NativeHistoryReader,'inspect'|'discover'>>; claudeProbe?:typeof probeClaude; nativeRuntimeProbe?: typeof probeCodex; nativeSetupActions?: CodexSetupActions; openNativeLogin?: (url: string) => Promise<void>; pickDirectory?: () => Promise<string | null>; protectedRoots?: string[]; runtimeRoots?: readonly string[]; localGroups?(): Array<Record<string, unknown>>; stateRoot: string; filesRoot: string; user: DesktopIdentity; readHub(path: string, signal?: AbortSignal): Promise<Response>; writeHub?: HubMutation; execution?: LocalExecutionFactory; deviceId?: string; sharedConversations?: boolean; privateExecutionControl?: boolean }) {
-    this.input = input
-    this.nativeSetup = new NativeRuntimeSetup(input.nativeRuntimeProbe)
-    this.claudeSetup = new NativeRuntimeSetup(input.claudeProbe ?? probeClaude)
+  constructor(private readonly input: {
+    confirmUnattended?:(info:{folder:string;agent:string;session:string;harness:NativeToolKind;sandbox:'workspace'|'full'})=>Promise<boolean>
+    confirmReconnect?:(folder:string)=>Promise<boolean>; historyReader?:Pick<NativeHistoryReader,'read'>&Partial<Pick<NativeHistoryReader,'inspect'|'discover'|'writerBusy'>>; claudeProbe?:typeof probeClaude; nativeRuntimeProbe?: typeof probeCodex; nativeSetupActions?: CodexSetupActions; openNativeLogin?: (url: string) => Promise<void>; pickDirectory?: () => Promise<string | null>; protectedRoots?: string[]; runtimeRoots?: readonly string[]; localGroups?(): Array<Record<string, unknown>>; stateRoot: string; filesRoot: string; user: DesktopIdentity; readHub(path: string, signal?: AbortSignal): Promise<Response>; writeHub?: HubMutation; execution?: LocalExecutionFactory; deviceId?: string; sharedConversations?: boolean; privateExecutionControl?: boolean; onDiagnostic?:(event:string,fields?:NativeDiagnosticFields)=>void }) {
+    this.tools={
+      codex:{policy:CODEX_NATIVE_POLICY,setup:new NativeRuntimeSetup(input.nativeRuntimeProbe),
+        warm:signal=>import('./codexDiscovery.js').then(m=>m.currentCodex(signal))},
+      'claude-code':{policy:CLAUDE_POLICY,setup:new NativeRuntimeSetup(input.claudeProbe??probeClaude),
+        warm:signal=>import('./claudeNative.js').then(m=>m.findClaude(signal))},
+    }
     this.nativeSetupActions = input.nativeSetupActions ?? new CodexSetupActions()
     this.store = new PrivateStore(input.stateRoot)
     try {
@@ -138,8 +197,9 @@ export class DesktopPrivateData {
     this.remoteRequests.set(request,{task,validate})
     return (await this.handle(request))!
   }
-  private readonly input: { confirmProjects?:(kind:string)=>Promise<boolean>; confirmHistory?:(kind:string,folder:string)=>Promise<boolean>; historyReader?:Pick<NativeHistoryReader,'read'>&Partial<Pick<NativeHistoryReader,'inspect'|'discover'>>; deviceId?: string; openNativeLogin?: (url: string) => Promise<void>; pickDirectory?: () => Promise<string | null>; protectedRoots?: string[]; runtimeRoots?: readonly string[]; filesRoot: string; stateRoot: string; localGroups?(): Array<Record<string, unknown>>; user: DesktopIdentity; readHub(path: string, signal?:AbortSignal): Promise<Response>;writeHub?:HubMutation }
-  close():void|Promise<void> { this.historyReader?.close?.();this.folderResume.stop();this.nativeSetup.close();this.claudeSetup.close();const setupClosed=this.nativeSetupActions.close();if(!this.privateTasks&&!this.cloudTools&&!this.nativePeer){this.shared?.close();if(!this.execution){this.closeStorage();return setupClosed}return Promise.all([setupClosed,this.execution.close()]).then(()=>undefined).finally(()=>this.closeStorage())}return (async()=>{const stopped=await Promise.allSettled([setupClosed,this.cloudTools?.close(),this.privateTasks?.close(),this.nativePeer?.close()].map(p=>Promise.resolve(p)));this.shared?.close();try{await this.execution?.close()}finally{this.closeStorage()}const failed=stopped.find(r=>r.status==='rejected');if(failed?.status==='rejected')throw failed.reason})() }
+  close():void|Promise<void> { this.defaultReader?.close();this.folderResume.stop();this.toolLifetime.abort();for(const {setup} of Object.values(this.tools))setup.close();const setupClosed=this.nativeSetupActions.close();if(!this.privateTasks&&!this.cloudTools&&!this.nativePeer){this.shared?.close();if(!this.execution){this.closeStorage();return setupClosed}return Promise.all([setupClosed,this.execution.close()]).then(()=>undefined).finally(()=>this.closeStorage())}return (async()=>{const stopped=await Promise.allSettled([setupClosed,this.cloudTools?.close(),this.privateTasks?.close(),this.nativePeer?.close()].map(p=>Promise.resolve(p)));this.shared?.close();try{await this.execution?.close()}finally{this.closeStorage()}const failed=stopped.find(r=>r.status==='rejected');if(failed?.status==='rejected')throw failed.reason})() }
+  /** Native work that holds a chat: its agent or its folder is busy, or the chat's own last result awaits review. */
+  private nativeHeld(agentId:string,workspaceRef:string,...sessions:string[]){return sessions.some(session=>this.store.nativeTasks.blocks(agentId,workspaceRef,session))}
   get hasActiveWork(){return !this.storageClosed&&(this.execution?.active===true||Boolean(this.remoteTools?.busyAgents().length)||this.store.nativeTasks.busyAgents().length>0)}
   private change<T>(id:string,operation:()=>T|Promise<T>):Promise<T>{if(this.remoteTools?.busyAgents().includes(id)||this.store.nativeTasks.blocks(id))throw new LocalDataError(409,'本机任务仍在使用或需要核对，请先处理任务。');return this.execution?this.execution.change(id,operation):Promise.resolve().then(operation)}
   private async agent(id: string) {
@@ -148,7 +208,7 @@ export class DesktopPrivateData {
   /** Trusted factory callback: validates saved native-mode consent plus current Hub and filesystem identity. */
   async nativeContext(selection: NativeRuntimeSelection, registration: Pick<ExecutionNodeRegistration,'nodeId'>, signal: AbortSignal) {
     signal.throwIfAborted(); this.store.session(selection.agentId, selection.sessionId)
-    if (!this.store.nativeConsent(selection.connectionId, CODEX_NATIVE_POLICY) && !this.store.nativeConsent(selection.connectionId, CLAUDE_POLICY)) throw new LocalDataError(403, '请先确认该连接的原生权限范围。')
+    if (!Object.values(this.tools).some(t=>this.store.nativeConsent(selection.connectionId,t.policy))) throw new LocalDataError(403, '请先确认该连接的原生权限范围。')
     const kind=await this.nativeBinding(selection,registration,signal)
     return this.nativeLocalContext(selection,registration,kind)
   }
@@ -180,57 +240,117 @@ export class DesktopPrivateData {
   }
   // Called only after a verified Hub binding or a signed lease. The Hub also
   // rechecks the target on each renewal. Never accept a renderer-supplied harness.
-  nativeLocalContext(selection:NativeRuntimeSelection,registration:Pick<ExecutionNodeRegistration,'nodeId'>,harness:'codex'|'claude-code'){
+  private nativeWorkspace(selection:NativeRuntimeSelection,registration:Pick<ExecutionNodeRegistration,'nodeId'>,harness:NativeToolKind,draft:boolean,projectOnly=false){
     this.store.assertOpen()
-    this.store.session(selection.agentId,selection.sessionId)
-    if (!this.store.nativeConsent(selection.connectionId, harness === 'claude-code' ? CLAUDE_POLICY : CODEX_NATIVE_POLICY)) throw new LocalDataError(403, '请先确认该连接的原生权限范围。')
+    if(!draft)this.store.session(selection.agentId,selection.sessionId)
+    if (!this.store.nativeConsent(selection.connectionId, this.tools[harness].policy)) throw new LocalDataError(403, '请先确认该连接的原生权限范围。')
     const project=this.store.nativeProjects.grant(selection.agentId,selection.workspaceGrantId)
+    if(projectOnly&&!project)throw new LocalDataError(403,'请选择此工具已授权的项目。')
     if(project&&(project.connection!==selection.connectionId||project.kind!==harness))throw new LocalDataError(403,'项目与工具连接不匹配。')
     if(project&&this.store.nativeProjects.restricted(project.path))throw new LocalDataError(403,'请使用已授权的只读目录。')
     const grant = project??this.store.workspaceGrant(selection.agentId, selection.workspaceGrantId)
     if (!grant || grant.node_id !== registration.nodeId || !this.store.isSharedAgent(selection.agentId)) throw new LocalDataError(403, '本机目录授权已失效。')
     const workspace = project?this.validateExternalRoot(project.path):this.files.executionRoot(grant.workspace_id), stat = lstatSync(workspace), canonical = realpathSync(workspace)
     if (!stat.isDirectory() || stat.isSymbolicLink() || createHash('sha256').update(JSON.stringify([canonical, stat.dev, stat.ino])).digest('hex') !== grant.workspace_identity) throw new LocalDataError(409, '工作目录已变化，请重新授权。')
-    const profile = this.store.profile(selection.agentId), config = JSON.parse(profile.harnessConfigJson) as { systemPrompt?: unknown }
-    const history=this.store.nativeTasks.historyLink(selection,registration.nodeId,grant.workspace_id,harness)
-    return { harness, history,...(project?{projectGeneration:project.generation}:{}), workspace: canonical, workspaceRef: grant.workspace_id, readOnly: Boolean(grant.read_only), instructions: typeof config.systemPrompt === 'string' ? config.systemPrompt : `You are ${profile.name}. Complete the user's task in the selected working directory.` }
+    return {grant,project,canonical}
   }
-  private historyReader?:Pick<NativeHistoryReader,'read'>&Partial<Pick<NativeHistoryReader,'inspect'|'discover'|'close'>>
-  private readonly historyAccess=new Map<string,{generation:number;ids:Set<string>}>()
+  nativeLocalContext(selection:NativeRuntimeSelection,registration:Pick<ExecutionNodeRegistration,'nodeId'>,harness:'codex'|'claude-code',draft=false){
+    const {grant,project,canonical}=this.nativeWorkspace(selection,registration,harness,draft)
+    const profile = this.store.profile(selection.agentId), config = JSON.parse(profile.harnessConfigJson) as { systemPrompt?: unknown }
+    const history=draft?undefined:this.store.nativeTasks.historyLink(selection,registration.nodeId,grant.workspace_id,harness)
+    const unattended=draft?undefined:this.unattended.get(JSON.stringify([selection.agentId,selection.sessionId]))
+    if(unattended&&(grant.read_only||unattended.scope!==this.unattendedScope(selection,registration.nodeId,harness,grant.workspace_identity)))
+      throw new LocalDataError(409,'会话授权范围已变化，请切回请求批准后重新确认。')
+    return { harness, history,workspaceIdentity:grant.workspace_identity,...(unattended?{unattended}:{}),...(project?{projectGeneration:project.generation}:{}), workspace: canonical, workspaceRef: grant.workspace_id, readOnly: Boolean(grant.read_only), instructions: typeof config.systemPrompt === 'string' ? config.systemPrompt : `You are ${profile.name}. Complete the user's task in the selected working directory.` }
+  }
+  private async authorizeUnattended(agentId:string,sessionId:string,input:Record<string,unknown>,signal:AbortSignal){
+    const nodeId=this.nativePeer?.nodeId,reader=this.projectReader()
+    if(!nodeId||!this.input.confirmUnattended||!reader.inspect)throw new LocalDataError(503,'请在已连接的电脑上确认。')
+    const {connection_id:connectionId,revision,workspace_grant_id:workspaceGrantId}=input
+    if(typeof connectionId!=='string'||!Number.isSafeInteger(revision)||typeof workspaceGrantId!=='string'||
+      Object.keys(input).some(k=>!['connection_id','revision','workspace_grant_id','mode'].includes(k)))throw new LocalDataError(422,'请先选择工作目录。')
+    const selection={agentId,sessionId,connectionId,bindingRevision:Number(revision),workspaceGrantId}
+    const current=await this.nativeContext(selection,{nodeId},signal)
+    if(current.readOnly)throw new LocalDataError(403,'只读目录不能开启无人值守。')
+    const harness=current.harness,native=await reader.inspect(harness,signal)
+    const sandbox=harness==='claude-code'?'full':'unattendedSandbox' in native?native.unattendedSandbox:undefined
+    if(!sandbox||!native.configurationDigest||!native.credentialGeneration||
+      (sandbox==='workspace'&&'needsWindowsSetup' in native&&native.needsWindowsSetup))throw new LocalDataError(409,'请先检查本机工具及 Windows 沙箱配置。')
+    const scope=this.unattendedScope(selection,nodeId,harness,current.workspaceIdentity)
+    const session=this.store.session(agentId,sessionId)
+    if(!await this.input.confirmUnattended({folder:current.workspace,agent:this.store.profile(agentId).name,session:session.title||sessionId,harness,sandbox}))
+      throw new LocalDataError(403,'未开启无人值守。')
+    signal.throwIfAborted()
+    const prime=harness==='codex'&&sandbox==='workspace'&&process.platform==='win32'&&reader instanceof NativeHistoryReader
+    // The confirmation dialog may have been left open through an upgrade.
+    if(prime){
+      const verified=await reader.inspect(harness,signal)
+      if(!('unattendedSandbox' in verified)||verified.unattendedSandbox!=='workspace'||verified.needsWindowsSetup||
+         verified.executable!==native.executable||verified.binaryDigest!==native.binaryDigest||
+         verified.configurationDigest!==native.configurationDigest||verified.credentialGeneration!==native.credentialGeneration)
+        throw new LocalDataError(409,'本机工具或权限已变化，请重新确认。')
+    }
+    const now=await this.nativeContext(selection,{nodeId},signal)
+    signal.throwIfAborted()
+    if(this.nativePeer?.nodeId!==nodeId||now.readOnly||this.nativePeer.workingAgents().includes(agentId)||
+      scope!==this.unattendedScope(selection,nodeId,now.harness,now.workspaceIdentity))throw new LocalDataError(409,'会话状态已变化，请重新确认。')
+    this.store.setNativePermissionMode(agentId,sessionId,'request')
+    const key=JSON.stringify([agentId,sessionId])
+    this.releaseSandboxPreparation(key)
+    this.unattended.set(key,{scope,sandbox,credentialGeneration:native.credentialGeneration,configurationDigest:native.configurationDigest})
+    this.input.onDiagnostic?.('native.unattended',{harness,sandbox,enabled:true})
+    if(prime)this.prepareSandbox(key,now.workspace,now.workspaceIdentity,native.executable)
+  }
+  private readonly historyAccess=new Map<string,{generation:number;ids:Set<string>;refs?:Map<string,string>}>()
   private projectReader(){
-    return this.historyReader??=this.input.historyReader??new NativeHistoryReader()
+    return this.input.historyReader??this.nativeReader
   }
   private async projectAccess(request:Request){
-    const {connection_id:connection,kind,enabled,...extra}=await body(request)
-    if(typeof connection!=='string'||(kind!=='codex'&&kind!=='claude-code')||typeof enabled!=='boolean'||Object.keys(extra).length)
-      throw new LocalDataError(422,'Invalid project selection.')
-    if(!enabled){this.store.nativeProjects.revoke(connection);return this.json({enabled:false})}
-    const node=this.nativePeer?.nodeId
-    if(!node||!this.store.nativeConsent(connection,kind==='codex'?CODEX_NATIVE_POLICY:CLAUDE_POLICY))throw new LocalDataError(403,'请先连接本机工具。')
-    await this.verifyNativeConnection(connection,kind)
-    if(!await this.input.confirmProjects?.(kind))return this.json({enabled:false,cancelled:true})
-    const native=await this.projectReader().inspect!(kind,request.signal)
-    request.signal.throwIfAborted()
-    if(node!==this.nativePeer?.nodeId)throw new LocalDataError(409,'设备已变化。')
-    this.store.nativeProjects.allow({connection,node,kind,generation:native.credentialGeneration})
-    return this.json({enabled:true})
+    const {connection_id:connection,enabled,...extra}=await body(request)
+    if(typeof connection!=='string'||enabled!==false||Object.keys(extra).length)throw new LocalDataError(422,'Invalid project request.')
+    this.historyAccess.clear()
+    this.store.nativeProjects.revoke(connection)
+    return this.json({enabled:false})
   }
-  private async projectRequest(request:Request,agentId:string){
+  private async projectRequest(request:Request,agentId:string,checkRemote?:()=>void,relayKind?:NativeToolKind){
     const {connection_id:connection,revision,action,project_id:projectId,...extra}=await body(request)
     if(typeof connection!=='string'||typeof revision!=='number'||!Number.isSafeInteger(revision)||Object.keys(extra).length||
       (action!=='list'&&action!=='select'&&action!=='restore')||
       (action==='list'?projectId!==undefined:typeof projectId!=='string'||!nativeHistoryId.test(projectId)))
       throw new LocalDataError(422,'Invalid project request.')
-    const projects=this.store.nativeProjects,scope=projects.scope(connection)
-    if(!scope&&action==='list')return this.json({enabled:false,projects:[]})
+    const projects=this.store.nativeProjects
     const peer=this.nativePeer
-    if(!scope||!peer?.nodeId||scope.node!==peer.nodeId||!this.store.isSharedAgent(agentId)||
-      !this.store.nativeConsent(connection,scope.kind==='codex'?CODEX_NATIVE_POLICY:CLAUDE_POLICY))
+    if(!Object.values(this.tools).some(t=>this.store.nativeConsent(connection,t.policy))){
+      if(action==='list')return this.json({enabled:false,projects:[]})
       throw new LocalDataError(403,'请检查本机工具连接。')
-    const signal=AbortSignal.any([request.signal,this.nativeSetup.signal,AbortSignal.timeout(90000)])
-    const kind=await this.nativeBinding({agentId,connectionId:connection,bindingRevision:revision},{nodeId:peer.nodeId},signal)
-    if(kind!==scope.kind)throw new LocalDataError(409,'运行方式已变化。')
+    }
+    if(!peer?.nodeId||!this.store.isSharedAgent(agentId))throw new LocalDataError(503,'电脑尚未连接。')
+    const node=peer.nodeId
+    const signal=AbortSignal.any([request.signal,this.toolLifetime.signal,AbortSignal.timeout(90000)])
+    // The authenticated relay already checked this exact agent, revision, node
+    // and tool. Only list reads can use it. Selection/restore check again.
+    const kind=action==='list'&&checkRemote&&relayKind?relayKind:
+      await this.nativeBinding({agentId,connectionId:connection,bindingRevision:revision},{nodeId:node},signal)
+    if(!this.store.nativeConsent(connection,this.tools[kind].policy))throw new LocalDataError(403,'请检查本机工具连接。')
     const reader=this.projectReader()
+    let result:Awaited<ReturnType<NativeHistoryReader['discover']>>|undefined
+    if(action==='list'){
+      result=await retryNativeRead(signal,()=>{
+        checkRemote?.()
+        return reader.discover!(kind,signal)
+      },error=>!(error instanceof LocalDataError||error instanceof NativeToolError))
+    }
+    signal.throwIfAborted()
+    checkRemote?.()
+    if(this.nativePeer?.nodeId!==node)throw new LocalDataError(409,'设备已变化。')
+    const prior=projects.scope(connection)
+    // A connection grants discovery. A new account cannot use the previous account's grants.
+    if(result&&(!prior||prior.generation!==result.credentialGeneration||prior.node!==node||prior.kind!==kind)){
+      this.historyAccess.clear()
+      projects.allow({connection,node,kind,generation:result.credentialGeneration})
+    }
+    const scope=projects.scope(connection)
+    if(!scope||scope.node!==node||scope.kind!==kind)throw new LocalDataError(409,'项目列表已变化，请刷新。')
     const validate=(path:string)=>{
       const root=this.validateExternalRoot(path)
       if(this.store.nativeProjects.restricted(root))throw new LocalDataError(403,'请使用已授权的只读目录。')
@@ -238,11 +358,11 @@ export class DesktopPrivateData {
     }
     const check=(generation:number)=>{
       signal.throwIfAborted()
+      checkRemote?.()
       projects.assert(scope)
-      if(generation!==scope.generation||this.nativePeer?.nodeId!==scope.node)throw new LocalDataError(409,'工具账号或设备已变化，请重新开启项目访问。')
+      if(generation!==scope.generation||this.nativePeer?.nodeId!==scope.node)throw new LocalDataError(409,'工具账号或设备已变化，请重新选择执行环境。')
     }
-    if(action==='list'){
-      const result=await reader.discover!(kind,signal)
+    if(result){
       check(result.credentialGeneration)
       let runtimeOverlap=false
       const list=projects.catalog(scope,result.rows,path=>{
@@ -264,94 +384,231 @@ export class DesktopPrivateData {
     check(scope.generation)
     if(validate(item.path)!==item.path)throw new LocalDataError(409,'项目目录已变化。')
     projects.save(agentId,grant,item)
-    return this.json({id:grant,agent_id:agentId,device_id:scope.node,device_name:hostname(),
+    const fileWorkspaceId=this.store.workspaceIdForPath(item.path)
+    return this.json({id:grant,agent_id:agentId,device_id:scope.node,device_name:hostname(),fileWorkspaceId,
       workspace_id:projectRef(connection,item.id),workspace_name:basename(item.path),location:item.path,
       read_only:false,project_memory:false,file_access:false,native_dsh:false,online:true,usable:true})
   }
-  private async historyRequest(request:Request,agentId:string,sessionId:string){
+  private async projectFiles(request:Request,agentId:string,sessionId:string){
+    const {connectionId,bindingRevision,workspaceGrantId,operation,path,...extra}=await body(request)
+    if(typeof connectionId!=='string'||typeof workspaceGrantId!=='string'||typeof bindingRevision!=='number'||
+       !Number.isSafeInteger(bindingRevision)||Object.keys(extra).length)throw new LocalDataError(422,'文件请求无效。')
+    const nodeId=this.nativePeer?.nodeId
+    if(!nodeId)throw new LocalDataError(503,'电脑尚未连接。')
+    const selection={agentId,sessionId,connectionId,bindingRevision,workspaceGrantId}
+    const signal=AbortSignal.any([request.signal,this.toolLifetime.signal])
+    const kind=await this.nativeBinding(selection,{nodeId},signal)
+    if(this.nativePeer?.nodeId!==nodeId)throw new LocalDataError(409,'执行设备已变化。')
+    return this.json(this.browseProject(selection,nodeId,kind,operation,path,false))
+  }
+  // Both transports supply a verified binding. Only the desktop resolves the
+  // agent's saved project grant to a directory, never a path from the client.
+  private browseProject(selection:NativeRuntimeSelection,nodeId:string,kind:NativeToolKind,operation:unknown,path:unknown,remote:boolean){
+    if((operation!=='directory'&&operation!=='read'&&operation!=='download')||
+       !validProjectFilePath(path)||(operation!=='directory'&&!path))throw new LocalDataError(422,'文件请求无效。')
+    const {agentId,sessionId,connectionId}=selection
+    const draft=sessionId===NATIVE_DRAFT_SESSION_ID
+    const {grant,canonical}=this.nativeWorkspace(selection,{nodeId},kind,draft,true)
+    const previous=draft?undefined:this.store.nativeTasks.folderHistory(agentId,sessionId)[0]
+    if(previous&&(previous.connectionId!==connectionId||previous.nodeId!==nodeId||
+      previous.workspaceRef!==grant.workspace_id&&this.store.nativeProjects.fileProject(agentId,previous)?.id!==selection.workspaceGrantId))
+      throw new LocalDataError(409,'会话的工作目录已变化，请重新选择。')
+    try { return this.files.browseProject(canonical,operation,path,remote) }
+    catch(error){
+      if((error as NodeJS.ErrnoException).code==='ENOENT')throw new LocalDataError(404,'本机文件不存在。')
+      throw error
+    }
+  }
+  private async historyRequest(request:Request,agentId:string,sessionId:string,checkRemote?:()=>void,relayKind?:NativeToolKind){
     const data=await body(request)
     const {action,id,connection_id:connectionId,workspace_grant_id:workspaceGrantId,revision:bindingRevision}=data
-    const linked=action==='current'||action==='show'||action==='link'||action==='handoff'
+    const linked=action==='writer'||action==='current'||action==='show'||action==='link'||action==='handoff'||action==='reconnect'
     const nodeId=this.nativePeer?.nodeId
-    if(!nodeId||!this.input.confirmHistory||typeof connectionId!=='string'||typeof workspaceGrantId!=='string'||
+    if(!nodeId||typeof connectionId!=='string'||typeof workspaceGrantId!=='string'||
        typeof bindingRevision!=='number'||!Number.isSafeInteger(bindingRevision)||typeof action!=='string'||
-       !['list','preview','resume','fork','current','show','link','handoff'].includes(action)||
-       (linked||action==='list'?id!==undefined:typeof id!=='string'||!nativeHistoryId.test(id))||
+       !['list','preview','resume','fork','current','show','link','handoff','reconnect','writer','branch'].includes(action)||
+       (linked||action==='list'?id!==undefined:typeof id!=='string'||(action==='branch'?!/^[a-zA-Z0-9_:-][a-zA-Z0-9_.:-]{0,159}$/.test(id):!nativeHistoryId.test(id)))||
        Object.keys(data).some(k=>!['action','id','connection_id','workspace_grant_id','revision'].includes(k)))
       throw new LocalDataError(422,'Invalid local history selection.')
     const selection={agentId,sessionId,connectionId,workspaceGrantId,bindingRevision}
-    const signal=AbortSignal.any([request.signal,this.nativeSetup.signal,AbortSignal.timeout(90000)])
-    if(!this.store.hasSession(agentId,sessionId))throw new LocalDataError(404,'Local chat unavailable.')
-    const context=await this.nativeContext(selection,{nodeId},signal)
+    const signal=AbortSignal.any([request.signal,this.toolLifetime.signal,AbortSignal.timeout(90000)])
+    const draft=sessionId===NATIVE_DRAFT_SESSION_ID&&(action==='list'||action==='preview')
+    if(!draft&&!this.store.hasSession(agentId,sessionId))throw new LocalDataError(404,'Local chat unavailable.')
+    // Like projectFiles, the writer status is a read on a Hub-verified relay.
+    // Local calls, branches and transcript operations keep the full preflight.
+    const context=action==='writer'&&checkRemote&&relayKind==='codex'?this.nativeLocalContext(selection,{nodeId},relayKind)
+      :draft?this.nativeLocalContext(selection,{nodeId},await this.nativeBinding(selection,{nodeId},signal),true)
+      :await this.nativeContext(selection,{nodeId},signal)
     const {workspace,workspaceRef,harness,history}=context
+    if(action==='writer'||action==='branch'){
+      const peer=this.nativePeer
+      if(!peer||harness!=='codex')throw new LocalDataError(409,'运行方式已变化。')
+      // The source is a SynBeat chat, never a CLI ID supplied by the client.
+      const source={...selection,sessionId:action==='writer'?sessionId:String(id)}
+      const conflict=()=>new LocalDataError(409,'会话或授权已变化，请重新打开会话。')
+      const original=this.store.nativeTasks.folderForSession(agentId,source.sessionId)
+      if(!original||original.connectionId!==connectionId||original.nodeId!==nodeId||original.workspaceRef!==workspaceRef)
+        throw conflict()
+      const reader=this.projectReader()
+      const verified=await reader.inspect!('codex',signal)
+      // Phone chats created inside SynBeat do not fetch a CLI transcript. Report
+      // the legacy status on the existing read-only writer check, never the ID.
+      if(checkRemote&&action==='writer'&&!history){
+        checkRemote()
+        signal.throwIfAborted()
+        if(peer!==this.nativePeer||peer.nodeId!==nodeId)throw conflict()
+        const candidate=peer.reconnectCandidate(source,verified,this.store.nativeAccounts.knownGenerations())
+        if(candidate&&nativeHistoryId.test(candidate.id))return this.json({writerLocked:false,canFork:false,needsReconnect:true})
+      }
+      const resolve=()=>{
+        checkRemote?.()
+        signal.throwIfAborted()
+        if(peer!==this.nativePeer||peer.nodeId!==nodeId)throw conflict()
+        const current=this.nativeLocalContext(source,{nodeId},'codex')
+        if(current.workspaceIdentity!==context.workspaceIdentity||current.workspaceRef!==workspaceRef||
+          current.projectGeneration!==undefined&&current.projectGeneration!==verified.credentialGeneration||
+          current.history&&current.history.credentialGeneration!==verified.credentialGeneration)throw conflict()
+        const saved=peer.transcriptId(source,'codex',verified)
+        const link=current.history
+        if(link?.activeId&&saved!==link.activeId||saved&&link?.mode==='resume'&&saved!==link.id)throw conflict()
+        return saved??(link?.mode==='resume'&&!link.activeId?link.id:undefined)
+      }
+      const thread=resolve()
+      if(action==='writer'){
+        if(!thread||peer.holdsCodexWriter(thread))return this.json({writerLocked:false,canFork:false})
+        const writerLocked=await reader.writerBusy?.(thread,signal)??null
+        return this.json({writerLocked,canFork:writerLocked===true&&!this.nativeHeld(agentId,workspaceRef,sessionId,source.sessionId)})
+      }
+      if(!thread||source.sessionId===sessionId||!nativeHistoryId.test(thread)||this.nativeHeld(agentId,workspaceRef,sessionId,source.sessionId))throw conflict()
+      // Ask only for thread metadata. Forking is explicit and never writes to the source.
+      const result=await reader.read('codex',workspace,signal,thread,{preview:false,checkActivity:true})
+      const item=result.snapshot.items[0]
+      if(item?.id!==thread||result.credentialGeneration!==verified.credentialGeneration||
+        item.busy!==false&&!item.writerLocked||resolve()!==thread||this.nativeHeld(agentId,workspaceRef,sessionId,source.sessionId)||
+        this.nativeLocalContext(selection,{nodeId},'codex').history||this.store.messages(agentId,sessionId).length||
+        this.store.nativeTasks.firstSubmission(agentId,sessionId))throw conflict()
+      this.store.nativeTasks.linkHistory(selection,nodeId,workspaceRef,'codex',{id:thread,mode:'fork',
+        credentialGeneration:verified.credentialGeneration,linkedAt:Date.now()})
+      return this.json({linked:true})
+    }
     if(action==='handoff'){
       const peer=this.nativePeer
-      if(!peer||this.store.nativeTasks.blocks(agentId,workspaceRef))
+      if(!peer||this.nativeHeld(agentId,workspaceRef,sessionId))
         throw new LocalDataError(409,'请先结束当前任务或核对待确认的结果。')
       const saved=await peer.handoff(selection,harness,signal)
       signal.throwIfAborted()
       if(saved&&'blocked' in saved)throw new LocalDataError(409,'无法确认本机工作进程已退出，暂时无法交还会话。请确认进程已退出，再重启 SynBeat。')
       const current=this.nativeLocalContext(selection,{nodeId},harness)
       if(!saved||!nativeHistoryId.test(saved.id)||peer!==this.nativePeer||peer.nodeId!==nodeId||
-         current.workspace!==workspace||current.workspaceRef!==workspaceRef||this.store.nativeTasks.blocks(agentId,workspaceRef))
+         current.workspace!==workspace||current.workspaceRef!==workspaceRef||this.nativeHeld(agentId,workspaceRef,sessionId))
         throw new LocalDataError(409,'当前会话暂无可用的接续命令。')
       return this.json({items:[],handoff:{id:saved.id,harness,...(saved.legacy?{legacy:true}:{})}})
     }
     if(action==='link')return this.json({items:[],link:history?{id:history.id,mode:history.mode,activeId:history.activeId}:undefined})
-    const accessKey=JSON.stringify([nodeId,agentId,connectionId,bindingRevision,workspaceGrantId,workspace,harness])
+    const accessKey=JSON.stringify([nodeId,agentId,connectionId,bindingRevision,workspaceGrantId,workspace,harness,!!checkRemote])
     const access=this.historyAccess.get(accessKey)
     const project=this.store.nativeProjects.grant(agentId,workspaceGrantId)
     // A linked chat may reopen its own source only. Never prompt on an automatic refresh.
-    const selected=linked?(history?.activeId??history?.id):typeof id==='string'?id:undefined
-    if(linked&&(!history||!selected||!nativeHistoryId.test(selected)))throw new LocalDataError(409,'No linked history.')
-    if(action==='current'&&!access&&!project)return this.json({items:[],needsConsent:true})
-    if(action==='list'||linked){
-      if(!project&&!access&&!await this.input.confirmHistory(harness,workspace))return this.json({items:[],cancelled:true})
-    }else if(!selected||!access?.ids.has(selected))throw new LocalDataError(403,'Choose a conversation from this folder first.')
-    this.store.assertOpen();signal.throwIfAborted()
-    const reader=this.historyReader??=this.input.historyReader??new NativeHistoryReader()
-    const {snapshot,credentialGeneration}=await reader.read(harness,workspace,signal,selected,{preview:linked||action==='preview',checkActivity:!linked})
-    const current=this.nativeLocalContext(selection,{nodeId},harness)
-    if(this.nativePeer?.nodeId!==nodeId||current.workspace!==workspace||current.workspaceRef!==workspaceRef||
-       (project&&project.generation!==credentialGeneration)||(access&&access.generation!==credentialGeneration)||(history&&history.credentialGeneration!==credentialGeneration)){
-      this.historyAccess.delete(accessKey)
-      throw new LocalDataError(409,'账号或工作目录已变化，请重新选择执行环境。')
+    let selected=linked?(history?.activeId??history?.id):typeof id==='string'?id:undefined
+    if(checkRemote&&!linked&&selected)selected=access?.refs?.get(selected)
+    if(linked&&!history&&!this.store.nativeTasks.firstSubmission(agentId,sessionId))throw new LocalDataError(409,'No linked history.')
+    const reader=this.projectReader()
+    if(!linked&&action!=='list'&&(!selected||!access?.ids.has(selected)))throw new LocalDataError(403,'Choose a conversation from this folder first.')
+    const verified=await reader.inspect!(harness,signal)
+    const generation=verified.credentialGeneration
+    if(project&&project.generation!==generation)throw new LocalDataError(409,'工具账号已变化，请重新选择执行环境。')
+    if(linked&&harness==='codex'){
+      // Never accept a replacement thread ID from the renderer. The journal
+      // looks up the exact chat and folder under the signed-in SynBeat owner.
+      const peer=this.nativePeer
+      const candidate=()=>peer?.reconnectCandidate(selection,verified,this.store.nativeAccounts.knownGenerations())
+      const original=candidate()
+      if(original&&nativeHistoryId.test(original.id)){
+        const prompt={items:[],needsReconnect:true}
+        if(action!=='reconnect')return this.json(prompt)
+        const conflict=()=>new LocalDataError(409,'会话或授权已变化，请重新打开会话。')
+        if(!peer||this.nativeHeld(agentId,workspaceRef,sessionId))throw conflict()
+        if(!await this.input.confirmReconnect?.(workspace))return this.json(prompt)
+        signal.throwIfAborted()
+        const {snapshot,credentialGeneration}=await reader.read(harness,workspace,signal,original.id,{preview:true,checkActivity:true})
+        if(credentialGeneration!==generation||snapshot.items[0]?.id!==original.id)throw conflict()
+        if(snapshot.items[0].busy!==false)throw new LocalDataError(409,'请先在 Codex 中切换到其他会话或退出 Codex，再重新关联。')
+        const [now,check]=await Promise.all([this.nativeContext(selection,{nodeId},signal),reader.inspect!(harness,signal)])
+        signal.throwIfAborted()
+        if(check.credentialGeneration!==generation||this.nativePeer!==peer||peer.nodeId!==nodeId||
+          now.harness!==harness||now.workspaceIdentity!==context.workspaceIdentity||now.workspaceRef!==workspaceRef||
+          now.projectGeneration!==context.projectGeneration||now.readOnly!==context.readOnly||
+          JSON.stringify(now.history)!==JSON.stringify(history)||this.nativeHeld(agentId,workspaceRef,sessionId))throw conflict()
+        const current=candidate()
+        if(!current||current.id!==original.id||current.previous!==original.previous||!current.commit())throw conflict()
+        if(history)this.store.nativeTasks.reconnectHistory(selection,history,generation)
+        return this.json({items:[],messages:this.store.nativeTasks.externalMessages(agentId,sessionId,snapshot.messages??[])})
+      }
     }
-    const link=history?{id:history.id,mode:history.mode,activeId:history.activeId}:undefined
+    if(action==='reconnect')throw new LocalDataError(409,'会话或授权已变化，请重新打开会话。')
+    if(linked&&!history){
+      // A chat created here has no import link. Only the journal may identify its
+      // transcript. Looking it up must not take the writer lock or retire a worker.
+      selected=this.nativePeer?.transcriptId(selection,harness,verified)
+      if(!selected)return this.json({items:[],messages:[]})
+    }
+    if(linked&&(!selected||!nativeHistoryId.test(selected)))throw new LocalDataError(409,'No linked history.')
+    if(linked&&history&&history.credentialGeneration!==generation)throw new LocalDataError(409,'本机工具账号已变化。请切回原账号，或新建聊天后重新选择本机会话。')
+    if(access&&access.generation!==generation){
+      this.historyAccess.delete(accessKey)
+      if(action!=='list'&&!linked)throw new LocalDataError(409,'本机工具账号已变化。请切回原账号，或新建聊天后重新选择本机会话。')
+    }
+    // The connection covers history in this validated folder. Selection still requires a fresh list.
+    this.store.assertOpen();signal.throwIfAborted()
+    const {snapshot,credentialGeneration}=await reader.read(harness,workspace,signal,selected,{preview:linked||action==='preview',checkActivity:!linked,verified})
+    const current=this.nativeLocalContext(selection,{nodeId},harness,draft)
+    if(this.nativePeer?.nodeId!==nodeId||current.workspace!==workspace||current.workspaceRef!==workspaceRef||current.workspaceIdentity!==context.workspaceIdentity){
+      this.historyAccess.delete(accessKey)
+      throw new LocalDataError(409,'工作目录或设备已变化，请重新选择执行环境。')
+    }
+    if(generation!==credentialGeneration||current.projectGeneration!==context.projectGeneration){
+      this.historyAccess.delete(accessKey)
+      throw new LocalDataError(409,'本机工具账号已变化。请切回原账号，或新建聊天后重新选择本机会话。')
+    }
+    checkRemote?.()
+    const link=history&&history.credentialGeneration===generation?{id:history.id,mode:history.mode,activeId:history.activeId}:undefined
     if(action==='list'){
       if(this.historyAccess.size>=48)this.historyAccess.delete(this.historyAccess.keys().next().value!)
       // SynBeat-created threads (including forks) already have their own chat row.
       const known=this.nativePeer.knownSessionIds(snapshot.items.map(item=>item.id))
       const imported=this.store.nativeTasks.importedOriginals(harness,[...known])
       const items=snapshot.items.filter(item=>!known.has(item.id)||imported.has(item.id))
-      this.historyAccess.set(accessKey,{generation:credentialGeneration,ids:new Set(items.map(item=>item.id))})
+      // An opaque reference only works for this connection, binding, folder and verified account.
+      const refs=checkRemote?new Map<string,string>():undefined
+      if(refs){
+        const existing=new Map(access?.generation===generation&&access.refs?[...access.refs].map(([ref,cli])=>[cli,ref] as const):[])
+        for(const item of items)refs.set(existing.get(item.id)??randomUUID(),item.id)
+      }
+      this.historyAccess.set(accessKey,{generation:credentialGeneration,ids:new Set(items.map(item=>item.id)),refs})
       const emptyReason=!items.length&&snapshot.items.length?'already-listed':snapshot.emptyReason
+      if(refs){
+        const aliases=new Map([...refs].map(([token,cli])=>[cli,token]))
+        return this.json({items:items.map(item=>({...item,id:aliases.get(item.id)})),emptyReason,
+          link:link?{mode:link.mode,id:aliases.get(link.activeId??link.id)}:undefined})
+      }
       return this.json({items,link,...(emptyReason?{emptyReason}:{})})
     }
     if(!selected||snapshot.items[0]?.id!==selected)throw new LocalDataError(409,'所选会话已移动或不存在，请刷新本机会话列表。')
     if(linked){
-      if(!access){
-        if(this.historyAccess.size>=48)this.historyAccess.delete(this.historyAccess.keys().next().value!)
-        this.historyAccess.set(accessKey,{generation:credentialGeneration,ids:new Set()})
-      }
-      // After handoff SynBeat already has its own user/assistant rows with real tool state.
-      // Keep only the original prefix. Older CLI versions may omit turn timestamps.
-      const first=this.store.nativeTasks.firstSubmission(agentId,sessionId)
-      const prefix=snapshot.messages??[]
-      const boundary=first?prefix.findIndex(m=>m.role==='user'&&m.text===first.message&&(!m.at||m.at>=first.at-1000)):-1
-      const until=history?.linkedAt??first?.at
-      const messages=prefix.slice(0,boundary<0?undefined:boundary).filter(m=>!until||!m.at||m.at<=until)
-      return this.json({items:[],messages,link})
+      if(history?.mode==='resume')this.store.nativeTasks.refreshHistoryTitle(agentId,sessionId,selected,snapshot.items[0].title)
+      const messages=this.store.nativeTasks.externalMessages(agentId,sessionId,snapshot.messages??[])
+      return this.json({items:[],messages,link:checkRemote?undefined:link})
     }
-    if(action==='preview')return this.json({...snapshot,link})
+    if(action==='preview')return this.json(checkRemote?{items:[{...snapshot.items[0],id}],messages:snapshot.messages,link:link?{mode:link.mode}:undefined}:{...snapshot,link})
     if(action!=='fork'&&action!=='resume')throw new LocalDataError(422,'Invalid history action.')
     if(snapshot.items[0].busy==null)throw new LocalDataError(409,'暂时无法确认会话是否仍在使用，请重新检查。')
-    if(snapshot.items[0].busy)throw new LocalDataError(409,harness==='claude-code'?'此会话仍在 Claude Code 中打开，请关闭原会话后重试。':'此会话正在原工具中运行，请等待本轮结束后重试。')
-    if(this.store.nativeTasks.blocks(agentId,workspaceRef))throw new LocalDataError(409,'此智能体或目录有运行中或待核对的任务，请先处理该任务。')
+    if(snapshot.items[0].busy&&!(action==='fork'&&harness==='codex'&&snapshot.items[0].writerLocked))
+      throw new LocalDataError(409,harness==='claude-code'?'此会话仍在 Claude Code 中打开，请关闭原会话后重试。':'此会话仍在 Codex 中打开，请关闭原会话后重试。')
+    if(this.nativeHeld(agentId,workspaceRef,sessionId))throw new LocalDataError(409,'此智能体或目录有运行中的任务，或本会话有结果待核对的任务，请先处理该任务。')
     if(current.history||this.store.messages(agentId,sessionId).length||this.store.nativeTasks.firstSubmission(agentId,sessionId))
       throw new LocalDataError(409,'当前聊天已有内容，请新建会话后再接入。')
-    this.store.nativeTasks.linkHistory(selection,nodeId,workspaceRef,harness,{id:selected,mode:action,credentialGeneration,linkedAt:Date.now()})
-    return this.json({items:snapshot.items,link:{id:selected,mode:action}})
+    this.store.nativeTasks.linkHistory(selection,nodeId,workspaceRef,harness,{id:selected,mode:action,credentialGeneration,linkedAt:Date.now()},snapshot.items[0].title)
+    return this.json({items:checkRemote?[]:snapshot.items,link:{id:checkRemote?id:selected,mode:action}})
   }
   private environment(agent:string,sid:string):LocalExecutionEnvironment {
     this.store.session(agent,sid)
@@ -366,7 +623,55 @@ export class DesktopPrivateData {
     const custom = this.store.workspaces().map(item => ({ workspace_id: item.id, path: item.id, name: item.name, is_dir: true, size: 0, mtime: 0, protected: true, storage: 'local', space_kind: 'project' }))
     return { entries: [...this.files.list('personal'), ...local, ...custom, ...(this.input.localGroups?.() || [])] }
   }
-  async handle(request: Request): Promise<Response | undefined> {
+  private async remoteChat(cmd:import('@synbeat/types').NativeRemoteCommand,signal:AbortSignal){
+    const {agentId,sessionId,connectionId,harness}=cmd
+    const nodeId=this.nativePeer?.nodeId
+    if(!nodeId)return {status:503,body:{detail:'电脑尚未连接。'}}
+    const check=()=>{
+      signal.throwIfAborted()
+      this.store.assertOpen()
+      if(this.nativePeer?.nodeId!==nodeId||!this.store.nativeConsent(connectionId,this.tools[harness].policy)||
+        !this.store.remoteNativeAccess(connectionId))throw new LocalDataError(403,'此连接的远程私聊已关闭，请在电脑的连接器中开启。')
+    }
+    try{
+      check()
+      const draft=sessionId===NATIVE_DRAFT_SESSION_ID&&(cmd.action.kind==='folders'||cmd.action.kind==='projects'||cmd.action.kind==='projectFiles'||
+        cmd.action.kind==='history'&&['list','preview'].includes(cmd.action.operation))
+      if(!this.store.isSharedAgent(agentId)||!draft&&!this.store.hasSession(agentId,sessionId)){
+        await this.agent(agentId)
+        if(!draft)await this.shared?.list(agentId,true)
+      }
+      if(!draft&&!this.store.hasSession(agentId,sessionId)||!this.store.isSharedAgent(agentId))throw new LocalDataError(404,'未找到当前私聊。')
+      check()
+      const roster=async()=>{
+        const rows:import('@synbeat/types').AgentDeviceWorkspaceGrant[]=[]
+        let after:string|undefined
+        do{
+          const response=await this.input.readHub('/api/hub/runtime/devices'+(after?'?after='+encodeURIComponent(after):''),signal)
+          if(!response.ok)throw new LocalDataError(503,'未能核对目录授权。')
+          const page=await response.json() as import('@synbeat/types').ExecutionDeviceList
+          rows.push(...page.grants)
+          if(after&&after===page.next_cursor)throw new LocalDataError(409,'请刷新授权目录。')
+          after=page.next_cursor??undefined
+        }while(after&&!signal.aborted)
+        return rows
+      }
+      // The relay checks this exact binding before delivery and again before
+      // returning the reply. No extra Hub lookup or directory scan per file.
+      const timing:import('@synbeat/types').NativeRemoteTimings|undefined=cmd.measure?{}:undefined
+      const reply=await runNativeRemote({store:this.store,nodeId,check,roster,dispatch:req=>this.handle(req,check,{harness,timing}),
+        view:async id=>(await this.nativePeer?.views(agentId,sessionId,id))?.[0],
+        projectReady:(id,grant)=>this.nativePeer?.projectReady(agentId,connectionId,cmd.bindingRevision,id,grant)===true,
+        readProject:(workspaceGrantId,operation,path)=>this.browseProject(
+          {agentId,sessionId,connectionId,bindingRevision:cmd.bindingRevision,workspaceGrantId},nodeId,harness,operation,path,true)
+      },cmd,signal)
+      return timing?{...reply,timings:timing}:reply
+    }catch(error){
+      if(error instanceof LocalDataError)return {status:error.status,body:{detail:error.message}}
+      return {status:503,body:{detail:'电脑未能完成此操作。'}}
+    }
+  }
+  async handle(request: Request,checkRemote?:()=>void,relay?:{harness:import('@synbeat/types').NativeToolKind;timing?:import('@synbeat/types').NativeRemoteTimings}): Promise<Response | undefined> {
     const url = new URL(request.url)
     const fileRoute = /^\/api\/workspace\/workspaces\/([^/]+)\/files(?:\/(directory|tree|read|download|new|content))?$/.exec(url.pathname)
     const workspaceId = fileRoute ? decodeURIComponent(fileRoute[1]) : ''
@@ -378,23 +683,55 @@ export class DesktopPrivateData {
       const nativePermission=/^\/api\/desktop\/private\/agents\/([^/]+)\/sessions\/([^/]+)\/native-permission$/.exec(url.pathname)
       if(nativePermission){
         const agent=decodeURIComponent(nativePermission[1]),sid=decodeURIComponent(nativePermission[2])
-        if(request.method==='GET')return this.json({mode:this.store.nativePermissionMode(agent,sid)})
+        if(request.method==='GET')return this.json({mode:this.nativeMode(agent,sid)})
         if(request.method==='PUT'){
           const input=await body(request)
+          const key=JSON.stringify([agent,sid])
+          if(input.mode==='auto'&&(checkRemote||relay))throw new LocalDataError(403,'只能在本机开启无人值守。')
+          if((input.mode==='auto'||this.unattended.has(key))&&this.nativePeer?.workingAgents().includes(agent))
+            throw new LocalDataError(409,'请先停止任务或等任务完成。')
+          if(input.mode==='auto'){
+            await this.authorizeUnattended(agent,sid,input,request.signal)
+            this.nativeChanged?.(agent,sid)
+            return this.json({mode:'auto'})
+          }
           if(Object.keys(input).some(key=>key!=='mode'))throw new LocalDataError(422,'权限模式无效。')
-          return this.json({mode:this.store.setNativePermissionMode(agent,sid,input.mode)})
+          checkRemote?.()
+          const mode=this.store.setNativePermissionMode(agent,sid,input.mode)
+          this.releaseSandboxPreparation(key)
+          if(this.unattended.delete(key))this.input.onDiagnostic?.('native.unattended',{enabled:false})
+          this.nativeChanged?.(agent,sid)
+          return this.json({mode})
         }
       }
       if(request.method==='GET'&&url.pathname==='/api/desktop/private/native-working'){
         return this.json({agents:this.nativePeer?.workingAgents()??[]})
       }
+      if(request.method==='POST'&&url.pathname==='/api/desktop/private/native-runtimes/remote'){
+        const {connection_id:id,enabled}=await body(request)
+        if(typeof id!=='string'||typeof enabled!=='boolean'||!this.store.nativeConsents().some(c=>c.connection_id===id))
+          throw new LocalDataError(403,'请先连接本机工具。')
+        if(!enabled)this.historyAccess.clear()
+        return this.json({enabled:this.store.remoteNativeAccess(id,enabled)})
+      }
       if(request.method==='POST'&&url.pathname==='/api/desktop/private/native-runtimes/projects')return await this.projectAccess(request)
       const projects=/^\/api\/desktop\/private\/agents\/([^/]+)\/native-projects$/.exec(url.pathname)
-      if(projects&&request.method==='POST')return await this.projectRequest(request,decodeURIComponent(projects[1]))
+      if(projects&&request.method==='POST')return await this.projectRequest(request,decodeURIComponent(projects[1]),checkRemote,relay?.harness)
+      const projectFiles=/^\/api\/desktop\/private\/agents\/([^/]+)\/sessions\/([^/]+)\/native-files$/.exec(url.pathname)
+      if(projectFiles&&request.method==='POST')return await this.projectFiles(request,decodeURIComponent(projectFiles[1]),decodeURIComponent(projectFiles[2]))
       const cliHistory=/^\/api\/desktop\/private\/agents\/([^/]+)\/sessions\/([^/]+)\/native-history$/.exec(url.pathname)
-      if(cliHistory&&request.method==='POST')return await this.historyRequest(request,decodeURIComponent(cliHistory[1]),decodeURIComponent(cliHistory[2]))
+      if(cliHistory&&request.method==='POST')return await this.historyRequest(request,decodeURIComponent(cliHistory[1]),decodeURIComponent(cliHistory[2]),checkRemote,relay?.harness)
       const folderHistory=/^\/api\/desktop\/private\/agents\/([^/]+)\/native-folder-history$/.exec(url.pathname)
-      if(folderHistory&&request.method==='GET')return this.json({items:this.store.nativeTasks.folderHistory(decodeURIComponent(folderHistory[1]))})
+      if(folderHistory&&request.method==='GET'){
+        const agentId=decodeURIComponent(folderHistory[1]),session=url.searchParams.get('session_id')
+        if(session===null)return this.json({items:this.store.nativeTasks.titledFolderHistory(agentId)})
+        const items=this.store.nativeTasks.folderHistory(agentId,session)
+        const previous=items[0]
+        const scope=previous&&this.store.nativeProjects.scope(previous.connectionId)
+        const currentFileProject=scope&&scope.node===this.nativePeer?.nodeId&&this.store.nativeConsent(scope.connection,this.tools[scope.kind].policy)
+          ?this.store.nativeProjects.fileProject(agentId,previous):undefined
+        return this.json({items,currentFileProject})
+      }
       const nativeTasks = /^\/api\/desktop\/private\/agents\/([^/]+)\/sessions\/([^/]+)\/native-tasks(?:\/([^/]+)\/(cancel|review|approvals\/([^/]+)))?$/.exec(url.pathname)
       if (nativeTasks) {
         const agentId = decodeURIComponent(nativeTasks[1]), sessionId = decodeURIComponent(nativeTasks[2])
@@ -421,12 +758,20 @@ export class DesktopPrivateData {
           }))
           const items = this.nativePeer ? await this.nativePeer.views(agentId, sessionId) : this.store.nativeTasks.views(agentId, sessionId)
           this.store.assertOpen()
-          return this.json({ items })
+          return this.json({items,permissionMode:this.store.hasSession(agentId,sessionId)?this.nativeMode(agentId,sessionId):undefined})
         }
         if (request.method === 'POST' && !nativeTasks[3] && url.searchParams.get('warm')==='1') {
           const input=await body(request)
           if(typeof input.connection_id!=='string'||typeof input.workspace_grant_id!=='string'||!Number.isSafeInteger(input.revision))throw new LocalDataError(422,'Invalid selection')
-          await this.nativePeer?.warm({agentId,sessionId,connectionId:input.connection_id,bindingRevision:Number(input.revision),workspaceGrantId:input.workspace_grant_id},input.publish===true)
+          const selection={agentId,sessionId,connectionId:input.connection_id,bindingRevision:Number(input.revision),workspaceGrantId:input.workspace_grant_id}
+          // Each registration gets a new epoch. A saved project is only known to
+          // the Hub for this epoch after selection/restore. Typing may warm the
+          // local CLI, but must neither restore consent nor publish a stale grant.
+          const project=this.store.nativeProjects.grant(agentId,selection.workspaceGrantId)
+          const ready=project
+            ? this.nativePeer?.projectReady(agentId,selection.connectionId,selection.bindingRevision,project.id,selection.workspaceGrantId)
+            : !this.folderResume.pending
+          await this.nativePeer?.warm(selection,input.publish===true&&ready===true,relay?.harness)
           return this.json({ok:true})
         }
         if (request.method === 'POST' && !nativeTasks[3]) {
@@ -442,7 +787,10 @@ export class DesktopPrivateData {
           if (!grant || !this.store.isSharedAgent(agentId) || grant.node_id!==this.nativePeer.nodeId) throw new LocalDataError(403, '本机未授权此智能体使用工作目录。')
           const selection:NativeRuntimeSelection={agentId,sessionId,workspaceGrantId:input.workspace_grant_id,
             connectionId:typeof expected_connection_id==='string'?expected_connection_id:'',bindingRevision:Number(expected_revision)}
-          let harness=selection.connectionId&&expected_revision!==undefined?this.nativePeer.recentHarness(selection):undefined
+          const start=performance.now(),timing=relay?.timing
+          // Only the authenticated relay supplies this hint, never the request body.
+          // The device publication and task transaction both validate the binding.
+          let harness=selection.connectionId&&expected_revision!==undefined?relay?.harness??this.nativePeer.recentHarness(selection):undefined
           if(!harness){
             const response=await this.input.readHub(`/api/agents/${encodeURIComponent(agentId)}/runtime-binding`,AbortSignal.timeout(10000))
             if(!response.ok)throw new LocalDataError(response.status,'无法确认智能体的执行来源。')
@@ -456,23 +804,41 @@ export class DesktopPrivateData {
             selection.bindingRevision=binding.revision
             harness=binding.connection.harnessKind??'codex'
           }
-          try { await this.nativePeer.prepare(selection,harness) }
-          catch (error) { if (error instanceof LocalDataError) throw error; throw new LocalDataError(503, '原生执行环境尚未通过检查，请确认本机安装、登录和目录授权。') }
-          this.store.assertOpen()
-          const submitted = await this.input.writeHub(`/api/agents/${encodeURIComponent(agentId)}/sessions/${encodeURIComponent(sessionId)}/native-tasks`, {
-            method: 'POST', signal: AbortSignal.timeout(15000), body: { ...submission, connection_id: selection.connectionId, binding_revision: selection.bindingRevision },
-          })
-          if (!submitted.ok) { const error = await submitted.json().catch(() => ({})) as { detail?: string }; throw new LocalDataError(submitted.status, error.detail || '原生任务提交未确认，请重试。') }
-          const task = await submitted.json() as NativeRuntimeTask
-          this.store.assertOpen()
-          if (!task.id || task.agentId !== agentId || task.sessionId !== sessionId || task.connectionId !== selection.connectionId || task.nodeId !== grant.node_id || task.workspaceRef !== grant.workspace_id) throw new LocalDataError(502, '原生任务回执不匹配。')
-          this.store.nativeTasks.submitted(task, input.message)
-          if(task.state==='queued'||task.state==='running'){
-            for(const [id,at] of this.recentSubmissions)if(performance.now()-at>=3000)this.recentSubmissions.delete(id)
-            this.recentSubmissions.set(task.id,performance.now())
+          if(timing)timing.bindingMs=Math.round(performance.now()-start)
+          let submitPrepared:Awaited<ReturnType<DesktopNativeTaskPeer['prepare']>>
+          try { submitPrepared=await this.nativePeer.prepare(selection,harness,timing) }
+          catch (error) {
+            if (error instanceof LocalDataError||error instanceof NativeToolError) throw error
+            throw new LocalDataError(503, '未能确认执行电脑的运行配置。请检查设备连接后重试，任务未发送。')
           }
-          this.onNativeSubmitted?.()
-          return this.json(task, 201)
+          this.store.assertOpen()
+          checkRemote?.()
+          const matches=(task:NativeRuntimeTask,text:string)=>task.agentId===agentId&&task.sessionId===sessionId&&
+            task.connectionId===selection.connectionId&&task.nodeId===grant.node_id&&task.workspaceRef===grant.workspace_id&&text===input.message
+          if(!checkRemote)this.localSends.add(matches)
+          try{
+            const submitting=performance.now()
+            let task:NativeRuntimeTask
+            if(submitPrepared){
+              task=await submitPrepared(input.request_id,input.message)
+            }else{
+              const submitted = await this.input.writeHub(`/api/agents/${encodeURIComponent(agentId)}/sessions/${encodeURIComponent(sessionId)}/native-tasks`, {
+                method: 'POST', signal: AbortSignal.timeout(15000), body: { ...submission, connection_id: selection.connectionId, binding_revision: selection.bindingRevision },
+              })
+              if (!submitted.ok) { const error = await submitted.json().catch(() => ({})) as { detail?: string }; throw new LocalDataError(submitted.status, error.detail || '原生任务提交未确认，请重试。') }
+              task = await submitted.json() as NativeRuntimeTask
+            }
+            if(timing)timing.submitMs=Math.round(performance.now()-submitting)
+            this.store.assertOpen()
+            if (!task.id || task.agentId !== agentId || task.sessionId !== sessionId || task.connectionId !== selection.connectionId || task.nodeId !== grant.node_id || task.workspaceRef !== grant.workspace_id) throw new LocalDataError(502, '原生任务回执不匹配。')
+            this.store.nativeTasks.submitted(task, input.message)
+            if(task.state==='queued'||task.state==='running'){
+              for(const [id,at] of this.recentSubmissions)if(performance.now()-at>=3000)this.recentSubmissions.delete(id)
+              this.recentSubmissions.set(task.id,performance.now())
+            }
+            this.onNativeSubmitted?.()
+            return this.json(task, 201)
+          }finally{this.localSends.delete(matches)}
         }
         if (request.method !== 'POST' || !nativeTasks[3]) throw new LocalDataError(405, '不支持此操作。')
         const input = await body(request); this.store.assertOpen()
@@ -513,8 +879,8 @@ export class DesktopPrivateData {
         this.store.assertOpen()
         const nodeId=this.nativePeer?.nodeId
         const approvals=nodeId?this.store.nativeConsents().flatMap(({connection_id,policy})=>{
-          const kind=policy===CODEX_NATIVE_POLICY?'codex':policy===CLAUDE_POLICY?'claude-code':undefined
-          return kind?[{id:connection_id,kind,...(this.store.nativeProjects.scope(connection_id)?{projects:true}:{})}]:[]
+          const kind=(Object.keys(this.tools) as NativeToolKind[]).find(key=>this.tools[key].policy===policy)
+          return kind?[{id:connection_id,kind,...(!this.store.remoteNativeAccess(connection_id)?{remote:false}:{})}]:[]
         }):[]
         return this.json({nodeId,approvals,starting:!nodeId&&['verifying','registering'].includes(this.executionStage)})
       }
@@ -522,52 +888,49 @@ export class DesktopPrivateData {
         this.store.assertOpen()
         return this.json({ready:Boolean(this.nativePeer?.nodeId)})
       }
-      if(url.pathname==='/api/desktop/private/native-runtimes/claude-code'&&request.method==='GET'){
-        const probe=await this.claudeSetup.observation()
+      const toolRoute=/^\/api\/desktop\/private\/native-runtimes\/([^/]+)(?:\/(probe|register|authorize))?$/.exec(url.pathname)
+      if(toolRoute&&Object.hasOwn(this.tools,toolRoute[1])){
+        const kind=toolRoute[1] as NativeToolKind,operation=toolRoute[2]
+        const {setup,policy}=this.tools[kind]
+        if(!operation&&request.method==='GET'){
+          const probe=await setup.observation()
+          this.store.assertOpen()
+          return this.json({probe,...(kind==='codex'?{action:this.nativeSetupActions.snapshot()}:{})})
+        }
+        if(!operation||request.method!=='POST')throw new LocalDataError(405,'不支持此操作。')
+        const input=await body(request)
         this.store.assertOpen()
-        return this.json({probe})
-      }
-      const claude = /^\/api\/desktop\/private\/native-runtimes\/claude-code\/(probe|register|authorize)$/.exec(url.pathname)
-      if (claude) {
-        if (request.method !== 'POST') throw new LocalDataError(405,'不支持此操作。')
-        const input = await body(request)
-        this.store.assertOpen()
-        if (claude[1] === 'authorize') {
-          if (Object.keys(input).length !== 2 || typeof input.connection_id !== 'string' || input.policy !== CLAUDE_POLICY) throw new LocalDataError(422,'请确认 Claude Code 授权。')
-          await this.verifyNativeConnection(input.connection_id,'claude-code')
-          this.store.nativeConsent(input.connection_id, CLAUDE_POLICY, true)
+        if(operation==='authorize'){
+          if(Object.keys(input).length!==2||typeof input.connection_id!=='string'||input.policy!==policy)
+            throw new LocalDataError(422,'请明确确认原生权限范围。')
+          await this.verifyNativeConnection(input.connection_id,kind)
+          this.store.nativeConsent(input.connection_id,policy,true)
           return this.json({authorized:true})
         }
-        if(claude[1]==='register'&&Object.keys(input).length===1&&input.policy===CLAUDE_POLICY)
-          return await this.connectNative('claude-code',CLAUDE_POLICY)
-        if (Object.keys(input).length) throw new LocalDataError(422,'不接受路径或账号参数。')
-        const probe = await this.claudeSetup.check(request.signal)
+        if(kind==='codex'&&this.nativeSetupActions.active)throw new LocalDataError(409,'请先完成正在进行的 Codex 设置。')
+        if(operation==='register'&&Object.keys(input).length===1&&input.policy===policy)return await this.connectNative(kind)
+        if(Object.keys(input).length)throw new LocalDataError(422,'检测不接受路径、命令或账号参数。')
+        const probe=await setup.check(request.signal)
         this.store.assertOpen()
-        if (claude[1] === 'probe') return this.json({probe})
-        if (probe.authentication !== 'present' || !this.input.writeHub || !this.input.deviceId) throw new LocalDataError(409,'请先登录 Claude Code 并连接设备。')
-        const response = await this.input.writeHub('/api/hub/runtime/native-connections',{method:'POST',body:{device_id:this.input.deviceId,harness_kind:'claude-code'}})
-        if (!response.ok) throw new LocalDataError(response.status,'请确认 Hub 已更新并支持 Claude Code。')
-        const connection = await response.json()
+        if(operation==='probe')return this.json({probe})
+        // Older clients register device metadata before explicitly granting consent.
+        // This path must never persist authorization.
+        if(probe.harnessKind!==kind||probe.installation!=='found'||probe.protocol!=='available'||probe.issue||
+           kind==='claude-code'&&probe.authentication!=='present')throw new LocalDataError(409,'请重新检查工具安装与登录状态。')
+        if(!this.input.writeHub||!this.input.deviceId)throw new LocalDataError(503,'本机执行服务尚未就绪。')
+        const response=await this.input.writeHub('/api/hub/runtime/native-connections',{method:'POST',body:{device_id:this.input.deviceId,harness_kind:kind}})
         this.store.assertOpen()
-        if (connection.harnessKind !== 'claude-code') throw new LocalDataError(409,'连接类型不匹配。')
+        if(!response.ok)throw new LocalDataError(response.status,'未能保存工具连接，请检查设备连接后重试。')
+        const connection=await response.json()
+        this.store.assertOpen()
+        if(!connection||!connection.id||(connection.harnessKind??'codex')!==kind)throw new LocalDataError(409,'连接类型不匹配。')
         return this.json({probe,connection})
       }
-      const nativeSetup = /^\/api\/desktop\/private\/native-runtimes\/codex(\/probe|\/register|\/authorize|\/login|\/windows-sandbox|\/cancel-setup|\/open-login)?$/.exec(url.pathname)
-      if (nativeSetup) {
-        if (!nativeSetup[1] && request.method === 'GET') return this.json({ probe: await this.nativeSetup.observation(), action: this.nativeSetupActions.snapshot() })
-        if (!nativeSetup[1] || request.method !== 'POST') throw new LocalDataError(405, '不支持此操作。')
-        const input = await body(request)
+      const nativeSetup=/^\/api\/desktop\/private\/native-runtimes\/codex(\/login|\/windows-sandbox|\/cancel-setup|\/open-login)$/.exec(url.pathname)
+      if(nativeSetup){
+        if(request.method!=='POST')throw new LocalDataError(405,'不支持此操作。')
+        const input=await body(request)
         this.store.assertOpen()
-        if (nativeSetup[1] === '/authorize') {
-          if (Object.keys(input).length !== 2 || typeof input.connection_id !== 'string' || input.policy !== CODEX_NATIVE_POLICY) throw new LocalDataError(422, '请明确确认原生权限范围。')
-          await this.verifyNativeConnection(input.connection_id,'codex')
-          this.store.nativeConsent(input.connection_id, CODEX_NATIVE_POLICY, true)
-          return this.json({ authorized: true })
-        }
-        if(nativeSetup[1]==='/register'&&Object.keys(input).length===1&&input.policy===CODEX_NATIVE_POLICY){
-          if(this.nativeSetupActions.active)throw new LocalDataError(409,'请先完成正在进行的 Codex 设置。')
-          return await this.connectNative('codex',CODEX_NATIVE_POLICY)
-        }
         if (nativeSetup[1] === '/cancel-setup' || nativeSetup[1] === '/open-login') {
           if (Object.keys(input).length !== 1 || typeof input.action_id !== 'string') throw new LocalDataError(422, '请指定正在进行的登录。')
           try {
@@ -583,8 +946,8 @@ export class DesktopPrivateData {
         if (Object.keys(input).length) throw new LocalDataError(422, '检测不接受路径、命令或账号参数。')
         if (this.nativeSetupActions.active) throw new LocalDataError(409, '请先完成正在进行的 Codex 设置。')
         if (nativeSetup[1] === '/login' || nativeSetup[1] === '/windows-sandbox') {
-          if (this.nativeSetup.busy || this.hasActiveWork) throw new LocalDataError(409, '请等待检测结束并停止本机任务后再设置 Codex。')
-          this.nativeSetup.clear()
+          if (this.tools.codex.setup.busy || this.hasActiveWork) throw new LocalDataError(409, '请等待检测结束并停止本机任务后再设置 Codex。')
+          this.tools.codex.setup.clear()
           try { await this.nativeSetupActions.start(nativeSetup[1] === '/login' ? 'login' : 'windows_sandbox') }
           catch { throw new LocalDataError(409, 'Codex 设置未能开始，请检查安装和平台。') }
           this.store.assertOpen()
@@ -596,19 +959,6 @@ export class DesktopPrivateData {
           this.store.assertOpen()
           return this.json({ action: this.nativeSetupActions.snapshot() })
         }
-        const probe = await this.nativeSetup.check(request.signal)
-        this.store.assertOpen()
-        if (nativeSetup[1] === '/register') {
-          if (probe.installation !== 'found' || probe.protocol !== 'available' || probe.issue) throw new LocalDataError(409, '请先完成本机 Codex 连接检查。')
-          if (!this.input.writeHub || !this.input.deviceId) throw new LocalDataError(503, '本机设备尚未连接 Hub。')
-          const response = await this.input.writeHub('/api/hub/runtime/native-connections', { method: 'POST', body: { device_id: this.input.deviceId, harness_kind: 'codex' } })
-          this.store.assertOpen()
-          if (!response.ok) throw new LocalDataError(response.status, '连接未保存。请确认 Hub 已更新，且这台电脑已连接 Team 执行服务。')
-          const connection = await response.json()
-          this.store.assertOpen()
-          return this.json({ probe, connection })
-        }
-        return this.json({ probe })
       }
       if(url.pathname==='/api/desktop/private/local-folders/status'&&request.method==='GET'){
         this.store.assertOpen()
@@ -685,6 +1035,7 @@ export class DesktopPrivateData {
             workspace = this.store.workspaceIdForPath(path) || this.store.addWorkspace({ name: basename(path), path, device: String(stat.dev), inode: String(stat.ino) })
           }
           if (!this.store.isSharedAgent(agent)) await this.agents.publishIdentity(agent)
+          checkRemote?.()
           const grant=await this.cloudTools.grantWorkspace(agent, workspace, value.read_only as boolean, value.project_memory as boolean, value.file_access === true)
           // Once materialized, Hub grants are authoritative, including remote revocation.
           this.store.setPendingFolder(workspace)
@@ -945,22 +1296,24 @@ export class DesktopPrivateData {
       }
       throw new LocalDataError(503, UNAVAILABLE)
     } catch (error) {
+      if(error instanceof NativeToolError)return this.json({detail:error.publicCode},error.status)
       if (error instanceof LocalDataError) return this.json({ detail: error.message }, error.status)
       const code = (error as NodeJS.ErrnoException).code
       return this.json({ detail: code === 'ENOENT' ? '本机文件不存在。' : '无法访问本机资料，请检查文件与权限。' }, code === 'ENOENT' ? 404 : 500)
     }
   }
   // The authenticated registration response is the receipt for this exact consent.
-  private async connectNative(kind:'codex'|'claude-code',policy:string){
+  private async connectNative(kind:NativeToolKind){
+    const {setup,policy}=this.tools[kind]
     const node=this.nativePeer?.nodeId
     if(!node||!this.input.writeHub||!this.input.deviceId)throw new LocalDataError(503,'本机执行服务尚未就绪。')
-    const probe=await (kind==='codex'?this.nativeSetup:this.claudeSetup).forConnection()
+    const probe=await setup.forConnection()
     this.store.assertOpen()
     if(probe.harnessKind!==kind||probe.installation!=='found'||(probe.authentication!=='present'&&!(kind==='codex'&&probe.authentication==='not_required'))||probe.protocol!=='available'||probe.issue)
       throw new LocalDataError(409,'请重新检查工具安装与登录状态。')
     if(this.nativePeer?.nodeId!==node)throw new LocalDataError(409,'执行服务连接已变化。')
     const response=await this.input.writeHub('/api/hub/runtime/native-connections',{method:'POST',body:{device_id:this.input.deviceId,harness_kind:kind}})
-    if(!response.ok)throw new LocalDataError(response.status,'登记失败，请检查 Hub。')
+    if(!response.ok)throw new LocalDataError(response.status,'未能保存工具连接，请检查设备连接后重试。')
     const connection=await response.json() as NativeRuntimeConnection
     this.store.assertOpen()
     if(this.nativePeer?.nodeId!==node||!connection||typeof connection.id!=='string'||!connection.id||
@@ -970,7 +1323,7 @@ export class DesktopPrivateData {
     this.store.nativeConsent(connection.id,policy,true)
     return this.json({probe,connection,authorized:true})
   }
-  private async verifyNativeConnection(id:string,kind:'codex'|'claude-code'){
+  private async verifyNativeConnection(id:string,kind:NativeToolKind){
     const node=this.nativePeer?.nodeId
     if(!node)throw new LocalDataError(503,'本机执行服务正在连接。')
     const signal=AbortSignal.timeout(10000)

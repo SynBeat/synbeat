@@ -41,8 +41,8 @@ describe('desktop connection and support export',()=>{
   const target=join(root,'target');await writeFile(target,'{}');await(process.platform==='win32'?link:symlink)(target,join(root,'connection.json'));await expect(loadHubConnection(root)).rejects.toThrow('Unsafe')
  })
  it('exports only an explicit diagnostic schema without addresses or arbitrary logs',()=>{
-  const report=desktopSupportReport({appVersion:'1',electronVersion:'45',nodeVersion:'24',harnesses:['pi','dsh'],packaged:true,origin:'https://private-company.example',signedIn:true,diagnostics:['node-start-failed','secret TOKEN=abc /Users/alice/message']})
-  expect(report.diagnostics).toEqual(['node-start-failed']);expect(JSON.stringify(report)).not.toMatch(/private-company|secret|alice|TOKEN/)
+  const report=desktopSupportReport({appVersion:'1',electronVersion:'45',nodeVersion:'24',harnesses:['pi','dsh'],packaged:true,origin:'https://private-company.example',signedIn:true,diagnostics:['node-start-failed','secret TOKEN=abc /Users/alice/message','native-start/claude-code/process/EACCES','native-start/codex/lease/TOKEN','native-start/claude-code/secret/ENOENT']})
+  expect(report.diagnostics).toEqual(['node-start-failed','native-start/claude-code/process/EACCES']);expect(JSON.stringify(report)).not.toMatch(/private-company|secret|alice|TOKEN/)
   expect(report.connection).toEqual({protocol:'https:',loopback:false,signedIn:true})
  })
  it('probes an explicitly selected Hub without credentials before persisting and restarting',async()=>{

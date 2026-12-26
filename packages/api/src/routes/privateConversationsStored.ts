@@ -55,17 +55,25 @@ export function createStoredPrivateConversationRoutes(identity:IdentityStore,rep
   router.use('*',bodyLimit({maxSize:1024 * 1024,onError:c => c.json({detail:'请求过大。'},413)}))
   const store = (user:AuthUserRow) => repository({userId:user.id,organizationId:(user as any).__membership.organizationId})
   const scope=(user:AuthUserRow):TenantScope=>({userId:user.id,organizationId:(user as any).__membership.organizationId})
-  const runtimes=async(user:AuthUserRow,ids:string[],db=database)=>{
-    const result=new Map<string,{connection_id:string|null;revision:number;harness_kind:string|null}>()
-    if(db&&ids.length)await db.withScope(scope(user),async c=>{
-      const rows=await c.query('SELECT b.agent_id,b.connection_id,b.revision,n.harness_kind FROM public.agent_runtime_bindings b LEFT JOIN public.native_runtime_connections n ON n.id=b.connection_id WHERE b.agent_id=ANY($1::text[])',[ids])
-      for(const row of rows.rows)result.set(row.agent_id,row)
+  type RuntimeBinding={connection_id:string|null;revision:number;harness_kind:string|null}
+  type ModelBinding={binding_id:string;version:number;provider_id:string;provider_organization_id:string;model:string}
+  type Decorations={runtimes:Map<string,RuntimeBinding>;bindings:Map<string,ModelBinding>}
+  const noDecorations=():Decorations=>({runtimes:new Map(),bindings:new Map()})
+  // One transaction decorates a whole list. Each Agent no longer opens its own.
+  const decorations=async(user:AuthUserRow,ids:string[],db=database):Promise<Decorations>=>{
+    if(!db||!ids.length)return noDecorations()
+    return db.withScope(scope(user),async c=>{
+      const runtime=new Map<string,RuntimeBinding>()
+      for(const row of (await c.query<RuntimeBinding&{agent_id:string}>('SELECT b.agent_id,b.connection_id,b.revision,n.harness_kind FROM public.agent_runtime_bindings b LEFT JOIN public.native_runtime_connections n ON n.id=b.connection_id WHERE b.agent_id=ANY($1::text[])',[ids])).rows)runtime.set(row.agent_id,row)
+      const binding=new Map<string,ModelBinding>()
+      if(models)for(const row of (await c.query<ModelBinding&{agent_id:string}>('SELECT agent_id,binding_id,version,provider_id,provider_organization_id,model FROM public.agent_model_bindings WHERE agent_id=ANY($1::text[])',[ids])).rows)binding.set(row.agent_id,row)
+      return {runtimes:runtime,bindings:binding}
     })
-    return result
   }
-  const dto=async(a:PrivateAgentRecord,user:AuthUserRow,summary=false,db=database,known?:Awaited<ReturnType<typeof runtimes>>)=>{
-    const binding=db&&models?await new PostgresAgentModelStore(db,scope(user),models).get(a.id):null
-    const runtime=(known??await runtimes(user,[a.id],db)).get(a.id)
+  const dto=async(a:PrivateAgentRecord,user:AuthUserRow,summary=false,db=database,known?:Decorations)=>{
+    const deco=known??await decorations(user,[a.id],db)
+    const binding=db&&models?deco.bindings.get(a.id)??null:null
+    const runtime=deco.runtimes.get(a.id)
     return {...agentDto(a,user,summary),nativeRuntimeConnectionId:runtime?.connection_id??null,nativeRuntimeRevision:runtime?.revision??0,nativeHarness:runtime?.harness_kind??null,llmProvider:binding?.provider_id??null,llmModel:binding?.model??a.llmModel}
   }
   const save=async(user:AuthUserRow,body:Partial<z.infer<typeof createAgent>>,agentId?:string,revision?:number)=>{
@@ -88,14 +96,14 @@ export function createStoredPrivateConversationRoutes(identity:IdentityStore,rep
     }
     return database?database.transaction(scope(user),db=>perform(new PostgresConversationStore(db,scope(user)),db)):perform(store(user))
   }
-  const decorate=async(user:AuthUserRow,items:PrivateSessionRecord[])=>{
-    if(!database||!items.length)return items.map(sessionDto)
+  const decorate=async(user:AuthUserRow,items:PrivateSessionRecord[],db=database)=>{
+    if(!db||!items.length)return items.map(sessionDto)
     const ids=items.map(s=>s.id)
     // A native task's content stays on its device. Only return the owning
     // connection so a different client cannot mistake the empty shell for a new chat.
     const [links,native]=await Promise.all([
-      new PostgresWorkDelegationStore(database,scope(user)).forSessions(ids),
-      database.withScope(scope(user),async c=>new Map((await c.query<{session_id:string;connection_id:string}>(
+      new PostgresWorkDelegationStore(db,scope(user)).forSessions(ids),
+      db.withScope(scope(user),async c=>new Map((await c.query<{session_id:string;connection_id:string}>(
         `SELECT DISTINCT ON (session_id) session_id,connection_id FROM public.native_runtime_tasks
          WHERE session_id=ANY($1::text[]) ORDER BY session_id,created_at DESC,id DESC`,[ids]
       )).rows.map(r=>[r.session_id,r.connection_id])))
@@ -104,9 +112,11 @@ export function createStoredPrivateConversationRoutes(identity:IdentityStore,rep
       ...(links.has(s.id)?{work_delegation:links.get(s.id)}:{})}))
   }
   router.get('/agents',async c => {
-    const user = c.get('user') as AuthUserRow
-    const agents=await store(user).listAgents(number(c.req.query('limit'),100),number(c.req.query('offset'),0))
-    const known=await runtimes(user,agents.map(a=>a.id))
+    const user = c.get('user') as AuthUserRow, limit = number(c.req.query('limit'),100), offset = number(c.req.query('offset'),0)
+    // The list and its decorations open one transaction, not one each.
+    const {agents,known} = database
+      ? await database.transaction(scope(user),async db=>{const agents=await new PostgresConversationStore(db,scope(user)).listAgents(limit,offset);return {agents,known:await decorations(user,agents.map(a=>a.id),db)}})
+      : {agents:await store(user).listAgents(limit,offset),known:await decorations(user,[])}
     return c.json({items:await Promise.all(agents.map(a=>dto(a,user,c.req.query('view')==='summary',database,known)))})
   })
   router.post('/agents',async c => {
@@ -155,14 +165,21 @@ export function createStoredPrivateConversationRoutes(identity:IdentityStore,rep
   })
   router.get('/agents/:id/sessions',async c => c.json({items:await decorate(c.get('user'),await store(c.get('user')).sessions(c.req.param('id'),number(c.req.query('limit'),100),number(c.req.query('offset'),0)))}))
   router.get('/agents/:id/conversation',async c => {
-    const repo = store(c.get('user')), agentId = c.req.param('id'), items = await repo.sessions(agentId)
-    const requested = c.req.query('session_id'), current = requested ? await repo.session(agentId,requested) : items[0] || null
-    const history = current ? await repo.history(agentId,current.id) : {items:[],revision:'0',next:null}
-    const decorated=await decorate(c.get('user'),items),selected=current?decorated.find(s=>s.id===current.id)??(await decorate(c.get('user'),[current]))[0]:null
-    return c.json({items:decorated,current:selected,messages:{items:history.items,revision:history.revision,next_cursor:history.next ? Buffer.from(JSON.stringify(history.next)).toString('base64url') : null}})
+    const user=c.get('user') as AuthUserRow, agentId = c.req.param('id')
+    // The list, the selected chat, its history and decorations share one
+    // transaction instead of re-validating the same Agent five times.
+    const read=async(repo:PrivateConversationStore,db?:PostgresDatabase)=>{
+      const items=await repo.sessions(agentId)
+      const requested = c.req.query('session_id'), current = requested ? await repo.session(agentId,requested) : items[0] || null
+      const history = current ? await repo.history(agentId,current.id) : {items:[],revision:'0',next:null}
+      const decorated=await decorate(user,items,db),selected=current?decorated.find(s=>s.id===current.id)??(await decorate(user,[current],db))[0]:null
+      return {items:decorated,current:selected,messages:{items:history.items,revision:history.revision,next_cursor:history.next ? Buffer.from(JSON.stringify(history.next)).toString('base64url') : null}}
+    }
+    return c.json(database?await database.transaction(scope(user),db=>read(new PostgresConversationStore(db,scope(user)),db)):await read(store(user)))
   })
   router.get('/agents/:id/sessions/:sid/messages',async c => {
-    const result = await store(c.get('user')).history(c.req.param('id'),c.req.param('sid'),number(c.req.query('limit'),100),cursor(c.req.query('after')))
+    // `latest=1` answers with the newest whole turns; `after` then pages further back.
+    const result = await store(c.get('user')).history(c.req.param('id'),c.req.param('sid'),number(c.req.query('limit'),100),cursor(c.req.query('after')),c.req.query('latest')==='1')
     return c.json({items:result.items,revision:result.revision,next_cursor:result.next ? Buffer.from(JSON.stringify(result.next)).toString('base64url') : null})
   })
   router.patch('/agents/:id/sessions/:sid',async c => {

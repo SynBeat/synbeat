@@ -13,7 +13,7 @@ export function EnvironmentPicker({description,grantLabel,choice,blocked,busy,re
   description:string;grantLabel?:string;actionLabel?:string;choice:string;blocked:boolean;busy:boolean;ready:boolean;options?:React.ReactNode;grants:NonNullable<PrivateExecutionView['device_workspaces']>;device?:string
   onChange:(id:string)=>void;onClose:()=>void;onPermissions:()=>void;onUse:()=>void;error:string;children?:React.ReactNode
 }){
-  const grantOptions=grants.map(item => <option key={item.id} value={item.id} disabled={item.usable===false||!!device&&(item.device_id!==device||!item.online)}>{item.device_name} · {item.workspace_name} · {device&&item.device_id!==device?localText('Other computer','其他电脑'):item.usable===false?localText("Authorization expired for this chat", "授权已失效（当前会话）"):item.online ? localText("Online", "在线") : localText("Offline", "离线")} · {item.read_only ? localText("Read only", "只读") : localText("Read and write", "读写")}</option>)
+  const grantOptions=grants.map(item => <option key={item.id} value={item.id} disabled={item.usable===false||!!device&&(item.device_id!==device||!item.online)}>{item.device_name} · {item.workspace_name} · {device&&item.device_id!==device?localText('Other computer','其他电脑'):item.usable===false?localText("Unavailable", "暂不可用"):item.online ? localText("Online", "在线") : localText("Offline", "离线")} · {item.read_only ? localText("Read only", "只读") : localText("Read and write", "读写")}</option>)
   return <Dialog open onOpenChange={open => { if (!busy&&!open) onClose() }}><DialogContent className="max-h-[90dvh] overflow-y-auto sm:max-w-[580px]">
     <DialogHeader><DialogTitle>{localText("Choose execution environment", "选择执行环境")}</DialogTitle><DialogDescription>{description}</DialogDescription></DialogHeader>
     <div className="space-y-3 text-sm">
@@ -80,6 +80,7 @@ function DeviceEnvironmentDialog({ control, localBusy, onPermissions,agentId }: 
   const invalidGrants = scopedGrants.filter(item => item.usable === false)
   const boundGrant = grants.find(item => item.id === currentChoice)
   const boundGrantInvalid = boundGrant?.usable === false
+  const issue = control.folderIssue
   const selectableGrants = boundGrantInvalid && boundGrant ? [boundGrant, ...usableGrants] : usableGrants
   const sandbox = choice.startsWith('cloud:')
   const cloudWorkspace = cloud?.items.find(item => `cloud:${item.id}` === choice)
@@ -121,12 +122,14 @@ function DeviceEnvironmentDialog({ control, localBusy, onPermissions,agentId }: 
         {currentChoice === 'current-device' && <option value="current-device">{binding?.device_name} · {binding?.workspace_name} {localText("· Authorized for this chat", "· 当前会话授权")}</option>}
         {cloud?.items.map(item => <option key={item.id} value={`cloud:${item.id}`} disabled={!cloud.available}>{cloud.public_network ? localText("Cloud sandbox", "云端沙箱") : cloudSandboxLabel()} · {item.name}{cloud.available ? '' : ' ' + localText("· Unavailable", "· 不可用")}</option>)}
     </>}>
-      {boundGrantInvalid && <Alert variant="warning"><AlertIcon variant="warning" /><AlertDescription className="text-xs">{localText("Folder access expired. Choose another workspace or renew access under Manage agent permissions.", "当前会话绑定的电脑目录授权已失效，请改选其他工作空间，或前往「管理智能体执行权限」重新授权。")}</AlertDescription></Alert>}
+      {issue && (!choice || choice === currentChoice) && <Alert variant="warning"><AlertIcon variant="warning" /><AlertDescription className="break-words text-xs">
+        {[issue.device,issue.name,issue.label].filter(Boolean).join(' · ')} — {issue.hint}
+      </AlertDescription></Alert>}
       {sandbox && <p className="text-xs text-muted-foreground">{readOnly ? localText("Read-only spaces allow file reads only.", "只读空间只允许读取文件。") : cloud?.public_network ? localText("Manage network access in the chat composer’s permissions menu.", "联网授权在对话输入框的权限菜单中管理。") : localText("Sandbox tools cannot access the internet. Choose an authorized computer workspace to use websites or external services.", "沙箱内的工具无法联网。需要访问网页或外部服务时，请选择已授权的电脑空间。")}</p>}
       {!view.cloud_supported && view.unavailable_reason && <p className="text-xs text-muted-foreground">{view.unavailable_reason}</p>}
       {usableTarget && (view.cloud_supported || !view.unavailable_reason) && <p className="text-xs text-muted-foreground">{view.device_execution_available===false?localText("You can save this device now. Its task service is still starting.", "可以保存设备选择，设备任务执行服务尚未就绪。"):usableTarget.online ? localText("The desktop app is online. Tools will run in the authorized folder on this computer.", "目标电脑的 App 已在线，工具将在这台电脑的授权目录中执行。") : localText("The computer is offline. Save your choice now and assign tasks once it reconnects.", "目标电脑离线。可以保存此选择，电脑重新上线后即可派活。")}</p>}
       {view.more_device_workspaces && <p className="text-xs text-muted-foreground">{localText("Showing the first 200 device workspaces. Remove unused grants in permission settings.", "仅显示前 200 个设备工作区，请在执行权限管理中整理不再使用的授权。")}</p>}
-      {!usableGrants.length && <p className="text-xs text-muted-foreground">{invalidGrants.length ? localText("All folder grants have expired. Renew them under Manage agent permissions.", "现有电脑目录授权均已失效，请前往「管理智能体执行权限」重新授权。") : localText("This agent has no authorized computer workspace.", "这个智能体还没有已授权的电脑空间。")}</p>}
+      {!issue && !usableGrants.length && <p className="text-xs text-muted-foreground">{invalidGrants.length ? localText("All folder grants have expired. Renew them under Manage agent permissions.", "现有电脑目录授权均已失效，请前往「管理智能体执行权限」重新授权。") : localText("This agent has no authorized computer workspace.", "这个智能体还没有已授权的电脑空间。")}</p>}
       {control.reauthorizingWorkspace && target?.read_only && <p className="text-xs text-muted-foreground">{localText("Update read and write permissions in the agent details on the target computer, then select the workspace again.", "请在目标电脑的智能体详情里更新读写权限，再重新选择工作空间。")}</p>}
       {choice && !existingDevice && view.cloud_supported && <div className="space-y-2.5 rounded-xl border border-border bg-muted/25 p-3">
         {agentModel && <div className="flex flex-wrap items-center justify-between gap-2">

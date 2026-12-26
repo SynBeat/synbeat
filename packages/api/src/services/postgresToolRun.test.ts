@@ -1,4 +1,6 @@
 import {describe,expect,it,vi} from 'vitest'
+import {createHash} from 'node:crypto'
+import {parseRemoteToolCall,remoteToolCallJson,type RemoteToolCall,type RemoteToolResult} from '@synbeat/types'
 import {closePostgresToolRun,createPostgresToolRun,PostgresToolCreationCancelled} from './postgresToolRun.js'
 import {PostgresToolOpeningFailed} from './postgresToolOpening.js'
 
@@ -63,5 +65,44 @@ describe('PostgreSQL tool creation cancellation cleanup',()=> {
     const error=new Error('sandbox removal failed')
     run.close.mockRejectedValueOnce(error)
     await expect(closePostgresToolRun(Promise.resolve(run))).rejects.toBe(error)
+  })
+})
+
+describe('PostgreSQL cloud tool call records',()=> {
+  const call:RemoteToolCall=parseRemoteToolCall({version:1,id:'call-1',scope:{organizationId:'org',userId:'user',agentId:'agent',sessionId:'session',runId:'run',
+    nodeId:'cloud-sandbox:workspace',nodeEpoch:'1',consentId:'consent',workspaceRef:'workspace'},deadlineAt:Date.now()+60_000,
+    operation:{operation:'mcp',action:'call',serverId:'docs',tool:'search',argumentsJson:'{}'}})
+  const digest=createHash('sha256').update(remoteToolCallJson(call)).digest('hex')
+  function fixture(result:RemoteToolResult){
+    const receipt={id:call.id,digest}
+    const store={inspect:vi.fn(async()=>{}),revoke:vi.fn(async()=>{}),reserve:vi.fn(async()=>({receipt,call})),dispatch:vi.fn(async()=>{}),
+      finish:vi.fn(async()=>result),interrupt:vi.fn(async()=>result)}
+    const channel={execute:vi.fn(async()=>result),close:vi.fn(async()=>{}),release:vi.fn(async()=>{})}
+    const payload={expiresAt:new Date(Date.now()+60_000).toISOString(),toolExecution:{scope:{}},workspace:{access:'write'},network:{}}
+    const input={authorization:{checkActive:vi.fn(async()=>({store,grant:{payloadDigest:'digest',payload},context:{jobId:'job',attempt:1}}))},
+      grant:{},lease:{jobId:'job',attempt:1},open:vi.fn(async()=>channel)}
+    return {store,channel,input}
+  }
+  it('records a failed MCP call with its step and server, and no address',async()=>{
+    const info=vi.spyOn(console,'info').mockImplementation(()=>{})
+    try{
+      // Before this log an MCP server that never answered left a trace only in the database.
+      const {channel,input}=fixture({version:1,id:call.id,digest,status:'denied',error:'MCP connection or discovery failed; no tool call was dispatched.'})
+      const run=await createPostgresToolRun(input as unknown as Parameters<typeof createPostgresToolRun>[0])
+      try{await expect(run.execute(call)).resolves.toMatchObject({status:'denied'})}finally{await run.close()}
+      expect(channel.execute).toHaveBeenCalledOnce()
+      expect(info).toHaveBeenCalledWith('[postgres-cloud-mcp]',expect.objectContaining({jobId:'job',attempt:1,action:'call',server:'docs',status:'denied'}))
+      const recorded=JSON.stringify(info.mock.calls.filter(args=>args[0]==='[postgres-cloud-mcp]'))
+      expect(recorded).not.toContain('http')
+    }finally{info.mockRestore()}
+  })
+  it('stays quiet about an MCP call that answers quickly, unless diagnostics are on',async()=>{
+    const info=vi.spyOn(console,'info').mockImplementation(()=>{})
+    try{
+      const {input}=fixture({version:1,id:call.id,digest,status:'completed',output:'{"content":[]}'})
+      const run=await createPostgresToolRun(input as unknown as Parameters<typeof createPostgresToolRun>[0])
+      try{await expect(run.execute(call)).resolves.toMatchObject({status:'completed',output:'{"content":[]}'})}finally{await run.close()}
+      expect(info.mock.calls.some(args=>args[0]==='[postgres-cloud-mcp]')).toBe(false)
+    }finally{info.mockRestore()}
   })
 })

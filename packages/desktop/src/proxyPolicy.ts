@@ -41,12 +41,16 @@ export function matchesNoProxy(url: URL, rules: string): boolean {
   })
 }
 
+type NativeProvider='codex'|'claude-code'
+export const nativeProxyOrigins=(kind:NativeProvider='codex')=>kind==='claude-code'
+  ?['https://claude.ai','https://api.anthropic.com']:['https://chatgpt.com','https://api.openai.com']
+
 /** A CLI can only express a single HTTPS proxy. Adopt a simple system
- * loopback proxy only if both OpenAI origins use it and no override exists. */
-export function nativeLocalProxy(env: NodeJS.ProcessEnv, chat: string, api: string) {
+ * loopback proxy only if both provider origins use it and no override exists. */
+export function nativeLocalProxy(env: NodeJS.ProcessEnv, chat: string, api: string, kind:NativeProvider='codex') {
   if (['HTTP_PROXY','HTTPS_PROXY','ALL_PROXY'].some(name=>environmentValue(env,name)) || chat!==api) return
   const excluded=environmentValue(env,'NO_PROXY')
-  if (['https://chatgpt.com','https://api.openai.com'].some(url=>matchesNoProxy(new URL(url),excluded)))return
+  if (nativeProxyOrigins(kind).some(url=>matchesNoProxy(new URL(url),excluded)))return
   const match=/^PROXY (127\.0\.0\.1|localhost|\[::1\]):([1-9]\d{0,4})$/i.exec(chat)
   if(!match||Number(match[2])>65535)return
   return 'http://'+match[1]+':'+match[2]

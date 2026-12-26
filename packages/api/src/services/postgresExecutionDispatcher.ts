@@ -45,7 +45,7 @@ export class PostgresExecutionDispatcher {
     const m=this.options.maintenance
     this.maintenanceWork=(async()=> {
       const delivery=this.options.deliverExternalEvents?.(this.abort.signal).catch(()=>this.error('maintenance'))
-      const results=await Promise.allSettled([m.recoverExpired(),m.recoverModelUsage(),m.expireApprovals(),m.recoverToolCalls(),this.options.runtime?.recover?.(m),this.options.cleanupDeviceFiles?.()])
+      const results=await Promise.allSettled([m.recoverExpired(),m.recoverModelUsage(),m.expireApprovals(),m.recoverToolCalls(),m.sweepDevicePresence(),this.options.runtime?.recover?.(m),this.options.cleanupDeviceFiles?.()])
       if(results.some(r=>r.status==='rejected')) this.error('maintenance')
       if(!this.abort.signal.aborted){
         try{

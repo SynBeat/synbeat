@@ -1,7 +1,13 @@
+import { nativeToolNames, parseNativeFailure, type NativeFailureReason } from '@synbeat/types'
 import { currentLanguage } from './language'
+
+export const codexWriterConflict='Codex 仍持有此会话的写入权。'
 
 // Only translate known service messages. Third-party diagnostics and user content stay intact.
 const messages = new Map<string, string>([
+  ['未能保存工具连接，请检查设备连接后重试。','Could not save the connection. Check the device and try again.'],
+  ['未能确认执行电脑的运行配置。请检查设备连接后重试，任务未发送。','Could not confirm the runtime configuration. Check the device connection and retry. The message was not sent.'],
+  ['此工具需要逐次审批。','This tool requires approval for each operation.'],
   ["请先确认该连接的原生权限范围。","Confirm local permissions for the connection first."],
   ["本机目录授权已失效。","Local folder access has expired."],
   ["项目列表已变化，请重新打开执行环境并选择项目。","The project list changed. Reopen Execution environment and select your project again."],
@@ -10,13 +16,31 @@ const messages = new Map<string, string>([
   ["请先结束当前任务或核对待确认的结果。","Finish the current task or review its result first."],
   ["当前会话暂无可用的接续命令。","No resume command is available for this chat yet."],
   ["无法确认本机工作进程已退出，暂时无法交还会话。请确认进程已退出，再重启 SynBeat。","SynBeat could not confirm the local worker stopped. Check that the process exited, then restart SynBeat to hand off this chat."],
+  ["此连接的远程私聊已关闭，请在电脑的连接器中开启。","Remote chats are off. Enable remote access in Connectors on the host computer."],
+  ["请确认已连接的电脑在线，且智能体仍使用该连接。","Check that the computer is online and the agent still uses this connection."],
+  ["请在已连接的电脑上打开支持远程私聊的 SynBeat，并保持在线。","Open a version of SynBeat that supports remote chats on the connected computer and keep it online."],
+  ["电脑未及时响应，请刷新会话核对结果。","The computer did not respond in time. Refresh the chat to check the result."],
+  ["目录授权已变化，请重新选择执行环境。","Folder access changed. Select an execution environment again."],
+  ["远程请求过多，请稍后重试。","Too many remote requests. Try again shortly."],
+  ["电脑未能完成此操作。","The computer could not finish this action."],
+  ["未能核对目录授权。","Could not verify folder access."],
+  ["此条记录过大，请在电脑上查看。","This record is too large. View it on the computer."],
+  ["会话回传被拒绝，请更新 Hub 和电脑客户端后重试。","Chat transfer was rejected. Update the Hub and desktop app, then retry."],
   ["此会话仍在 Claude Code 中打开，请关闭原会话后重试。","This chat is still open in Claude Code. Close it there and try again."],
   ["暂时无法确认会话是否仍在使用，请重新检查。","Could not confirm whether the chat is in use. Check again."],
   ["暂时无法启用此工具的专属项目。可以选择已授权目录。","This tool’s project could not be activated. You can select an authorized folder."],
+  ["本机工具账号已变化。请切回原账号，或新建聊天后重新选择本机会话。","The local tool account changed. Switch back or start a new chat and choose a local conversation."],
+  ["工具账号已变化，请重新选择执行环境。","The account changed. Choose the execution environment again."],
+  ["工具账号或设备已变化，请重新选择执行环境。","The account or device changed. Choose the execution environment again."],
+  ["工作目录或设备已变化，请重新选择执行环境。","The folder or device changed. Select the execution environment again."],
+  ["账号、权限或运行配置与此会话不一致。请恢复原设置或新建聊天。","This chat has different account, permission or runtime settings. Restore the original settings or start a new chat."],
+  ["会话或授权已变化，请重新打开会话。","The chat or its authorization changed. Reopen the chat."],
+  ["请先在 Codex 中切换到其他会话或退出 Codex，再重新关联。","Switch to another chat in Codex or quit Codex before reconnecting."],
   ["账号或工作目录已变化，请重新选择执行环境。","Your account or folder changed. Select the execution environment again."],
   ["所选会话已移动或不存在，请刷新本机会话列表。","The session has moved or is missing. Refresh local sessions."],
-  ["此会话正在原工具中运行，请等待本轮结束后重试。","This session is running in the original tool. Wait for it to finish and try again."],
-  ["此智能体或目录有运行中或待核对的任务，请先处理该任务。","An active task or a task awaiting review is using this agent or folder. Resolve it first."],
+  [codexWriterConflict,"Codex still has this chat open for writing."],
+  ["此会话仍在 Codex 中打开，请关闭原会话后重试。","This chat is still open in Codex. Close it there and try again."],
+  ["此智能体或目录有运行中的任务，或本会话有结果待核对的任务，请先处理该任务。","An active task is using this agent or folder, or this chat has a result awaiting review. Resolve it first."],
   ["当前聊天已有内容，请新建会话后再接入。","This chat is already in use. Create a new chat to link this session."],
   ['本轮模型授权无效。', 'Invalid model authorization for this turn.'],
   ['不是该组织的成员。', 'You are not a member of this organization.'],
@@ -110,7 +134,41 @@ const messages = new Map<string, string>([
   ["连接或目录已变化，请重新授权。","Connection or folder changed. Renew access."],
 ])
 
+const nativeFailures:Record<NativeFailureReason,readonly [string,string]> = {
+  'installation':["{tool} could not be verified. Check its installation on the computer.","未能验证 {tool}，请在执行电脑上检查安装情况。"],
+  'signature-timeout':["{tool} signature verification timed out. Try again shortly.","{tool} 签名检查超时，请稍后重试。"],
+  'login-check':["Could not read the {tool} login status. Try again shortly.","暂时无法读取 {tool} 登录状态，请稍后重试。"],
+  'login-timeout':["The {tool} login check timed out. Try again shortly.","{tool} 登录检查超时，请稍后重试。"],
+  'signed-out':["Sign in to {tool} on the connected computer.","请在执行电脑上登录 {tool}。"],
+  'changed':["{tool} or its account changed. Check the connection and select the folder again.","{tool} 或账号已变化，请检查连接并重新选择目录。"],
+  'history':["{tool} could not find this chat in the selected folder. Check its local history.","{tool} 在当前目录下找不到这条会话，请核对本机历史。"],
+  'start':["The local {tool} process could not start. Check whether the folder is in use.","{tool} 进程未能启动，请检查该目录是否仍在使用。"],
+  'initialize':["{tool} could not initialize this chat. Check the CLI and whether the chat is open elsewhere.","{tool} 未能初始化此会话，请检查本机工具和会话占用情况。"],
+  'disconnected':["{tool} disconnected before finishing the reply. Check the chat before sending again.","{tool} 进程在回复完成前断开，请先核对会话再发送。"],
+  'protocol':["{tool} returned an unexpected response. Check the installed CLI version.","{tool} 返回内容格式异常，请检查本机工具版本。"],
+  'limit':["{tool} reached the limit for this turn. Split the request into smaller tasks.","本轮已达到 {tool} 的执行或输出上限，请拆分任务。"],
+  'service':["{tool} reported a service error. Try again later.","{tool} 服务暂时异常，请稍后重试。"],
+  'rate-limit':["{tool} reported a usage limit. Check your quota and try again later.","{tool} 触发限额，请检查可用额度或稍后重试。"],
+  'network':["{tool} could not reach the model service. Check the computer’s network and proxy.","{tool} 无法连接模型服务，请检查执行电脑的网络和代理。"],
+  'turn':["{tool} did not complete this turn. Check the chat before sending again.","{tool} 未完成本轮回复，请核对会话后再发送。"],
+  'busy':["This chat is still open in {tool}. Close it there and try again.","此会话仍在 {tool} 中打开，请先关闭原会话再重试。"],
+  'activity':["Could not check whether this {tool} chat is in use. Try again shortly.","暂时无法确认 {tool} 会话是否仍在使用，请稍后重试。"],
+  'configuration':["Check the {tool} configuration on the computer.","请在执行电脑上检查 {tool} 配置。"],
+  'model':["Select an available model in {tool} on the computer.","请在执行电脑上的 {tool} 中选择可用模型。"],
+  'sandbox':["{tool} could not confirm folder and sandbox permissions. The task did not start.","{tool} 未能确认目录和沙箱权限，任务未启动。请检查执行电脑上的工具设置。"],
+  'windows-setup':["The task did not start. On the Windows computer, open Connectors → {tool}, finish Windows sandbox setup and confirm the Windows prompt there.","任务未启动。请在执行电脑的「连接器 → {tool}」中完成 Windows 沙箱设置，并在电脑上确认系统弹窗。"],
+  'binding':["Could not confirm this {tool} connection. Check the execution computer.","未能确认 {tool} 连接，请检查执行电脑的连接状态。"],
+  'worker':["The previous {tool} process has not been confirmed stopped. Check the computer before retrying.","尚未确认上一个 {tool} 进程已停止，请先在执行电脑上核对。"],
+  'unconfirmed':["Check the previous {tool} result before continuing.","请先核对上一次 {tool} 的执行结果再继续。"],
+}
+
 export function serviceError(detail: string): string {
+  if(detail.startsWith('native-tool/')){
+    const failure=parseNativeFailure(detail)
+    if(!failure)return currentLanguage()==='zh-CN'?'本机工具未能完成操作，请核对会话。':'The local tool could not complete the operation. Check the chat.'
+    const message=nativeFailures[failure.reason][currentLanguage()==='zh-CN'?1:0]
+    return message.replaceAll('{tool}',nativeToolNames[failure.tool])
+  }
   if (currentLanguage() === 'zh-CN') return detail
   const status = /^更新服务器暂不可用（HTTP (\d{3})）。$/.exec(detail)
   if (status) return `Update server unavailable (HTTP ${status[1]}).`

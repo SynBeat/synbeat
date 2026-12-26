@@ -2,7 +2,7 @@ import {randomUUID} from 'node:crypto'
 import type {PoolClient} from 'pg'
 import {validDeviceFilePath,type DeviceFileOperation,type DeviceFileRequest} from '@synbeat/types'
 import {PostgresDatabase,type TenantScope} from './client.js'
-import {DeviceStoreError,PostgresDeviceStore,type DeviceCredential} from './devices.js'
+import {DeviceStoreError,PostgresDeviceStore,type AuthenticatedDevice,type DeviceCredential} from './devices.js'
 
 type Row=Record<string,any>
 export interface DeviceFileAdmission {requestId:string;grantId:string;operation:DeviceFileOperation;path:string;inputDigest?:string}
@@ -85,6 +85,11 @@ export class PostgresDeviceFileStore {
       return view(row)
     })
   }
+  /** The node a request was queued for. Its caller wakes that node once the queue has committed. */
+  nodeOf(id:string){
+    if(!uuid(id))return Promise.resolve(undefined)
+    return this.database.withScope(this.scope,async c=>(await c.query('SELECT node_id FROM public.device_file_requests WHERE id=$1',[id])).rows[0]?.node_id as string|undefined)
+  }
   inspect(id:string){return this.transaction(async c=>{
     const checked=await this.checked(c,await this.row(c,id))
     return {...view(checked.row),accessible:checked.usable}
@@ -103,25 +108,27 @@ export class PostgresDeviceFileStore {
       return result.rowCount??0
     })
   }
-  claim(credential:DeviceCredential,limit=2){
+  claim(credential:DeviceCredential,limit=2):Promise<DeviceFileRequest[]>{
     if(!Number.isInteger(limit)||limit<1||limit>4)throw invalid()
-    return this.devices.withDevice(credential,async(c,node)=>{
-      const inflight=(await c.query("SELECT count(*)::integer AS n FROM public.device_file_requests WHERE node_id=$1 AND node_epoch=$2 AND state='claimed' AND expires_at>clock_timestamp()",[node.id,node.epoch])).rows[0].n
-      const capacity=Math.min(limit,Math.max(0,2-inflight))
-      if(!capacity)return []
-      const rows=(await c.query(`SELECT r.* FROM public.device_file_requests r WHERE node_id=$1 AND node_epoch=$2 AND state='queued'
-        AND (NOT requires_payload OR input_digest IS NULL OR EXISTS(SELECT 1 FROM public.device_file_payloads p WHERE p.request_id=r.id AND p.side='input' AND p.ready))
-        ORDER BY created_at,id LIMIT 8`,[node.id,node.epoch])).rows
-      const result:DeviceFileRequest[]=[]
-      for(const original of rows){
-        const {row,usable}=await this.checked(c,original)
-        if(!usable||row.state!=='queued'||result.length>=capacity)continue
-        await c.query("UPDATE public.device_file_requests SET state='claimed',claimed_at=clock_timestamp() WHERE id=$1",[row.id])
-        result.push({version:1,id:row.id,organizationId:row.organization_id,userId:row.public_user_id,nodeId:row.node_id,nodeEpoch:row.node_epoch,
-          agentId:row.agent_id,grantId:row.workspace_grant_id,workspaceId:row.workspace_ref,operation:row.operation,path:row.path,expiresAt:row.expires_at.getTime()})
-      }
-      return result
-    })
+    return this.devices.withDevice(credential,(c,node)=>this.claimAuthenticated(c,node,limit))
+  }
+  /** The same claim for a device already authenticated on `c`, in this transaction. */
+  async claimAuthenticated(c:PoolClient,node:AuthenticatedDevice,limit=2):Promise<DeviceFileRequest[]>{
+    const inflight=(await c.query("SELECT count(*)::integer AS n FROM public.device_file_requests WHERE node_id=$1 AND node_epoch=$2 AND state='claimed' AND expires_at>clock_timestamp()",[node.id,node.epoch])).rows[0].n
+    const capacity=Math.min(limit,Math.max(0,2-inflight))
+    if(!capacity)return []
+    const rows=(await c.query(`SELECT r.* FROM public.device_file_requests r WHERE node_id=$1 AND node_epoch=$2 AND state='queued'
+      AND (NOT requires_payload OR input_digest IS NULL OR EXISTS(SELECT 1 FROM public.device_file_payloads p WHERE p.request_id=r.id AND p.side='input' AND p.ready))
+      ORDER BY created_at,id LIMIT 8`,[node.id,node.epoch])).rows
+    const result:DeviceFileRequest[]=[]
+    for(const original of rows){
+      const {row,usable}=await this.checked(c,original)
+      if(!usable||row.state!=='queued'||result.length>=capacity)continue
+      await c.query("UPDATE public.device_file_requests SET state='claimed',claimed_at=clock_timestamp() WHERE id=$1",[row.id])
+      result.push({version:1,id:row.id,organizationId:row.organization_id,userId:row.public_user_id,nodeId:row.node_id,nodeEpoch:row.node_epoch,
+        agentId:row.agent_id,grantId:row.workspace_grant_id,workspaceId:row.workspace_ref,operation:row.operation,path:row.path,expiresAt:row.expires_at.getTime()})
+    }
+    return result
   }
   async input(credential:DeviceCredential,id:string){
     const result=await this.devices.withDevice(credential,async(c,node)=>{

@@ -6,7 +6,9 @@ import { readFile, realpath, writeFile, unlink } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { createDesktopNetwork, type DesktopNetwork } from './desktopNetwork.js'
 import { connectHubEvents,connectDurableHubEvents } from './hubEvents.js'
+import type { HubEventsRide } from './hubEventsRide.js'
 import { ensurePrivateDirectory } from '@synbeat/local-workspace/privateStorage'
+import { openDiagnosticLog, silentDiagnosticLog, type DiagnosticLog } from './diagnosticLog.js'
 import { DesktopHubClient, type DesktopIdentity } from './hubClient.js'
 import { loadHubConnection, loadTrustedHttpOrigins, connectionResponse, desktopSupportReport } from './support.js'
 import { currentCodex, discoverCodex, setCodexSelection } from './codexDiscovery.js'
@@ -21,9 +23,12 @@ export interface DeviceHostContext {
   trustedHttpOrigins: string[]
   diagnostics: string[]
   network: DesktopNetwork
+  /** Device-local record of what the app did. Harmless while off. */
+  log: DiagnosticLog
 }
 export interface DeviceHost {
-  startSession(user: DesktopIdentity, client: DesktopHubClient, session: AbortController): Promise<void>
+  /** Starts the session. What comes back can let the app's event feed ride on the session's node channel. */
+  startSession(user: DesktopIdentity, client: DesktopHubClient, session: AbortController): Promise<{ hubEvents?: HubEventsRide } | void>
   closeSession(): Promise<void>
   handle(request: Request): Promise<Response | undefined>
   executionPermission?(): Promise<boolean>
@@ -45,6 +50,14 @@ export async function startDesktop(createDeviceHost?: (context: DeviceHostContex
   await app.whenReady()
   const dataRoot = await realpath(directory)
   ensurePrivateDirectory(dataRoot)
+  // A record of what the app did, so that a failure on a user's computer can be understood
+  // afterwards without reproducing it. It holds categorical facts only and stays off
+  // whenever its folder cannot be kept private to this account.
+  const logDirectory = join(dataRoot, 'logs')
+  let log: DiagnosticLog = silentDiagnosticLog
+  try { mkdirSync(logDirectory, { recursive: true, mode: 0o700 }); ensurePrivateDirectory(logDirectory); log = openDiagnosticLog({ directory: logDirectory }) }
+  catch { log = silentDiagnosticLog }
+  log.write('app.start', { version: app.getVersion(), platform: process.platform, packaged: app.isPackaged })
   const selectionFile = join(dataRoot, 'codex-selection.txt')
   try { setCodexSelection(await readFile(selectionFile, 'utf8')) }
   catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') setCodexSelection('') }
@@ -67,24 +80,26 @@ export async function startDesktop(createDeviceHost?: (context: DeviceHostContex
     window.on('enter-full-screen', () => { if (!window.isDestroyed()) window.webContents.send('synbeat:mac:fullscreen', true) })
     window.on('leave-full-screen', () => { if (!window.isDestroyed()) window.webContents.send('synbeat:mac:fullscreen', false) })
   }
-  const device = await createDeviceHost?.({window, hubRoot, origin, trustedHttpOrigins, diagnostics, network})
+  const device = await createDeviceHost?.({window, hubRoot, origin, trustedHttpOrigins, diagnostics, network, log})
   let stopEvents: (() => void) | undefined
   let sessionLifetime: AbortController | undefined
   const client = new DesktopHubClient(origin, {
     trustedHttpOrigins, cloudOnly: !device, fetch: network.fetch,
     localRequest: async request => device?.handle(request),
     async endSession() {
+      log.write('session.end')
       sessionLifetime?.abort(); sessionLifetime = undefined
       stopEvents?.(); stopEvents = undefined
       await device?.closeSession()
     },
     async startSession(user) {
+      log.write('session.start', { durableEvents: Boolean(user.hub_capabilities?.durable_events), remoteTools: Boolean(user.hub_capabilities?.remote_tool_execution), sharedChats: Boolean(user.hub_capabilities?.shared_private_conversations) })
       const currentSession = new AbortController(); sessionLifetime = currentSession
-      await device?.startSession(user, client, currentSession)
+      const session = await device?.startSession(user, client, currentSession)
       if (currentSession.signal.aborted || window.isDestroyed()) return
       const token = client.userToken()
       if(user.hub_capabilities?.durable_events){
-        stopEvents=connectDurableHubEvents({network,origin,token,signal:currentSession.signal,onMessage:text=>{
+        stopEvents=connectDurableHubEvents({network,origin,token,signal:currentSession.signal,ride:session?.hubEvents,onMessage:text=>{
           if(!window.isDestroyed()&&token===client.userToken())window.webContents.send('synbeat:hub:event',text)
         }})
         return
@@ -101,7 +116,7 @@ export async function startDesktop(createDeviceHost?: (context: DeviceHostContex
     return url.pathname.startsWith('/api/') ? client.proxy(request) : teamContent(request, join(__dirname, 'team'))
   })
   let quitting = false
-  const releaseItems = await createReleaseMenu(window, dataRoot, () => Boolean(device?.busy()))
+  const releaseItems = await createReleaseMenu(window, dataRoot, () => Boolean(device?.busy()), network.fetchUpdate)
   const updates=process.platform !== 'darwin' || !process.env.SYNBEAT_DESKTOP_UPDATE_FEED_URL ? undefined : installUpdateControl({updater:autoUpdater,feed:process.env.SYNBEAT_DESKTOP_UPDATE_FEED_URL,
     trustedDistribution:process.platform==='darwin'&&app.isPackaged&&Boolean(process.env.SYNBEAT_DESKTOP_UPDATE_FEED_URL)&&await isTrustedUpdateDistribution(resolve(process.resourcesPath,'../..')),
     busy:()=>Boolean(device?.busy()),
@@ -149,7 +164,7 @@ export async function startDesktop(createDeviceHost?: (context: DeviceHostContex
       if(selected.canceled||!selected.filePath)return
       const report=desktopSupportReport({appVersion:app.getVersion(),electronVersion:process.versions.electron,nodeVersion:device?.runtime()?.nodeVersion,harnesses:device?.runtime()?.harnesses||[],packaged:app.isPackaged,origin,signedIn:Boolean(client.currentIdentity),diagnostics})
       try{await writeFile(selected.filePath,JSON.stringify(report,null,2),{mode:0o600})}catch{await dialog.showMessageBox(window,{type:'error',message:localText("Could not export diagnostics. Choose another location.", "无法导出诊断信息，请选择其他保存位置。")})}
-    }},...releaseItems(),...(updates ? [{id:'check-updates',label:localText("Check for signed native updates…", "检查原生签名更新…"),click:()=>{void updates.check()}}] : [])]},
+    }},{id:'diagnostics-log',label:localText('Diagnostics log folder…','诊断日志文件夹…'),enabled:log!==silentDiagnosticLog,click:()=>{void shell.openPath(logDirectory).catch(()=>undefined)}},...releaseItems(),...(updates ? [{id:'check-updates',label:localText("Check for signed native updates…", "检查原生签名更新…"),click:()=>{void updates.check()}}] : [])]},
   ]))
   refreshMenu()
   window.webContents.on('ipc-message', (event, channel, language) => {
@@ -166,7 +181,7 @@ export async function startDesktop(createDeviceHost?: (context: DeviceHostContex
   window.webContents.on('did-start-navigation', details => { if (details.isMainFrame && !details.isSameDocument && client.currentIdentity) void client.logout() })
   window.on('closed', () => { void client.logout() })
   app.on('second-instance', () => { if (!window.isDestroyed()) { window.restore(); window.focus() } })
-  app.on('before-quit', event => { if (!quitting) { event.preventDefault(); quitting = true; void client.logout().finally(() => network.dispose().finally(() => app.quit())) } })
+  app.on('before-quit', event => { if (!quitting) { event.preventDefault(); quitting = true; void client.logout().finally(() => log.flush().then(() => network.dispose()).finally(() => app.quit())) } })
   app.on('window-all-closed', () => app.quit())
   await window.loadURL(TEAM_DOCUMENT)
 }

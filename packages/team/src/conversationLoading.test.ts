@@ -1,6 +1,6 @@
 import { setLanguage } from './language'
 import { beforeAll, afterAll, describe, expect, it, vi } from 'vitest'
-import { historyTurnStartedAt, collectConversationMessages, loadSelectedConversation, mergeConversationRows } from './conversationLoading'
+import { agentSessionCacheKey, catchUpTurns, conversationCacheKey, historyTurnStartedAt, collectConversationMessages, loadSelectedConversation, mergeConversationRows } from './conversationLoading'
 
 it('keeps execution duration when SQL saves the entire transcript at completion',()=>{
   const row={run_started_at:'2026-12-01T01:37:30.000Z',created_at:'2026-12-01T01:38:18.350Z'}
@@ -10,6 +10,25 @@ it('keeps execution duration when SQL saves the entire transcript at completion'
 })
 
 describe('conversation loading', () => {
+  it('bridges a multi-page gap in turn order, preserving the revision of the first page', async () => {
+    const rows = (...ids:string[]) => ids.map(run_id => ({run_id}))
+    const first = {items:rows('5','6'),revision:'6',next_cursor:'5'}
+    const read = vi.fn(async (cursor:string) => cursor === '5'
+      ? {items:rows('3','4'),revision:'7',next_cursor:'3'}
+      : {items:rows('1','2'),revision:'7',next_cursor:'1'})
+    expect(await catchUpTurns(first,new Set(['5']),read)).toBe(first)
+    expect(read).not.toHaveBeenCalled()
+    expect(await catchUpTurns(first,new Set(['2']),read)).toEqual({items:rows('1','2','3','4','5','6'),revision:'6',next_cursor:'1'})
+    expect(read.mock.calls).toEqual([['5'],['3']])
+    await expect(catchUpTurns(first,new Set(['2']),async()=>first)).rejects.toThrow()
+  })
+  it('files a private session under the key loadDetail builds for it, apart from other sessions and drafts',()=>{
+    expect(agentSessionCacheKey('agent:a','session-1')).toBe(conversationCacheKey('agent:a',undefined,'session-1'))
+    expect(agentSessionCacheKey('agent:a','session-1')).toBe(JSON.stringify(['agent:a',undefined,'session-1']))
+    expect(agentSessionCacheKey('agent:a','session-1')).not.toBe(agentSessionCacheKey('agent:a','session-2'))
+    expect(conversationCacheKey('room:r','space','')).toBe(conversationCacheKey('room:r','space',''))
+    expect(conversationCacheKey('room:r','space','')).not.toBe(conversationCacheKey('room:r','other',''))
+  })
   it('merges older SQL pages by sequence even when timestamps tie or move backwards',()=>{
     expect(mergeConversationRows([{id:'b',sequence:2,ts:'2026-01-01'}],[{id:'a',sequence:1,ts:'2026-01-02'},{id:'b',sequence:2,ts:'2026-01-01'},{id:'c',sequence:3,ts:'2026-01-01'}]).map(m=>m.id)).toEqual(['a','b','c'])
   })

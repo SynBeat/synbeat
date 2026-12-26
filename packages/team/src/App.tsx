@@ -8,6 +8,8 @@ import { ArchiveCenter } from './components/ArchiveCenter'
 import type { RunNavigation } from './components/RunRecords'
 import { OrganizationDirectory, invitationCode } from './components/OrganizationDirectory'
 import { watchWorkspaceFiles } from './hubConnection'
+import { sessionChangeActions, type SessionChange } from './sessionEvents'
+import { approvalChangedFor, fallbackInterval, hubEvent, hubReconnected } from './hubEventPoll'
 import { RoomInvitationPanel, RoomJoinDialog } from './components/RoomInvitations'
 import { RoomMessageContext } from './components/RoomMessageContext'
 import { isPostgresHub, roomTaskBackend } from './roomExecutionAuthority'
@@ -28,7 +30,7 @@ import { peekWorkspaceDirectory } from './api'
 import { AgentFollowupSettings } from './components/AgentFollowupSettings'
 import { SidePanelProvider } from './components/sidepanel/context'
 import { SidePanelWorkspace } from './components/sidepanel/SidePanelWorkspace'
-import { historyTurnStartedAt, loadSelectedConversation, mergeConversationRows } from './conversationLoading'
+import { agentSessionCacheKey, catchUpTurns, conversationCacheKey, historyTurnStartedAt, loadSelectedConversation, mergeConversationRows } from './conversationLoading'
 import { environmentStatus, preferCloudForNewSession } from './executionEnvironment'
 import { useMobileViewport } from './useMobileViewport'
 import { clearPhoneRoute, readPhoneRoute, usePhoneNavigation, type PhoneView, type SettingsSection } from './usePhoneNavigation'
@@ -41,18 +43,24 @@ import { isConversationVisible, visibleRoomReadSequence } from './conversationVi
 import { isAppVisible, isNativeMobile, mobileHubOrigin } from './mobileNative'
 import { emptySubjectSources, loadSubjectSources } from './subjectSources'
 import { SubjectLoadStatus } from './components/SubjectLoadStatus'
+import { applyStreamFrame, type StreamFrameEntry } from './streamFrame'
+import { measureSince } from './timings'
+import { forgetSession, isSessionDeleted, withoutDeletedSessions, type DeletedSessions } from './sessionTombstones'
+import { clearComposerDrafts, readComposerDraft, subscribeComposerDrafts, useComposerDraft, writeComposerDraft } from './composerDraft'
 import { AgentConversationWelcome } from './components/AgentConversationWelcome'
 import { OfficialModelSettings } from './components/OfficialModelSettings'
 import { Plug } from 'lucide-react'
-import { NativeFolderHistory, NativeHandoff, NativeHistoryDialog, useNativeTranscript } from './components/NativeHistoryDialog'
-import { nativeFolderTarget, otherChatRuntime } from './components/nativeFolderTarget'
+import { NativeFolderHistory, NativeHandoff, NativeHistoryDialog, useNativeTranscript, useCodexWriter } from './components/NativeHistoryDialog'
+import { nativeFolderTarget, otherChatRuntime, returnToNativeChat, unattendedChoice } from './components/nativeFolderTarget'
+import { createRequestSignal } from './requestSignal'
 import { Connectors, useConnections, runtimeName, toolName, useNativeDirectory, NativeDirectoryDialog } from './components/AgentRuntimeBinding'
 import { ExecutionEnvironmentDialog } from './components/ExecutionEnvironment'
 import { DevicesSettings, useMobileDevicePresence } from './components/DeviceWorkspaces'
 import { isPrivateTaskActive, privateRequestId, PrivateEnvironmentTrigger, PrivateExecutionControl, usePrivateExecutionControl, type Control } from './components/PrivateExecutionControl'
 import { privateTaskProgress, privateTaskTiming } from './privateTaskState'
+import { remoteChat } from './api'
 import { useNativeActivity, useNativeWorking } from './components/NativeTaskActivity'
-import { bindingWorkspaceGrantId, conversationTitle, knownModelCapability } from '@synbeat/types'
+import { NATIVE_DRAFT_SESSION_ID, bindingWorkspaceGrantId, conversationTitle, knownModelCapability } from '@synbeat/types'
 import { displayTime } from './displayTime'
 import { lazyFeature } from './components/LazyFeature'
 const TeamFlowModal = lazyFeature(() => import('./components/WorkflowFeatures').then(module => module.TeamFlowModal), 'TeamFlowModal', true)
@@ -241,6 +249,10 @@ type DetailState = {
   roomHasOlder?: boolean
   directRows?:TaskMessage[]
   directHasOlder?:boolean
+  /** Cursor to turns older than those in `messages`; absent once the whole history is loaded. */
+  historyOlder?: string | null
+  /** First user text of the whole session. Untitled sessions take their title from it. */
+  historyLead?: string
   selectedWorkId: string | null
   messages: UiMessage[]
   artifacts: Artifact[]
@@ -262,6 +274,8 @@ type HubRealtimeEvent = {
   sender_user_id?: string
   recipient_user_id?: string
   workspace_id?: string
+  /** For a session change: created, updated or deleted. */
+  state?: string
 }
 
 const emptyDetail: DetailState = { loading: false, workspaceId: null, roomId: null, run: null, runtime: null, roomJobs: [], roomMessages: [], workActivity: [], selectedWorkId: null, messages: [], artifacts: [], files: [], members: [], sessions: [], activeSession: null }
@@ -315,7 +329,7 @@ function RoomPermissionModeSelect({ room, busy, bypassAllowed, cloudModes = fals
   </Popover>
 }
 
-function DirectPermissionModeSelect({ value, nativeTool, bypassAllowed, cloudModes = false, privateModes, cloudSandbox = false, cloudNetwork = false, readOnly = false, busy = false, onChange, onReauthorize }: { value: PermissionMode; nativeTool?:'codex'|'claude-code'; bypassAllowed: boolean; cloudModes?: boolean; privateModes?: PrivateLoopPermissionMode[]; cloudSandbox?: boolean; cloudNetwork?: boolean; readOnly?: boolean; busy?: boolean; onChange: (mode: PermissionMode) => void; onReauthorize?: () => void }) {
+function DirectPermissionModeSelect({ value, nativeTool, nativeFolder, bypassAllowed, cloudModes = false, privateModes, cloudSandbox = false, cloudNetwork = false, readOnly = false, busy = false, onChange, onReauthorize }: { value: PermissionMode; nativeTool?:'codex'|'claude-code'; nativeFolder?:Pick<ReturnType<typeof useNativeDirectory>,'restoring'|'grant'>; bypassAllowed: boolean; cloudModes?: boolean; privateModes?: PrivateLoopPermissionMode[]; cloudSandbox?: boolean; cloudNetwork?: boolean; readOnly?: boolean; busy?: boolean; onChange: (mode: PermissionMode) => void; onReauthorize?: () => void }) {
   const [open,setOpen] = useState(false)
   const nativeChoices:typeof localPermissionModes = [{
     value:'request',label:localText('Request approval','请求批准'),
@@ -323,6 +337,12 @@ function DirectPermissionModeSelect({ value, nativeTool, bypassAllowed, cloudMod
   }]
   if(nativeTool==='codex')nativeChoices.push({value:'full',label:localText('Allow within scope','授权范围内放行'),tone:'danger',
     hint:localText('Approve eligible Codex requests in this chat automatically. Folder and sandbox limits still apply.','自动通过本会话内符合权限的 Codex 请求。目录权限和沙箱限制仍然生效。')})
+  const unattended=unattendedChoice(!!window.synbeatDesktop,value==='auto',!!nativeFolder?.restoring,nativeFolder?.grant)
+  const unavailable=unattended==='restoring'?localText('Restoring the folder. This option will be available once write access is verified.','正在恢复目录，确认可写后即可选择。')
+    :unattended==='missing'?localText('Select a writable folder in the execution environment first.','请先在执行环境中选择可写目录。')
+    :unattended==='read-only'?localText('This folder is read-only. Select a writable folder first.','当前目录只读，请先选择可写目录。'):''
+  if(nativeTool&&unattended!=='hidden')nativeChoices.push({value:'auto',label:localText('Unattended','无人值守'),tone:'danger',
+    hint:unavailable||localText('Confirmed on the computer for this chat until sign-out. Commands can run without approval and may have full system account access.','需要在本机确认，仅本会话有效，退出登录后失效。命令免审批，可能拥有当前系统账号的全部权限。')})
   const choices = nativeTool ? nativeChoices : cloudNetwork ? cloudPermissionModes : privateModes ? privateDevicePermissionModes : permissionChoices(cloudModes)
   const mode = [...choices, ...restrictedPermissionModes, ...cloudPermissionModes].find((item) => item.value === value) || choices[0]
   const scopeHint = readOnly ? localText("This workspace is read-only.", "当前工作空间为只读。") : ''
@@ -335,28 +355,13 @@ function DirectPermissionModeSelect({ value, nativeTool, bypassAllowed, cloudMod
     <PopoverContent side="top" align="start" sideOffset={9} className="w-[310px] p-1.5">
       <div className="px-2 py-1.5"><strong className="block text-xs font-semibold">{localText("Chat permissions", "当前对话权限")}</strong>{scopeHint && <p className="m-0 mt-1 text-[10px] leading-relaxed text-muted-foreground">{scopeHint}</p>}</div>
       <div className="my-1 h-px bg-border" />
-      {(!cloudSandbox || cloudNetwork) && choices.map((item) => <button type="button" key={item.value} disabled={busy || item.value === 'bypass' && !bypassAllowed || Boolean(privateModes && (readOnly || !privateModes.some(mode => mode === item.value)))} className={cn('flex w-full cursor-pointer items-start gap-2 rounded-lg px-2 py-2 text-left transition-colors hover:bg-accent disabled:cursor-default disabled:opacity-55', value === item.value && 'bg-primary/[0.07]', item.tone === 'danger' && 'text-destructive')} onClick={() => { setOpen(false); if (value !== item.value) onChange(item.value) }}>
+      {(!cloudSandbox || cloudNetwork) && choices.map((item) => <button type="button" key={item.value} disabled={busy || Boolean(nativeTool && item.value === 'auto' && unavailable) || item.value === 'bypass' && !bypassAllowed || Boolean(privateModes && (readOnly || !privateModes.some(mode => mode === item.value)))} className={cn('flex w-full cursor-pointer items-start gap-2 rounded-lg px-2 py-2 text-left transition-colors hover:bg-accent disabled:cursor-default disabled:opacity-55', value === item.value && 'bg-primary/[0.07]', item.tone === 'danger' && 'text-destructive')} onClick={() => { setOpen(false); if (value !== item.value) onChange(item.value) }}>
         <span className={cn('mt-0.5 grid size-4 shrink-0 place-items-center rounded-full border', value === item.value ? 'border-primary bg-primary text-primary-foreground' : 'border-input')}>{value === item.value && <Check className="size-2.5" />}</span>
         <span className="min-w-0"><b className="block text-[11px] font-[600]">{item.label}</b><small className="mt-0.5 block text-[9px] leading-relaxed text-muted-foreground">{cloudNetwork && item.value === 'full' ? localText("Allow network access and authorized MCP calls without repeated approval. Sandbox restrictions still apply.", "允许联网和已授权的 MCP 调用，无需逐次批准；仍受沙箱隔离限制。") : cloudNetwork && item.value === 'auto' ? localText("Allow verified low-risk operations automatically. Public network access still needs approval.", "已确认的低风险操作直接处理，公网连接仍须批准。") : item.hint}</small></span>
       </button>)}
       {onReauthorize && <Button variant="ghost" size="sm" className="mt-1 w-full justify-start" onClick={onReauthorize}>{localText("Reauthorize workspace", "重新授权工作空间")}</Button>}
     </PopoverContent>
   </Popover>
-}
-
-function NativePermissionModeSelect({agentId,sessionId,onError,readOnly}:{readOnly?:boolean;agentId:string;sessionId:string;onError:(message:string)=>void}) {
-  const [mode,setMode]=useState<'request'|'full'>('request'),[busy,setBusy]=useState(true)
-  useEffect(()=>{
-    const controller=new AbortController()
-    void api.localNativePermission(agentId,sessionId,controller.signal).then(value=>{if(!controller.signal.aborted){setMode(value.mode);setBusy(false)}})
-      .catch(error=>{if(!controller.signal.aborted)onError(errorText(error))})
-    return()=>controller.abort()
-  },[agentId,sessionId])
-  return <DirectPermissionModeSelect value={mode} nativeTool="codex" readOnly={readOnly} bypassAllowed={false} busy={busy} onChange={value=>{
-    if(value!=='request'&&value!=='full')return
-    setBusy(true)
-    void api.setLocalNativePermission(agentId,sessionId,value).then(result=>setMode(result.mode)).catch(error=>onError(errorText(error))).finally(()=>setBusy(false))
-  }}/>
 }
 
 function avatarText(name: string, agent = false) {
@@ -547,7 +552,7 @@ function SessionRow({ session, current, busy, readOnly, onOpen, onRename, onDele
   return <div className={cn(rowClass, 'group/session')}>
     <button type="button" className="flex min-w-0 flex-1 cursor-pointer items-center gap-[7px] bg-transparent text-left [&_svg]:size-3.5" onClick={onOpen}>
       <MessageCircleMore className="shrink-0" />
-      <b className="truncate text-xs font-[570]">{session.title || tr('untitled')}</b>
+      <b className="min-w-0 line-clamp-2 whitespace-normal text-xs font-[570] [overflow-wrap:anywhere]" title={session.title || undefined}>{session.title || tr('untitled')}</b>
     </button>
     <span className="flex shrink-0 items-center gap-1">
       {readOnly?<small data-testid="history-readonly" title={displayTime(session.created_at)} className="rounded bg-secondary px-1.5 py-0.5 text-[10px] text-muted-foreground">{localText('Read-only','只读')}</small>
@@ -918,7 +923,7 @@ function AgentMessageBody({ message, autoExpand, mentionNames }: { mentionNames?
   const turn = splitAgentTurn(message.blocks, { finalText: message.finalText, running: message.running })
   return <div className="flex w-full min-w-0 max-w-full flex-col gap-2">
     {(turn.process.length > 0 || message.durationMs !== undefined || (message.running && message.blocks.length > 0)) && <ProcessGroup testId={message.execution?'room-execution-process':undefined} blocks={turn.process} answerStarted={Boolean(turn.answer.trim())} durationMs={message.durationMs} startedAt={message.startedAt} running={message.running} autoExpand={autoExpand} renderBlock={(block,index) => renderProcessBlock(block,index,tr)} />}
-    {turn.answer && <div className="min-w-0 max-w-full text-[13px] leading-[1.65]"><ChatMarkdown compact>{turn.answer}</ChatMarkdown></div>}
+    {turn.answer && <div className="min-w-0 max-w-full text-[13px] leading-[1.65]"><ChatMarkdown compact streaming={message.running}>{turn.answer}</ChatMarkdown></div>}
     {message.running && message.blocks.length === 0 && <AgentPending progress={message.progress} startedAt={message.startedAt} />}
     {message.modelRetry && <div role="status" data-testid="model-retry-status" className="my-1 flex items-start gap-1.5 rounded-lg border border-border/80 bg-muted/50 px-2.5 py-2 text-[11px] leading-relaxed text-muted-foreground"><LoaderCircle className="mt-0.5 size-3 shrink-0 animate-spin text-foreground/70" /><div className="min-w-0 flex-1"><span className="font-medium text-foreground/90">{tr('retryCount', {count: message.modelRetry.maxAttempts ? [message.modelRetry.attempt, message.modelRetry.maxAttempts].join('/') : message.modelRetry.attempt})}</span>{(message.modelRetry.error || message.modelRetry.status) && <span className="mt-0.5 block break-words text-muted-foreground">{tr('latestFailure')}{message.modelRetry.error || `HTTP ${message.modelRetry.status}`}</span>}</div></div>}
     {message.stopped && <div role="status" data-testid="run-stopped-card" className="flex flex-col gap-1 rounded-lg border border-border bg-muted/50 px-3 py-2 text-[11px] leading-relaxed text-muted-foreground"><span className="font-medium text-foreground/85">{message.stopped.label}</span>{message.stopped.detail && <span className="break-words text-destructive/90">{message.stopped.detail}</span>}</div>}
@@ -1565,7 +1570,7 @@ function AgentRoomAssetsDialog({ roomId, agent, joined, initialSkills, initialMe
   </Dialog>
 }
 
-function AgentDrawer({ directory, restoringDirectory, executionControl, onOpenEnvironment, onOpenUsage, onReferenceFile, subject, detail, workspace, tab, setTab, onClose, onChanged, filesRevision = 0 }: { directory?:ReturnType<typeof useNativeDirectory>['grant']; restoringDirectory?:boolean; executionControl:Control; onOpenEnvironment?:()=>void; onOpenUsage: () => void; onReferenceFile: (file: ConversationFileReference) => void; subject: Subject; detail: DetailState; workspace: Workspace | undefined; tab: string; setTab: (tab: string) => void; onClose: () => void; onChanged: () => void; filesRevision?: number }) {
+function AgentDrawer({ directory, chatSelection, onReselectProject, restoringDirectory, executionControl, onOpenEnvironment, onOpenUsage, onReferenceFile, subject, detail, workspace, tab, setTab, onClose, onChanged, filesRevision = 0 }: { directory?:Partial<NonNullable<ReturnType<typeof useNativeDirectory>['grant']>> & {id:string;workspace_id:string;workspace_name:string}; onReselectProject?:()=>void; chatSelection?:import('@synbeat/types').NativeRuntimeSelection; restoringDirectory?:boolean; executionControl:Control; onOpenEnvironment?:()=>void; onOpenUsage: () => void; onReferenceFile: (file: ConversationFileReference) => void; subject: Subject; detail: DetailState; workspace: Workspace | undefined; tab: string; setTab: (tab: string) => void; onClose: () => void; onChanged: () => void; filesRevision?: number }) {
   const tr = useMessages()
   const loading = detail.loading || detail.subjectId !== subject.id
   const binding = executionControl.view?.binding
@@ -1574,8 +1579,13 @@ function AgentDrawer({ directory, restoringDirectory, executionControl, onOpenEn
   const webDeviceSession = !window.synbeatDesktop && detail.activeSession?.execution_kind === 'hub-device'
   const native = Boolean(subject.agent?.nativeRuntimeConnectionId)
   const fileGrant = native ? directory : executionControl.view?.device_workspaces?.find(grant => grant.id === bindingWorkspaceGrantId(deviceWorkspace))
-  const remoteFileWorkspace = fileGrant?.file_access ? `device-files:${fileGrant.id}` : undefined
-  const workspaceId = native ? (directory?.workspace_id.match(/^local-(space|agent):/)?directory.workspace_id:remoteFileWorkspace) : executionWorkspace?.id || remoteFileWorkspace || (executionControl.hubManaged || webDeviceSession ? undefined
+  const remoteFileWorkspace = native&&directory?.fileGrantId ? `device-files:${directory.fileGrantId}` : fileGrant?.file_access ? `device-files:${fileGrant.id}` : undefined
+  // Keep any existing folder permissions. Tool-only projects can also be browsed
+  // directly, without creating a shared directory for unrelated agents.
+  const linkedFiles = window.synbeatDesktop && directory?.fileWorkspaceId ? directory.fileWorkspaceId
+    : window.synbeatDesktop && directory?.workspace_id.match(/^local-(space|agent):/) ? directory.workspace_id : remoteFileWorkspace
+  const project = native && !linkedFiles && directory?.workspace_id.startsWith('native-project:') ? chatSelection : undefined
+  const workspaceId = native ? linkedFiles ?? (project ? directory?.workspace_id : undefined) : executionWorkspace?.id || remoteFileWorkspace || (executionControl.hubManaged || webDeviceSession ? undefined
     : detail.activeSession?.workspace_id || detail.workspaceId || workspace?.id)
   const localWorkspace = Boolean(window.synbeatDesktop && workspaceId && /^local-(agent|space):/.test(workspaceId))
   return <aside data-testid="conversation-sidebar" className="conversation-sidebar flex min-h-0 w-[560px] shrink-0 flex-col border-l border-border bg-card shadow-[-12px_0_34px_-28px_rgb(15_23_42/0.35)] max-[1180px]:absolute max-[1180px]:top-0 max-[1180px]:right-0 max-[1180px]:bottom-0 max-[1180px]:z-[8] max-[1180px]:shadow-[-18px_0_48px_-20px_rgb(15_23_42/0.36)]">
@@ -1583,9 +1593,9 @@ function AgentDrawer({ directory, restoringDirectory, executionControl, onOpenEn
     <SidePanelWorkspace renderBuiltin={activeTab => <div className="min-h-0 flex-1 overflow-y-auto p-3.5">
 
       {loading && <div className="flex min-h-[180px] items-center justify-center gap-2 text-xs text-muted-foreground"><LoaderCircle className="size-4 animate-spin" />{tr('uiLoadingAgentDrawer')}</div>}
-      {!loading && activeTab === 'files' && workspaceId && <WorkspaceFilesTab key={workspaceId} locationLabel={native ? directory?.workspace_name : workspaceId.startsWith('device-files:') ? `${fileGrant?.device_name} · ${fileGrant?.workspace_name} · ${fileGrant?.read_only ? tr('uiReadOnly') : tr('uiReadAndWrite')}` : executionWorkspace?.name || binding?.workspace_name || workspace?.name} workspaceId={workspaceId} readOnly={native ? directory?.read_only : workspaceId.startsWith('device-files:') ? fileGrant?.read_only !== false : undefined} sessionId={native && localWorkspace ? undefined : detail.activeSession?.id} title={tr('uiFiles')} onChanged={onChanged} revision={filesRevision} onReferenceFile={native || workspaceId.startsWith('device-files:') ? undefined : onReferenceFile} />}
+      {!loading && activeTab === 'files' && workspaceId && <WorkspaceFilesTab key={workspaceId} project={project} onReselectProject={onReselectProject} locationLabel={native ? directory?.workspace_name : workspaceId.startsWith('device-files:') ? `${fileGrant?.device_name} · ${fileGrant?.workspace_name} · ${fileGrant?.read_only ? tr('uiReadOnly') : tr('uiReadAndWrite')}` : executionWorkspace?.name || binding?.workspace_name || workspace?.name} workspaceId={workspaceId} readOnly={native ? directory?.read_only : workspaceId.startsWith('device-files:') ? fileGrant?.read_only !== false : undefined} sessionId={native && localWorkspace ? undefined : detail.activeSession?.id} title={tr('uiFiles')} onChanged={onChanged} revision={filesRevision} onReferenceFile={native || workspaceId.startsWith('device-files:') ? undefined : onReferenceFile} />}
       {!loading && activeTab === 'files' && !native && !remoteFileWorkspace && detail.activeSession?.device_files_available === false && <p className="mb-2 text-xs text-muted-foreground">{tr('uiThisIsTheLocalWorkspaceFilesOn')}</p>}
-      {!loading && activeTab === 'files' && !workspaceId && !restoringDirectory && (native || executionControl.hubManaged || webDeviceSession) && <p className="text-xs text-muted-foreground">{native ? (window.synbeatDesktop?directory?.workspace_id.startsWith('native-project:')?localText('Only the connected tool can access this project. To browse files here, authorize the folder in Connectors.','此项目仅供当前工具使用。如需浏览文件，请在连接器中单独授权目录。'):localText("Choose a folder above.","请在上方选择工作目录。"):tr("uiOpenTheAppOnTheExecutionDevice")) : deviceWorkspace ? `${tr('uiFilesAreOn')}${deviceWorkspace.device_name}${tr('uiOnThatComputerOpenAgentDetailsExecution')}` : webDeviceSession ? tr('uiOpenTheAppOnTheExecutionDevice') : tr('uiChooseAnExecutionEnvironmentFirst')}</p>}
+      {!loading && activeTab === 'files' && !workspaceId && !restoringDirectory && (native || executionControl.hubManaged || webDeviceSession) && <p className="text-xs text-muted-foreground">{native ? (window.synbeatDesktop?localText("Choose a folder above.","请在上方选择工作目录。"):(directory&&!directory.workspace_id.startsWith('native-project:')?localText('To browse files, enable file access for this folder on the computer.','如需浏览文件，请在电脑上为此目录开启文件访问。'):tr('uiChooseAnExecutionEnvironmentFirst'))) : executionControl.folderIssue ? executionControl.folderIssue.hint : deviceWorkspace ? `${tr('uiFilesAreOn')}${deviceWorkspace.device_name}${tr('uiOnThatComputerOpenAgentDetailsExecution')}` : webDeviceSession ? tr('uiOpenTheAppOnTheExecutionDevice') : tr('uiChooseAnExecutionEnvironmentFirst')}</p>}
       {!loading && activeTab === 'details' && subject.agent && (() => {
         const activeModel = subject.agent.nativeRuntimeConnectionId ? runtimeName(subject.agent) : executionControl.view?.cloud_config?.model || subject.agent.llmModel || tr('uiDefaultModel')
         const overridden = Boolean(executionControl.view?.cloud_config_overridden)
@@ -1608,7 +1618,7 @@ function AgentDrawer({ directory, restoringDirectory, executionControl, onOpenEn
           </div>
           {!subject.agent.nativeRuntimeConnectionId && <AgentUsageSummary agent={subject.agent} onOpen={onOpenUsage} />}
           {!subject.agent.nativeRuntimeConnectionId && <AgentAssets key={subject.agent.id} agentId={subject.agent.id} onChanged={onChanged} />}
-          {workspaceId && !workspaceId.startsWith('device-files:') && (localWorkspace ? <DeferredDetails key={workspaceId} summary={tr('uiWorkspaceCapabilitiesAndMemory')}><LocalWorkspaceMemory workspaceId={workspaceId} onChanged={onChanged} /></DeferredDetails> : <DeferredDetails className="rounded-xl border border-border px-3 py-2" summary={tr('uiWorkspaceCapabilitiesAndMemory')}><div className="pt-2"><CapabilitiesTab key={workspaceId} workspaceId={workspaceId} title={tr('uiWorkspaceCapabilities')} agents={[subject]} onChanged={onChanged} /></div></DeferredDetails>)}
+          {workspaceId && (!native || localWorkspace) && !workspaceId.startsWith('device-files:') && (localWorkspace ? <DeferredDetails key={workspaceId} summary={tr('uiWorkspaceCapabilitiesAndMemory')}><LocalWorkspaceMemory workspaceId={workspaceId} onChanged={onChanged} /></DeferredDetails> : <DeferredDetails className="rounded-xl border border-border px-3 py-2" summary={tr('uiWorkspaceCapabilitiesAndMemory')}><div className="pt-2"><CapabilitiesTab key={workspaceId} workspaceId={workspaceId} title={tr('uiWorkspaceCapabilities')} agents={[subject]} onChanged={onChanged} /></div></DeferredDetails>)}
         </div>
       })()}
     </div>} />
@@ -1628,7 +1638,7 @@ function FileRow({ name, meta, folder = false }: { name: string; meta: string; f
 }
 
 type FileLocation = 'cloud' | 'device'
-type WorkspaceFilesProps = { postgresHub?: boolean; readOnly?: boolean; locationLabel?:string; workspaceId: string; title: string; onChanged: () => void; revision?: number; roomId?: string; sessionId?: string | null; artifacts?: Artifact[]; wide?: boolean; onReferenceFile?: (file: ConversationFileReference) => void; fileLocation?: { value: FileLocation; onChange: (value: FileLocation) => void } }
+type WorkspaceFilesProps = { onReselectProject?:()=>void; project?:import('@synbeat/types').NativeRuntimeSelection; postgresHub?: boolean; readOnly?: boolean; locationLabel?:string; workspaceId: string; title: string; onChanged: () => void; revision?: number; roomId?: string; sessionId?: string | null; artifacts?: Artifact[]; wide?: boolean; onReferenceFile?: (file: ConversationFileReference) => void; fileLocation?: { value: FileLocation; onChange: (value: FileLocation) => void } }
 function WorkspaceFilesTab(props: WorkspaceFilesProps) {
   return props.wide && !props.workspaceId.startsWith('device-files:') ? <WorkspaceFilesCenter {...props} /> : <ConversationFiles key={JSON.stringify([props.workspaceId, props.sessionId || ''])} {...props} />
 }
@@ -1826,13 +1836,20 @@ function RoomWorkspaceFiles({ onReferenceFile, subject, artifacts, onChanged, re
   return <RoomFiles key={`${subject.room!.id}:${subject.room!.workspace_id}`} workspaceId={subject.room!.workspace_id} roomId={subject.room!.id} artifacts={artifacts} onChanged={onChanged} revision={revision} onReferenceFile={onReferenceFile} />
 }
 
+/** An untitled session takes its title from its first user text, shown as agentHistory shows it. */
+function historyLeadText(lead: string | undefined, work?: AgentSession['work_delegation']) {
+  return lead === undefined ? undefined : work && lead === work.prompt ? workAssistantMessage(work) : lead
+}
 function workAssistantMessage(link: NonNullable<AgentSession['work_delegation']>) {
   return (currentLanguage() === 'en' ? `Please handle “${link.title}”. I attached the work requirements${link.files.length ? (currentLanguage() === 'en' ? ` and supporting files (${link.files.length})` : `和 ${link.files.length} 份资料`) : ''}.` : `请帮我处理「${link.title}」。已附上工作要求${link.files.length ? `和 ${link.files.length} 份资料` : ''}。`)
 }
 
-async function readPrivateSessions(agentId: string, signal: AbortSignal) {
-  const { items } = await api.sessions(agentId, signal)
-  return items.filter(session => session.scope !== 'group').sort((a, b) => b.created_at.localeCompare(a.created_at))
+async function readPrivateSessions(agentId: string, signal?: AbortSignal) {
+  const request = createRequestSignal(signal ? undefined : 10000, signal)
+  try {
+    const { items } = await api.sessions(agentId, request.signal)
+    return items.filter(session => session.scope !== 'group').sort((a, b) => b.created_at.localeCompare(a.created_at))
+  } finally { request.dispose() }
 }
 
 function agentHistory(messages: AgentMessage[], subject: Subject, username: string, work?: AgentSession['work_delegation'],liveRunId?:string): UiMessage[] {
@@ -3351,6 +3368,136 @@ function roomConversationMessages(subject: Subject, messages: TaskMessage[], job
   return withRoomStreams(uiMessages, jobs, messages, subject.room.conversation_kind)
 }
 
+const noSubjects: Subject[] = []
+/** Rows of an Agent chat that are mounted at once. The rest are already in memory and mount when
+ *  the reader comes near the top, so opening a long chat costs what its newest rows cost. */
+const TRANSCRIPT_WINDOW = 40
+/** Revealing starts when the first mounted row is this many viewport heights above the reader. */
+const TRANSCRIPT_REVEAL_SCREENS = 1.5
+/** Chats that remember where their mounted rows begin. */
+const TRANSCRIPT_CHAT_MEMORY = 50
+type Kept = { reads: unknown[]; element: ReactNode }
+/** The same element for an item whose row reads nothing new. React leaves a subtree alone when its
+ *  element is the same object, so a draft keystroke no longer renders every row. A reused element keeps
+ *  the closures it was built with: an action a row hands out must read the present through a ref. */
+function kept<K extends object>(cache: WeakMap<K, Kept>, item: K, reads: unknown[], render: () => ReactNode) {
+  const cached = cache.get(item)
+  if (cached && cached.reads.length === reads.length && reads.every((value, index) => value === cached.reads[index])) return cached.element
+  const element = render()
+  cache.set(item, { reads, element })
+  return element
+}
+const transcriptCache = new WeakMap<UiMessage, Kept>()
+const transcriptRow = (message: UiMessage, reads: unknown[], render: () => ReactNode) => kept(transcriptCache, message, reads, render)
+const sidebarCache = new WeakMap<Subject, Kept>()
+const sidebarRow = (subject: Subject, reads: unknown[], render: () => ReactNode) => kept(sidebarCache, subject, reads, render)
+
+type ComposerView = {
+  draft: string
+  mentionIndex: number
+  composingMention: boolean
+  mentionsOpen: boolean
+  showMentions: boolean
+  mentionCandidates: Subject[]
+  setMentionIndex: (index: number) => void
+  setMentionCaret: (caret: number) => void
+  setMentionsOpen: (open: boolean) => void
+  setComposingMention: (composing: boolean) => void
+  updateDraft: (value: string, caret: number) => void
+  openMentions: () => void
+  insertMention: (subject: Subject) => void
+  focusComposer: (value: string, caret: number) => void
+}
+
+/** Everything that follows the draft while it is typed, and the only part of the chat that renders
+ *  on a keystroke. The footer comes from the chat's latest render, so it shows everything else as of
+ *  then; the draft and the mention picker arrive through the argument. */
+function ComposerDraft({ composerKey, mentionable, inRoom, pickedMembers, composerRef, closeRef, resizeKey, awayFromBottom, scrollToBottom, children }: {
+  composerKey: string
+  /** Who can be picked, before the query narrows it. */
+  mentionable: Subject[]
+  inRoom: boolean
+  pickedMembers: { current: Map<string, PickedMember[]> }
+  composerRef: React.RefObject<HTMLTextAreaElement | null>
+  closeRef: { current: () => void }
+  /** Changes when something above the field changes its room, as an approval panel does. */
+  resizeKey: string
+  awayFromBottom: boolean
+  scrollToBottom: () => void
+  children: (view: ComposerView) => ReactNode
+}) {
+  const draft = useComposerDraft(composerKey)
+  const [mentionIndex, setMentionIndex] = useState(0)
+  const [composingMention, setComposingMention] = useState(false)
+  const [mentionCaret, setMentionCaret] = useState(0)
+  const [mentionsOpen, setMentionsOpen] = useState(false)
+  const mentionRange = mentionAt(draft, mentionCaret)
+  const mentionQuery = mentionRange?.query ?? ''
+  const mentionCandidates = useMemo(() => mentionable.filter((subject) => !mentionQuery || subject.name.toLowerCase().includes(mentionQuery) || subject.mentionName?.toLowerCase().includes(mentionQuery) || subject.agent?.createdBy?.toLowerCase().includes(mentionQuery)).slice(0, 8), [mentionable, mentionQuery])
+  const showMentions = Boolean(inRoom && mentionsOpen && !composingMention && mentionRange)
+  useLayoutEffect(() => {
+    if (showMentions) document.getElementById('room-mention-' + mentionIndex)?.scrollIntoView({ block: 'nearest' })
+  }, [showMentions, mentionIndex, mentionQuery])
+  useEffect(() => { setMentionsOpen(false) }, [composerKey])
+  closeRef.current = () => setMentionsOpen(false)
+  const updateDraft = (value: string, caret: number) => {
+    setMentionIndex(0)
+    if (!composerKey) return
+    pickedMembers.current.set(composerKey, rebasePicks(draft, value, pickedMembers.current.get(composerKey) ?? []))
+    writeComposerDraft(composerKey, value)
+    setMentionCaret(caret)
+    setMentionsOpen(Boolean(inRoom && mentionAt(value, caret)))
+  }
+  const pendingCaret = useRef<{ value: string; caret: number; key: string } | null>(null)
+  const focusComposer = (value: string, caret: number) => {
+    pendingCaret.current = { value, caret, key: composerKey }
+  }
+  useLayoutEffect(() => {
+    const pending = pendingCaret.current
+    pendingCaret.current = null
+    if (pending && pending.key === composerKey) {
+      const { value, caret } = pending
+      const field = composerRef.current
+      if (field && field === composerRef.current && field.value === value) {
+        field.focus()
+        field.setSelectionRange(caret, caret)
+      }
+    }
+  })
+  const openMentions = () => {
+    if (!inRoom || !composerKey) return
+    const start = composerRef.current?.selectionStart ?? draft.length
+    const end = composerRef.current?.selectionEnd ?? start
+    const value = draft.slice(0, start) + '@' + draft.slice(end)
+    updateDraft(value, start + 1)
+    focusComposer(value, start + 1)
+  }
+  const insertMention = (subject: Subject) => {
+    if (!inRoom || !composerKey || !mentionRange) return
+    const name = subject.mentionName || subject.name
+    const { value, start, caret } = replaceMention(draft, mentionRange.start, mentionRange.end, name)
+    updateDraft(value, caret)
+    const id = subject.agent?.id ?? subject.member?.user_id
+    if (id) pickedMembers.current.get(composerKey)?.push({ start, name, kind: subject.agent ? 'agent' : 'user', id })
+    setMentionsOpen(false)
+    focusComposer(value, caret)
+  }
+  const previousComposerDraft = useRef({ key: composerKey, draft })
+  useLayoutEffect(() => {
+    const changedDraft = previousComposerDraft.current.key === composerKey && previousComposerDraft.current.draft !== draft
+    previousComposerDraft.current = { key: composerKey, draft }
+    const composer = composerRef.current
+    if (!composer) return
+    composer.style.overflowY = 'hidden'
+    composer.style.height = '0px'
+    composer.style.height = `${Math.min(160, Math.max(48, composer.scrollHeight))}px`
+    composer.style.overflowY = composer.scrollHeight > 160 ? 'auto' : 'hidden'
+    // Keep the latest message pinned in the same paint as composer growth.
+    if (changedDraft && !awayFromBottom) scrollToBottom()
+  }, [draft, composerKey, resizeKey])
+  return <>{children({ draft, mentionIndex, composingMention, mentionsOpen, showMentions, mentionCandidates, setMentionIndex, setMentionCaret, setMentionsOpen, setComposingMention, updateDraft, openMentions, insertMention, focusComposer })}</>
+}
+
 function TeamApp({ identity, onIdentityChange, onLogout }: { identity: Identity; onIdentityChange: (identity: Identity) => void; onLogout: () => void }) {
   const tr = useMessages()
   const language = useLanguage()
@@ -3417,8 +3564,12 @@ function TeamApp({ identity, onIdentityChange, onLogout }: { identity: Identity;
   const [pendingGrants, setPendingGrants] = useState<{ roomId: string; agents: Agent[] } | null>(null)
   const [historyOpen, setHistoryOpen] = useState(false)
   const [historyAgent,setHistoryAgent]=useState('')
-  const [mentionsOpen, setMentionsOpen] = useState(false)
+  // Work-discussion drafts only. A conversation composer keeps its draft outside this render tree
+  // (composerDraft.ts), so typing renders the composer and nothing else.
   const [drafts, setDrafts] = useState<Record<string, string>>({})
+  // The rest of the chat closes the mention picker through this; its state is the composer's.
+  const closeMentions = useRef(() => {})
+  useEffect(() => { clearComposerDrafts() }, [])
   const [attachmentsBySubject, setAttachmentsBySubject] = useState<Record<string, File[]>>({})
   const [workspaceFilesRevision, setWorkspaceFilesRevision] = useState(0)
   const [fileLocation, setFileLocation] = useState<FileLocation>('cloud')
@@ -3480,14 +3631,20 @@ function TeamApp({ identity, onIdentityChange, onLogout }: { identity: Identity;
     setPermissionsAgentId(id)
     setShellView('connectors')
   }
+  const requestedPrivateSessionRef = useRef(new Map<string, string>(initialNavigation?.sessionId && initialNavigation.subjectId.startsWith('agent:') ? [[initialNavigation.subjectId.slice(6), initialNavigation.sessionId]] : []))
+  // Ignore late responses for sessions deleted during this signed-in view.
+  const deletedSessionsRef = useRef<DeletedSessions>(new Map())
+  // The draft is a navigation selection too. Closing Details must not bring back the previous chat.
+  const phoneSession=activeId===`agent:${detail.activeSession?.agent_id}`?detail.activeSession?.id:
+    activeId.startsWith('agent:')&&requestedPrivateSessionRef.current.get(activeId.slice(6))===NATIVE_DRAFT_SESSION_ID?NATIVE_DRAFT_SESSION_ID:undefined
   usePhoneNavigation(mobile && !window.synbeatDesktop, navigationAccount, {
     view: shellView, subjectId: activeId, settingsSection: settingsSection || undefined,
-    sessionId: activeId === `agent:${detail.activeSession?.agent_id}` ? detail.activeSession?.id : undefined,
+    sessionId: phoneSession,
     page: mobileListOpen ? 'list' : drawerOpen ? 'details' : workbenchSubjectId === activeId && Boolean(activeId) ? 'workbench' : 'chat',
   }, route => {
     if (route.sessionId && route.subjectId.startsWith('agent:')) {
       requestedPrivateSessionRef.current.set(route.subjectId.slice(6), route.sessionId)
-      if (activeRef.current?.id === route.subjectId && detailRef.current.activeSession?.id !== route.sessionId) void loadDetailRef.current(activeRef.current, true)
+      if (activeRef.current?.id === route.subjectId && phoneSession !== route.sessionId) void loadDetailRef.current(activeRef.current, true)
     }
     setSettingsSection(route.settingsSection || null)
     setShellView(route.view); setActiveId(route.subjectId); setMobileListOpen(route.page === 'list')
@@ -3522,6 +3679,8 @@ function TeamApp({ identity, onIdentityChange, onLogout }: { identity: Identity;
   // One live stream per Agent, keyed by agent id, so switching conversations
   // never carries another Agent's run state into the composer.
   const liveRunsRef = useRef(new Map<string, LiveAgentRun>())
+  // Stream events update their run at once but reach React once per frame.
+  const streamFrames = useRef(new Map<string, { run: LiveAgentRun; entries: StreamFrameEntry[]; cancel?: () => void }>())
   const [pendingDirect,setPendingDirect]=useState<Record<string,UiMessage>>({})
   const directRequests=useRef(new Map<string,{text:string;id:string;mentionKey?:string;files?:File[];replyId?:string;workDelegationId?:string}>())
   const confirmedDirect=useRef(new Set<string>())
@@ -3537,6 +3696,16 @@ function TeamApp({ identity, onIdentityChange, onLogout }: { identity: Identity;
   const detailReadAbortRef = useRef<AbortController | null>(null)
   useEffect(() => () => { detailRequestRef.current++; detailReadAbortRef.current?.abort() }, [])
   const detailSubjectRef = useRef('')
+  // SQL history is append-only, and a completed turn raises the session
+  // revision in the same transaction. One row is enough to know whether a poll
+  // must read the history again.
+  const historyRevisionRef = useRef(new Map<string, string>())
+  const rememberHistoryRevision = (agentId: string, sessionId: string, revision: unknown) => {
+    if (typeof revision !== 'string' || !revision) return
+    const all = historyRevisionRef.current, key = agentId + ':' + sessionId
+    all.delete(key); all.set(key, revision)
+    if (all.size > 100) all.delete(all.keys().next().value!)
+  }
   // Session-only, bounded history: never persist chat contents in localStorage.
   const conversationCacheRef = useRef(new Map<string, DetailState>())
   const detailCacheKeyRef = useRef('')
@@ -3547,7 +3716,6 @@ function TeamApp({ identity, onIdentityChange, onLogout }: { identity: Identity;
     cache.set(detailCacheKeyRef.current, detail)
     if (cache.size > 20) cache.delete(cache.keys().next().value!)
   }, [detail])
-  const requestedPrivateSessionRef = useRef(new Map<string, string>(initialNavigation?.sessionId && initialNavigation.subjectId.startsWith('agent:') ? [[initialNavigation.subjectId.slice(6), initialNavigation.sessionId]] : []))
   const pendingWorkSessionRef = useRef<{ session: AgentSession; prompt?: string } | null>(null)
   activeIdRef.current = activeId
   const baseActive = subjects.find((subject) => subject.id === activeId) || subjects[0] || null
@@ -3557,17 +3725,40 @@ function TeamApp({ identity, onIdentityChange, onLogout }: { identity: Identity;
     const selectedWork = baseActive.room.work_items.find((item) => item.id === selectedId)
     return { ...baseActive, workItem: selectedWork || undefined }
   }, [baseActive, selectedRoomWorkIds])
+  // Durations only, never contents: selecting a conversation to its first
+  // commit, and, when cached rows were shown at once, to the read behind them.
+  const conversationTiming = useRef({ subject: '', loading: false, start: 0, wall: 0, opened: true, fresh: true })
+  useLayoutEffect(() => {
+    const timing = conversationTiming.current
+    if (!active) { timing.subject = ''; timing.opened = true; return }
+    if (timing.subject !== active.id || (!timing.loading && detail.loading)) {
+      Object.assign(timing, { subject: active.id, start: performance.now(), wall: Date.now(), opened: false, fresh: false })
+    }
+    timing.loading = detail.loading
+  }, [active?.id, detail.loading])
+  useLayoutEffect(() => {
+    const timing = conversationTiming.current
+    if (!active || detail.loading || detail.subjectId !== active.id) return
+    const refreshed = (detail.refreshedAt ?? 0) >= timing.wall
+    if (!timing.opened) { timing.opened = true; timing.fresh = refreshed; measureSince('conversation.open', timing.start); return }
+    if (!timing.fresh && refreshed) { timing.fresh = true; measureSince('conversation.fresh', timing.start) }
+  }, [active?.id, detail.loading, detail.subjectId, detail.refreshedAt])
   // The WebSocket subscription is long-lived. Read the current subject from a
   // ref so ordinary sidebar refreshes do not tear down and recreate the socket.
   const activeRef = useRef<Subject | null>(active)
   activeRef.current = active
   const shellViewRef = useRef(shellView)
   shellViewRef.current = shellView
+  // The conversation list and transcript outlive a visit to another module; what sits around
+  // them is shown only while the Messages module is.
+  const messagesShown = shellView === 'messages'
   const autoOpenWorkbench = useCallback((subjectId: string) => {
     if (activeIdRef.current !== subjectId || shellViewRef.current !== 'messages' || window.matchMedia('(max-width: 760px)').matches || workbenchSubjectRef.current === subjectId) return
     setWorkbenchFocusOnOpen(false); setWorkbenchPage('progress'); setWorkbenchExpanded(false); setWorkbenchSubjectId(subjectId)
   }, [])
   const postgresHub=isPostgresHub(identity.hub_capabilities)
+  // Only a Hub that says so answers `latest=1`; older ones would ignore it.
+  const newestHistory=Boolean(identity.hub_capabilities?.newest_private_history)
   const privateSessionOnHub=postgresHub&&(!window.synbeatDesktop||detail.activeSession?.storage==='hub'||detail.activeSession?.execution_kind==='hub-loop')
   const activeRoomBackend=roomTaskBackend(active?.room, identity.hub_capabilities)
   const roomCloudTasks = useRoomCloudTasks(activeRoomBackend === 'cloud' ? active?.room?.id : undefined, () => { if(active?.room) void loadDetail(active,true) })
@@ -3579,6 +3770,9 @@ function TeamApp({ identity, onIdentityChange, onLogout }: { identity: Identity;
     agents:subjects.flatMap(subject=>subject.agent?[{id:subject.agent.id,name:subject.name}]:[]),
     rooms:subjects.flatMap(subject=>subject.room?[{id:subject.room.id,name:subject.name,workspaceId:subject.room.workspace_id,taskBackend:roomTaskBackend(subject.room, identity.hub_capabilities)}]:[]),
     live:()=>[...liveRunsRef.current.values()].map(run=>({agentId:run.agentId,sessionId:run.sessionId})),
+    roomActivity:Boolean(identity.hub_capabilities?.room_activity),
+    // A Hub that pushes session, job and approval events is read when they arrive, with a slow poll behind.
+    pushedEvents:Boolean(identity.hub_capabilities?.durable_events),
   })
   const activeSessionId = active?.agent && detail.activeSession?.agent_id === active.agent.id ? detail.activeSession.id : ''
   const currentPrivateSessionRef=useRef(activeSessionId);currentPrivateSessionRef.current=activeSessionId
@@ -3599,27 +3793,33 @@ function TeamApp({ identity, onIdentityChange, onLogout }: { identity: Identity;
     if (!(file.workspaceId === expectedWorkspace || (active.room && file.roomId === active.room.id && file.parentWorkspaceId === expectedWorkspace)) || (active.agent && (file.sessionId || '') !== (detail.activeSession?.id || ''))) return
     const reference = fileReferenceText(file)
     if (mobile) setDrawerOpen(false)
-    setDrafts(current => ({ ...current, [composerKey]: [current[composerKey], reference].filter(Boolean).join('\n\n') }))
+    writeComposerDraft(composerKey, [readComposerDraft(composerKey), reference].filter(Boolean).join('\n\n'))
     closeWorkbench()
     requestAnimationFrame(() => composerRef.current?.focus())
   }
   const activeQueuedMessages = active?.agent && activeSessionId
     ? queuedAgentMessages.filter((message) => message.agentId === active.agent!.id && message.sessionId === activeSessionId)
     : []
-  const draft = composerKey ? drafts[composerKey] || '' : ''
-  const previousComposerDraft = useRef({ key: composerKey, draft })
-  useLayoutEffect(() => {
-    const changedDraft = previousComposerDraft.current.key === composerKey && previousComposerDraft.current.draft !== draft
-    previousComposerDraft.current = { key: composerKey, draft }
-    const composer = composerRef.current
-    if (!composer) return
-    composer.style.overflowY = 'hidden'
-    composer.style.height = '0px'
-    composer.style.height = `${Math.min(160, Math.max(48, composer.scrollHeight))}px`
-    composer.style.overflowY = composer.scrollHeight > 160 ? 'auto' : 'hidden'
-    // Keep the latest message pinned in the same paint as composer growth.
-    if (changedDraft && !awayFromBottom) scrollToBottom()
-  }, [draft, composerKey, shellView, approval?.id, roomApproval?.id])
+  // Typing in the composer is followed for as long as it takes to start, not per keystroke. It is
+  // state set from the store, not a subscription the chat renders through: a subscription renders
+  // the chat at once, in the middle of whatever else is being updated. A new chat takes its draft
+  // over before its folder is chosen, and the first message waits for both.
+  const [typingInComposer, setTypingInComposer] = useState(false)
+  const typingKey = useRef(composerKey)
+  useEffect(() => {
+    typingKey.current = composerKey
+    setTypingInComposer(readComposerDraft(composerKey).trim() !== '')
+    return subscribeComposerDrafts(() => setTypingInComposer(readComposerDraft(typingKey.current).trim() !== ''))
+  }, [composerKey])
+  // A new chat takes over the draft typed for the agent. The key it was typed under is emptied
+  // after the render that moves the composer to the chat's own key, so the field never shows an
+  // empty draft between the two.
+  const draftTakenFrom = useRef('')
+  useEffect(() => {
+    if (!draftTakenFrom.current) return
+    writeComposerDraft(draftTakenFrom.current, '')
+    draftTakenFrom.current = ''
+  })
   const attachments = composerKey ? attachmentsBySubject[composerKey] || [] : []
   const privateAttachmentUploads = useRef(new Map<string, { consentId: string; files: File[]; batch: string; paths: string[] }>())
   const activeStreaming = Boolean(active?.agent && streamingAgents.includes(active.agent.id))
@@ -3660,10 +3860,13 @@ function TeamApp({ identity, onIdentityChange, onLogout }: { identity: Identity;
     if (subjectsLoadingRef.current) { subjectsReloadRef.current = true; return }
     subjectsLoadingRef.current = true
     setSubjectsRefreshing(true)
+    const startedAt = performance.now()
+    let rendered = false
     try {
       await loadSubjectSources(subjectSources.current, (data, failures, settled) => {
         // Conversation sources can render while ancillary services are still loading.
         if (!['agents', 'rooms', 'members'].some(key => settled.has(key as 'agents' | 'rooms' | 'members'))) return
+        if (!rendered) { rendered = true; measureSince('roster.first', startedAt) }
         const rosterSettled = ['agents', 'rooms', 'members'].every(key => settled.has(key as 'agents' | 'rooms' | 'members'))
         subjectSources.current = data
         setSubjectLoadErrors(failures)
@@ -3699,6 +3902,7 @@ function TeamApp({ identity, onIdentityChange, onLogout }: { identity: Identity;
       }, identity.organization_id)
     } catch (reason) { setSubjectLoadErrors([errorText(reason)]) }
     finally {
+      measureSince('roster.refresh', startedAt)
       setLoading(false); setSubjectsRefreshing(false); subjectsLoadingRef.current = false
       if (subjectsReloadRef.current) { subjectsReloadRef.current = false; void loadSubjects() }
     }
@@ -3714,6 +3918,35 @@ function TeamApp({ identity, onIdentityChange, onLogout }: { identity: Identity;
     }))
   }, [])
 
+  // A device being offline and a deleted chat can both produce a relay 409.
+  // Only an authoritative list may discard the open chat. Never guess which
+  // other project the user wants, or create a replacement chat on a read.
+  const sessionChecks=useRef(new Map<string,Promise<boolean>>())
+  const reconcileNativeSession=useCallback((subject:Subject,sessionId:string)=>{
+    const agent=subject.agent
+    if(!agent?.nativeRuntimeConnectionId||activeIdRef.current!==subject.id)return Promise.resolve(false)
+    const request=detailRequestRef.current
+    const key=JSON.stringify([subject.id,sessionId,request])
+    const existing=sessionChecks.current.get(key)
+    if(existing)return existing
+    const check=readPrivateSessions(agent.id).then(sessions=>{
+      if(activeIdRef.current!==subject.id||request!==detailRequestRef.current)return false
+      if(sessions.some(row=>row.id===sessionId))return false
+      const selected=currentPrivateSessionRef.current
+      if(selected!==sessionId&&requestedPrivateSessionRef.current.get(agent.id)!==sessionId)return false
+      detailRequestRef.current++
+      detailReadAbortRef.current?.abort()
+      for(const [cacheKey,view] of conversationCacheRef.current)
+        if(view.subjectId===subject.id)conversationCacheRef.current.delete(cacheKey)
+      requestedPrivateSessionRef.current.set(agent.id,NATIVE_DRAFT_SESSION_ID)
+      detailCacheKeyRef.current=JSON.stringify([subject.id,null,NATIVE_DRAFT_SESSION_ID])
+      setDetail({...emptyDetail,subjectId:subject.id,sessions,loading:false,refreshedAt:Date.now()})
+      setError('')
+      return true
+    }).catch(()=>false).finally(()=>sessionChecks.current.delete(key))
+    sessionChecks.current.set(key,check)
+    return check
+  },[])
   const loadDetail = useCallback(async (subject: Subject, silent = false) => {
     if (activeIdRef.current !== subject.id) return
     const requestId = ++detailRequestRef.current
@@ -3726,11 +3959,19 @@ function TeamApp({ identity, onIdentityChange, onLogout }: { identity: Identity;
       if (ownsView()) setDetail(current => {
         if (!ownsView()) return current
         const value = typeof next === 'function' ? next(current) : next
-        return { ...value, subjectId: subject.id, messages: subject.room && JSON.stringify(current.messages) === JSON.stringify(value.messages) ? current.messages : value.messages }
+        // Keep the previous array whenever it still holds the same rows, so a
+        // metadata-only commit does not re-render the whole transcript.
+        const sameMessages = current.messages === value.messages || (current.messages.length === value.messages.length && current.messages.every((message, index) => message === value.messages[index]))
+        return { ...value, subjectId: subject.id, messages: subject.room && sameMessages ? current.messages : value.messages }
       })
     }
-    const selectedSessionId = subject.agent ? requestedPrivateSessionRef.current.get(subject.agent.id) : undefined
-    const cacheKey = JSON.stringify([subject.id, subject.room?.workspace_id, selectedSessionId || ''])
+    // A session that was deleted in the meantime is not asked for again. A retry of a read that
+    // failed because of the deletion would otherwise ask for the same session, and fail the same way.
+    if (subject.agent && isSessionDeleted(deletedSessionsRef.current, subject.agent.id, requestedPrivateSessionRef.current.get(subject.agent.id))) requestedPrivateSessionRef.current.delete(subject.agent.id)
+    const requested = subject.agent ? requestedPrivateSessionRef.current.get(subject.agent.id) : undefined
+    const drafting = requested===NATIVE_DRAFT_SESSION_ID&&!!subject.agent?.nativeRuntimeConnectionId
+    const selectedSessionId = requested===NATIVE_DRAFT_SESSION_ID?undefined:requested
+    const cacheKey = conversationCacheKey(subject.id, subject.room?.workspace_id, drafting?NATIVE_DRAFT_SESSION_ID:selectedSessionId || '')
     const showingSelectedSession = Boolean(selectedSessionId && detailRef.current.subjectId === subject.id && detailRef.current.activeSession?.id === selectedSessionId)
     const switching = detailSubjectRef.current !== subject.id || (detailCacheKeyRef.current !== cacheKey && !showingSelectedSession)
     const cached = cacheKey ? conversationCacheRef.current.get(cacheKey) : undefined
@@ -3748,16 +3989,27 @@ function TeamApp({ identity, onIdentityChange, onLogout }: { identity: Identity;
         const workItem = subject.workItem
         const runId = workItem?.process_run_id
         // Start work status before waiting for message history or secondary files.
-        if (silent) void Promise.all([runId ? api.run(runId, signal) : Promise.resolve(null), runId ? api.runtime(runId, signal).catch(() => null) : Promise.resolve(null), runId ? api.artifacts(runId, signal).catch(() => ({ items: [] })) : Promise.resolve({ items: [] })]).then(([run, runtime, artifacts]) => {
+        // Runtime state and artifacts are legacy routes; the PostgreSQL Hub only serves the run.
+        const legacy = Boolean(runId) && !postgresHub
+        if (silent) void Promise.all([runId ? api.run(runId, signal) : Promise.resolve(null), legacy ? api.runtime(runId!, signal).catch(() => null) : Promise.resolve(null), legacy ? api.artifacts(runId!, signal).catch(() => ({ items: [] })) : Promise.resolve({ items: [] })]).then(([run, runtime, artifacts]) => {
           if (ownsView() && activeRef.current?.workItem?.id === workItem?.id) commitDetail(current => ({ ...current, run, runtime, artifacts: artifacts.items, selectedWorkId: workItem?.id || null }))
         }).catch(() => undefined)
         // History is the critical path. Workbench/files must not hold the chat hostage.
         const messages = await api.roomMessages(subject.room.id, signal, {limit:100})
         if (!ownsView()) return
         messagesLoaded = true
+        // Rows that the live stream appended after this read started are newer
+        // than the page. A refresh must never drop them.
+        const newest = Math.max(0, ...messages.items.map(row => row.sequence || 0))
+        const mergedRows = (current: DetailState) => {
+          const rows = new Map(messages.items.map(row => [row.id, row]))
+          if (current.roomId === subject.room!.id) for (const row of current.roomMessages) if ((row.sequence || 0) > newest) rows.set(row.id, row)
+          return [...rows.values()].sort((a, b) => (a.sequence || 0) - (b.sequence || 0))
+        }
         commitDetail(current => {
           const base = current.roomId === subject.room!.id && current.workspaceId === subject.room!.workspace_id ? current : emptyDetail
-          return { ...base, loading: false, loadError: undefined, refreshedAt: Date.now(), roomId: subject.room!.id, workspaceId: subject.room!.workspace_id, roomHasOlder: messages.has_more, roomMessages: messages.items, roomPinned: messages.pinned, messages: roomConversationMessages(subject, messages.items, base.roomJobs, base.workActivity, [], identity) }
+          const roomMessages = mergedRows(current)
+          return { ...base, loading: false, loadError: undefined, refreshedAt: Date.now(), roomId: subject.room!.id, workspaceId: subject.room!.workspace_id, roomHasOlder: messages.has_more, roomMessages, roomPinned: messages.pinned, messages: roomConversationMessages(subject, roomMessages, base.roomJobs, base.workActivity, [], identity) }
         })
         const [files, roomMembers, workActivity] = await Promise.all([
           api.workspaceFiles(subject.room.workspace_id, undefined, signal).catch(() => ({ files: [] })), api.roomMembers(subject.room.id, signal),
@@ -3779,19 +4031,26 @@ function TeamApp({ identity, onIdentityChange, onLogout }: { identity: Identity;
           try { granted = Array.isArray(JSON.parse(membership.skillGrantsJson || '[]')) ? JSON.parse(membership.skillGrantsJson || '[]').map((item: unknown) => String(item)) : [] } catch { granted = [] }
           return [membership.subject_id, { skills: granted, memory: JSON.parse(membership.memoryGrantsJson || '[]') as string[],version:membership.version,grant_id:membership.grant_id }]
         })) }))
-        commitDetail(current => ({ ...current, loading: false, refreshedAt: Date.now(), roomId: subject.room!.id, workspaceId: subject.room!.workspace_id, roomHasOlder: messages.has_more, roomMessages: messages.items, roomPinned: messages.pinned, workActivity: workActivity.items, messages: roomConversationMessages(subject, messages.items, current.roomJobs, workActivity.items, roomMembers.items, identity), files: files.files, members: humanMembers, sessions: [], activeSession: null }))
+        commitDetail(current => {
+          const roomMessages = mergedRows(current)
+          return { ...current, loading: false, refreshedAt: Date.now(), roomId: subject.room!.id, workspaceId: subject.room!.workspace_id, roomHasOlder: messages.has_more, roomMessages, roomPinned: messages.pinned, workActivity: workActivity.items, messages: roomConversationMessages(subject, roomMessages, current.roomJobs, workActivity.items, roomMembers.items, identity), files: files.files, members: humanMembers, sessions: [], activeSession: null }
+        })
       } else if (subject.agent) {
         const project = agentProjectFor(workspaces, subject.agent.id)
         const loaded = window.synbeatDesktop ? await loadSelectedConversation(
           cached?.activeSession?.id,
-          () => readPrivateSessions(subject.agent!.id, signal),
+          () => readPrivateSessions(subject.agent!.id, signal).then(sessions => withoutDeletedSessions(deletedSessionsRef.current, subject.agent!.id, sessions)),
           sessions => sessions.find(session => session.id === requestedPrivateSessionRef.current.get(subject.agent!.id)) || sessions[0] || null,
-          id => api.sessionMessages(subject.agent!.id, id, signal),
-        ) : await api.conversation(subject.agent.id, selectedSessionId, signal).then(value => ({ sessions: value.items, current: value.current, messages: value.messages }))
-        const { sessions, current } = loaded
+          id => api.sessionHistory(subject.agent!.id, id, signal, newestHistory),
+        ) : await api.conversation(subject.agent.id, selectedSessionId, signal, newestHistory).then(value => ({ sessions: value.items, current: value.current, messages: value.messages }))
+        // This read may have started before another device deleted a session of this agent. What it
+        // brings of that session is left out; the conversation on screen is chosen again from what is left.
+        const sessions = subject.agent ? withoutDeletedSessions(deletedSessionsRef.current, subject.agent.id, loaded.sessions) : loaded.sessions
+        const current=drafting||isSessionDeleted(deletedSessionsRef.current, subject.agent!.id, loaded.current?.id)?null:loaded.current
         const fileWorkspaceId = current?.workspace_id || project?.id
-        const messages = loaded.messages?.items || []
+        const messages = drafting||!current?[]:loaded.messages?.items || []
         if (!ownsView()) return
+        if (current) rememberHistoryRevision(subject.agent.id, current.id, loaded.messages?.revision)
         messagesLoaded = true
         // Re-attach the in-flight streaming bubble when returning to an Agent
         // whose run is still going (loadDetail replaced the whole message list).
@@ -3803,7 +4062,7 @@ function TeamApp({ identity, onIdentityChange, onLogout }: { identity: Identity;
         const durableMessages = liveBelongsHere && live.runId
           ? messages.filter((message) => message.run_id !== live.runId || message===messages.find(row=>row.run_id===live.runId&&row.role==='user'))
           : messages
-        commitDetail({ ...emptyDetail, refreshedAt: Date.now(), workspaceId: fileWorkspaceId || null, sessions, activeSession: current, privateReadCursor: current ? {sessionId:current.id,throughId:Math.max(0,...durableMessages.map(row=>Number(row.id)||0))} : undefined, messages: [...agentHistory(durableMessages, subject, identity.username, current?.work_delegation), ...(liveBelongsHere ? [...(live.segments||[]),live.message,...(live.pendingMessages||[])] : [])], files: [] })
+        commitDetail({ ...emptyDetail, refreshedAt: Date.now(), workspaceId: fileWorkspaceId || null, sessions, activeSession: current, privateReadCursor: current ? {sessionId:current.id,throughId:Math.max(0,...durableMessages.map(row=>Number(row.id)||0))} : undefined, historyOlder: drafting ? null : loaded.messages?.older ?? null, historyLead: historyLeadText(drafting ? undefined : loaded.messages?.lead, current?.work_delegation), messages: [...agentHistory(durableMessages, subject, identity.username, current?.work_delegation), ...(liveBelongsHere ? [...(live.segments||[]),live.message,...(live.pendingMessages||[])] : [])], files: [] })
         // Files are secondary: never delay conversation history for a file listing.
         void (async () => {
           const selected = fileWorkspaceId ? null : await api.conversationWorkspaces('agent', subject.agent!.id).catch(() => null)
@@ -3825,6 +4084,18 @@ function TeamApp({ identity, onIdentityChange, onLogout }: { identity: Identity;
       }
       if (ownsView()) setError('')
     } catch (reason) {
+      if(ownsView()&&subject.agent?.nativeRuntimeConnectionId&&selectedSessionId&&reason instanceof ApiError&&
+        [404,409,410].includes(reason.status)&&await reconcileNativeSession(subject,selectedSessionId))return
+      // A web/phone client can miss a deletion while asleep. Discard only its stale selection
+      // and let the server return the current conversation once, without resending any message.
+      if(ownsView() && subject.agent && !subject.agent.nativeRuntimeConnectionId && selectedSessionId &&
+        requestedPrivateSessionRef.current.get(subject.agent.id)===selectedSessionId &&
+        reason instanceof ApiError && [404,410].includes(reason.status)){
+        requestedPrivateSessionRef.current.delete(subject.agent.id)
+        conversationCacheRef.current.delete(cacheKey)
+        void loadDetailRef.current(subject, true)
+        return
+      }
       if (ownsView()) {
         const denied = reason instanceof ApiError && [401, 403, 404].includes(reason.status)
         if (denied) conversationCacheRef.current.delete(cacheKey)
@@ -3834,7 +4105,7 @@ function TeamApp({ identity, onIdentityChange, onLogout }: { identity: Identity;
         commitDetail(current => ({ ...(denied ? emptyDetail : current), loading: false, roomId: subject.room?.id || null, loadError: message }))
       }
     }
-  }, [identity, markDirectSubjectRead, workspaces, postgresHub])
+  }, [identity, markDirectSubjectRead, workspaces, postgresHub, newestHistory, reconcileNativeSession])
 
   /**
    * A direct-message push only changes the conversation rows (and possibly its
@@ -3845,26 +4116,86 @@ function TeamApp({ identity, onIdentityChange, onLogout }: { identity: Identity;
     if (subject.member) await loadDetail(subject, true)
   }, [loadDetail])
 
+  /**
+   * The Hub said a session of the open agent changed elsewhere: it was created,
+   * renamed or closed, or it received a message or was read on another device.
+   * Only the list of sessions is read again. The conversation on screen keeps
+   * its own refresh, so nothing here touches the transcript.
+   */
+  const listRefresh = useRef<{subjectId:string; requestId:number; pending:boolean} | null>(null)
+  const refreshSessionList = useCallback(async (subject: Subject) => {
+    if (!subject.agent || activeIdRef.current !== subject.id) return
+    const agentId = subject.agent.id
+    const requestId = detailRequestRef.current
+    const running = listRefresh.current
+    if (running?.subjectId === subject.id && running.requestId === requestId) {
+      running.pending = true
+      return
+    }
+    const read = {subjectId:subject.id, requestId, pending:false}
+    listRefresh.current = read
+    const ownsList = () => listRefresh.current === read && activeIdRef.current === subject.id && detailRequestRef.current === requestId
+    try {
+      // One list read per event page, with a single follow-up for events arriving during I/O.
+      await Promise.resolve()
+      do {
+        if (!ownsList()) return
+        read.pending = false
+        const sessions = await readPrivateSessions(agentId).catch(() => undefined)
+        if (!ownsList()) return
+        if (sessions) setDetail(current => current.subjectId === subject.id
+          ? { ...current, sessions: withoutDeletedSessions(deletedSessionsRef.current, agentId, sessions) } : current)
+      } while (read.pending)
+    } finally {
+      if (listRefresh.current === read) listRefresh.current = null
+    }
+  }, [])
+  const refreshSessionListRef = useRef(refreshSessionList); refreshSessionListRef.current = refreshSessionList
+
   const refreshAgentHistoryRef = useRef<() => void>(() => {})
   useEffect(() => {
     if(shellView!=='messages'||!active?.agent||!detail.activeSession||activeStreaming)return
     if(!(identity.hub_capabilities?.shared_private_conversations||detail.activeSession.execution_kind==='hub-device'))return
     const agent=active.agent,session=detail.activeSession,subject=active
     const controller = new AbortController()
-    let disposed=false,fetching=false,pending=false,revision: string | undefined
+    let disposed=false,fetching=false,pending=false,revision=historyRevisionRef.current.get(agent.id+':'+session.id)
     const refresh = async () => {
       if(!isAppVisible()||disposed)return
       if(fetching){pending=true;return}
       fetching=true
       const requestId=detailRequestRef.current
       try {
-        const value=await api.sessionMessages(agent.id,session.id,controller.signal,revision)
+        // One row carries the revision. The history is read again only after a
+        // completed turn raised it, so an idle poll costs a single small request.
+        const current=await api.sessionRevision(agent.id,session.id,controller.signal,revision)
         if(disposed||activeIdRef.current!==subject.id||currentPrivateSessionRef.current!==session.id)return
         // A newer view refresh takes precedence over this background snapshot.
         if(detailRequestRef.current!==requestId){revision=undefined;return}
+        if(current!==undefined&&current===revision)return
+        if(newestHistory){
+          const newest=await api.sessionNewest(agent.id,session.id,controller.signal)
+          if(disposed||detailRequestRef.current!==requestId)return
+          const displayed=new Set(detailRef.current.messages.flatMap(message=>message.runId?[message.runId]:[]))
+          const page=displayed.size ? await catchUpTurns(newest,displayed,after=>api.sessionNewest(agent.id,session.id,controller.signal,after)) : newest
+          if(disposed||activeIdRef.current!==subject.id||currentPrivateSessionRef.current!==session.id)return
+          if(detailRequestRef.current!==requestId){revision=undefined;return}
+          revision=page.revision
+          const shown=new Set(page.items.map(row=>row.run_id)),fresh=agentHistory(page.items,subject,identity.username,session.work_delegation)
+          setDetail(current=>current.subjectId!==subject.id||current.activeSession?.id!==session.id?current:{...current,
+            historyOlder: displayed.size ? current.historyOlder : page.next_cursor ?? null,
+            privateReadCursor:{sessionId:session.id,throughId:Math.max(0,...page.items.map(row=>Number(row.id)||0))},
+            messages:[...current.messages.filter(message=>!(message.runId&&shown.has(message.runId))),...fresh]})
+          return
+        }
+        const value=await api.sessionMessages(agent.id,session.id,controller.signal,revision)
+        if(disposed||activeIdRef.current!==subject.id||currentPrivateSessionRef.current!==session.id)return
+        if(detailRequestRef.current!==requestId){revision=undefined;return}
         revision=value.revision
         if(!value.unchanged)setDetail(current=>({...current,privateReadCursor:{sessionId:session.id,throughId:Math.max(0,...value.items.map(row=>Number(row.id)||0))},messages:agentHistory(value.items,subject,identity.username,session.work_delegation)}))
-      } catch { /* Retry on the next reconciliation, preserving visible history. */ }
+      } catch (reason) {
+        if(!disposed&&reason instanceof ApiError&&[404,410].includes(reason.status)&&agent.nativeRuntimeConnectionId)
+          await reconcileNativeSession(subject,session.id)
+      }
       finally { fetching=false;if(pending&&!disposed){pending=false;void refresh()} }
     }
     const resume=()=>{void refresh()}
@@ -3873,23 +4204,64 @@ function TeamApp({ identity, onIdentityChange, onLogout }: { identity: Identity;
     document.addEventListener('visibilitychange',resume)
     window.addEventListener('synbeat:resume',resume)
     return()=>{disposed=true;controller.abort();clearInterval(timer);document.removeEventListener('visibilitychange',resume);window.removeEventListener('synbeat:resume',resume);refreshAgentHistoryRef.current=()=>{}}
-  },[active?.id,detail.activeSession?.id,activeStreaming,identity.hub_capabilities?.shared_private_conversations,shellView])
+  },[active?.id,detail.activeSession?.id,activeStreaming,identity.hub_capabilities?.shared_private_conversations,newestHistory,shellView])
 
   const creatingEnvironmentSession=useRef(false)
   const [environmentSessionToOpen,setEnvironmentSessionToOpen]=useState<string|null>(null)
   const pendingHubConversation=useRef(new Map<string,string>())
-  const firstHubMessage=useRef<{subjectId:string;sessionId:string;text:string}|null>(null)
+  const firstHubMessage=useRef<{subjectId:string;sessionId:string;text:string;nativeTarget?:string}|null>(null)
   const nativeAgent=active?.agent?.nativeRuntimeConnectionId ? active.agent : undefined
-  const nativeWorking=useNativeWorking(JSON.stringify([identity.organization_id,identity.user_id]))
-  const nativeActivity=useNativeActivity(window.synbeatDesktop&&active?.agent&&detail.activeSession?.agent_id===active.agent.id?active.agent.id:'',detail.activeSession?.id||'')
-  const nativeDirectory=useNativeDirectory(nativeAgent,nativeAgent&&detail.activeSession?.agent_id===nativeAgent.id?detail.activeSession.id:undefined,Boolean(draft.trim()))
+  const nativeOwner=JSON.stringify([identity.organization_id,identity.user_id])
+  const nativeWorking=useNativeWorking(nativeOwner)
+  const remoteAgent=!window.synbeatDesktop&&nativeAgent&&!detail.activeSession?.has_managed_history&&
+    (!detail.activeSession?.native_connection_id||detail.activeSession.native_connection_id===nativeAgent.nativeRuntimeConnectionId)?nativeAgent:undefined
+  const checkSelectedChat=()=>active&&detail.activeSession&&remoteAgent
+    ?reconcileNativeSession(active,detail.activeSession.id):Promise.resolve(false)
+  const nativeActivity=useNativeActivity(
+    (window.synbeatDesktop||remoteAgent)&&active?.agent&&detail.activeSession?.agent_id===active.agent.id?active.agent.id:'',
+    detail.activeSession?.id||'',remoteAgent,checkSelectedChat,
+  )
+  const nativeActivityRef=useRef(nativeActivity);nativeActivityRef.current=nativeActivity
+  // While the chat list is loading there is no draft to restore. In particular
+  // the phone must not queue a second computer request for a placeholder chat.
+  const nativeSession=nativeAgent&&detail.subjectId===active?.id
+    ?activeSessionId||(!detail.loading&&!detail.loadError?NATIVE_DRAFT_SESSION_ID:undefined):undefined
+  const nativeDirectory=useNativeDirectory(nativeAgent,nativeSession,typingInComposer,nativeOwner,!!detail.activeSession?.native_connection_id,
+    nativeSession===detail.activeSession?.id&&nativeActivity.remoteReady)
+  // A project tree refreshes once the task settles, not on every stream frame.
+  const previousNativeTask=useRef<string | undefined>(undefined)
+  useEffect(()=>{
+    const previous=previousNativeTask.current
+    previousNativeTask.current=nativeActivity.active?.task.id
+    if(previous && !nativeActivity.active && nativeActivity.items.some(row=>row.task.id===previous))
+      setWorkspaceFilesRevision(value=>value+1)
+  },[nativeActivity.active?.task.id,nativeActivity.items])
+  const nativeTarget=nativeAgent&&nativeDirectory.grant?JSON.stringify([nativeAgent.id,nativeAgent.nativeRuntimeConnectionId,
+    nativeAgent.nativeRuntimeRevision,nativeDirectory.grant.device_id,nativeDirectory.grant.id]):undefined
+  const draftTargetRef=useRef<string|undefined>(undefined)
+  draftTargetRef.current=nativeSession===NATIVE_DRAFT_SESSION_ID?nativeTarget:undefined
+  const [draftPermission,setDraftPermission]=useState<'request'|'full'|'auto'>('request')
+  const [permissionSaving,setPermissionSaving]=useState(false)
+  useEffect(()=>setDraftPermission('request'),[nativeDirectory.key,nativeDirectory.grant?.id])
+  const changeNativePermission=async(mode:PermissionMode)=>{
+    if(!nativeAgent||!nativeSession||permissionSaving||(mode!=='request'&&mode!=='full'&&mode!=='auto'))return
+    if(mode==='full'&&nativeAgent.nativeHarness==='claude-code')return
+    if(mode==='auto'&&(!window.synbeatDesktop||!nativeDirectory.grant||nativeDirectory.grant.read_only))return
+    if(nativeSession===NATIVE_DRAFT_SESSION_ID){setDraftPermission(mode);return}
+    setPermissionSaving(true)
+    try{
+      const result=await api.setNativePermission(nativeAgent,nativeSession,mode,nativeDirectory.grant?.id)
+      if(activeIdRef.current===active?.id&&detailRef.current.activeSession?.id===nativeSession)nativeActivity.permissionSaved(result.mode)
+    }catch(reason){setError(errorText(reason))}
+    finally{setPermissionSaving(false)}
+  }
   const [nativePending,setNativePending]=useState<{key:string;message:UiMessage;taskId?:string;known:string[]}>()
   const chatOrigin=activeSessionId?(detail.activeSession?.native_connection_id??nativeActivity.items.at(-1)?.task.connectionId):undefined
   const otherRuntime=activeSessionId?otherChatRuntime(nativeAgent?.nativeRuntimeConnectionId,chatOrigin,
     !!detail.activeSession?.has_managed_history||detail.messages.length>0):undefined
-  const privateControl=usePrivateExecutionControl(nativeAgent||otherRuntime?undefined:active?.agent?.id,detail.activeSession,Boolean(identity.hub_capabilities?.private_execution_control),()=>{const current=activeRef.current;if(current?.agent){setWorkspaceFilesRevision(value=>value+1);void loadDetail(current,true)}},active?.agent?`${active.agent.llmProvider||''}:${active.agent.llmModel||''}:${active.agent.revision??''}`:'')
+  const privateControl=usePrivateExecutionControl(nativeAgent||otherRuntime?undefined:active?.agent?.id,detail.activeSession,Boolean(identity.hub_capabilities?.private_execution_control),()=>{const current=activeRef.current;if(current?.agent){setWorkspaceFilesRevision(value=>value+1);void loadDetail(current,true)}},active?.agent?`${active.agent.llmProvider||''}:${active.agent.llmModel||''}:${active.agent.revision??''}`:'',Boolean(identity.hub_capabilities?.durable_events))
   useEffect(() => {
-    if (environmentSessionToOpen && (privateControl.eligible || nativeAgent) && detail.activeSession?.id === environmentSessionToOpen) {
+    if (environmentSessionToOpen && (privateControl.eligible || nativeAgent) && (nativeAgent?nativeSession:detail.activeSession?.id) === environmentSessionToOpen) {
       if(nativeAgent)nativeDirectory.setOpen(true)
       else privateControl.setEnvironmentOpen(true)
       setEnvironmentSessionToOpen(null)
@@ -3959,7 +4331,7 @@ function TeamApp({ identity, onIdentityChange, onLogout }: { identity: Identity;
     void readPrivateSessions(historyAgentId, controller.signal).then(sessions => {
       setDetail(current => {
         if (controller.signal.aborted || activeIdRef.current !== subjectId || current.subjectId !== subjectId || current.sessions !== previousSessions) return current
-        return { ...current, sessions: sessions }
+        return { ...current, sessions: withoutDeletedSessions(deletedSessionsRef.current, historyAgentId, sessions) }
       })
     }).catch(() => { /* Keep the displayed history when the refresh fails. */ })
     return () => controller.abort()
@@ -3981,6 +4353,22 @@ function TeamApp({ identity, onIdentityChange, onLogout }: { identity: Identity;
         })
       }catch(reason){if(activeIdRef.current===subject.id&&detailRequestRef.current===revision)setError(errorText(reason))}
       finally{setLoadingOlder(false)}
+      return
+    }
+    if (active?.agent && detail.subjectId === active.id && detail.historyOlder && !loadingOlder) {
+      const subject = active, agentId = active.agent.id, sessionId = detail.activeSession?.id, revision = detailRequestRef.current
+      if (!sessionId) return
+      setLoadingOlder(true)
+      try {
+        // Whole turns that end right before the ones shown.
+        const page = await api.sessionNewest(agentId, sessionId, undefined, detail.historyOlder)
+        if (activeIdRef.current !== subject.id || detailRequestRef.current !== revision) return
+        setDetail(value => {
+          if (activeIdRef.current !== subject.id || detailRequestRef.current !== revision || value.activeSession?.id !== sessionId) return value
+          return { ...value, historyOlder: page.next_cursor ?? null, messages: [...agentHistory(page.items, subject, identity.username, value.activeSession.work_delegation), ...value.messages] }
+        })
+      } catch (reason) { if (activeIdRef.current === subject.id && detailRequestRef.current === revision) setError(errorText(reason)) }
+      finally { setLoadingOlder(false) }
       return
     }
     if (!active?.room || loadingOlder) return
@@ -4008,13 +4396,25 @@ function TeamApp({ identity, onIdentityChange, onLogout }: { identity: Identity;
   refreshDirectConversationRef.current = refreshDirectConversation
 
   useEffect(() => { void loadSubjects() }, [loadSubjects])
-  useEffect(() => {
-    const resume = () => {
+  // Resume signals arrive in bursts: visibility, network, the socket reconnecting
+  // and replaying. Reconcile the directory and the open chat once per burst.
+  const reconcileTimer=useRef<ReturnType<typeof setTimeout>|undefined>(undefined)
+  const scheduleReconcile=useCallback(()=>{
+    if(reconcileTimer.current!==undefined)return
+    reconcileTimer.current=setTimeout(()=>{
+      reconcileTimer.current=undefined
       if(!isAppVisible())return
-      void loadSubjects()
+      void loadSubjectsRef.current()
       const current=activeRef.current
-      if(current?.room)void loadDetailRef.current(current,true)
-    }
+      if(current?.room||current?.workItem)void loadDetailRef.current(current,true)
+      if(current?.member)void refreshDirectConversationRef.current(current)
+      if(current?.agent)refreshAgentHistoryRef.current()
+    },400)
+  },[])
+  const scheduleReconcileRef=useRef(scheduleReconcile)
+  scheduleReconcileRef.current=scheduleReconcile
+  useEffect(() => {
+    const resume = () => { if(isAppVisible())scheduleReconcileRef.current() }
     window.addEventListener('synbeat:resume', resume)
     window.addEventListener('online', resume)
     document.addEventListener('visibilitychange', resume)
@@ -4022,8 +4422,9 @@ function TeamApp({ identity, onIdentityChange, onLogout }: { identity: Identity;
       window.removeEventListener('synbeat:resume', resume)
       window.removeEventListener('online', resume)
       document.removeEventListener('visibilitychange', resume)
+      clearTimeout(reconcileTimer.current)
     }
-  }, [loadSubjects])
+  }, [])
   useLayoutEffect(() => { if (active) void loadDetail(active) }, [active?.id, active?.room?.workspace_id])
   // Selecting work changes the workbench, never the room's message history.
   useEffect(() => {
@@ -4037,20 +4438,25 @@ function TeamApp({ identity, onIdentityChange, onLogout }: { identity: Identity;
       if (ownsWork()) setDetail(current => ({ ...current, selectedWorkId: workId, run, runtime: null, artifacts: [] }))
       return run
     })
-    void Promise.all([runRequest, api.runtime(runId, controller.signal).catch(() => null), api.artifacts(runId, controller.signal).catch(() => ({ items: [] }))]).then(([run, runtime, artifacts]) => {
+    // Runtime state and artifacts are legacy routes; the PostgreSQL Hub only serves the run.
+    void Promise.all([runRequest, postgresHub ? Promise.resolve(null) : api.runtime(runId, controller.signal).catch(() => null), postgresHub ? Promise.resolve({ items: [] as Artifact[] }) : api.artifacts(runId, controller.signal).catch(() => ({ items: [] }))]).then(([run, runtime, artifacts]) => {
       if (!ownsWork()) return
       setDetail(current => ({ ...current, selectedWorkId: workId, run, runtime, artifacts: artifacts.items }))
     }).catch(reason => { if (ownsWork()) { setError(errorText(reason)); setDetail(current => ({ ...current, selectedWorkId: workId, run: null, runtime: null, artifacts: [] })) } })
     return () => controller.abort()
-  }, [active?.id, active?.workItem?.id, active?.room?.workspace_id])
+  }, [active?.id, active?.workItem?.id, active?.room?.workspace_id, postgresHub])
   useEffect(() => { workbenchViewGeneration.current++; setWorkbenchPage('progress'); setWorkbenchFocusOnOpen(true); setWorkbenchSubjectId(current => current === active?.id ? current : null); setWorkbenchExpanded(false); if (mobile) setDrawerOpen(false); if (previousActiveSubject.current) setMobileListOpen(false); previousActiveSubject.current = active?.id || ''; setReplyTo(null); setHighlightedId(''); setRelayDraft(null) }, [active?.id])
   const refreshRoomProgressRef = useRef<() => void>(() => {})
+  // Where the Hub pushes events, the timer of a poll only covers an event that was missed.
+  const pushed = Boolean(identity.hub_capabilities?.durable_events)
   useEffect(() => {
     if (shellView !== 'messages' || !active?.room || activeRoomBackend !== 'legacy') return
     const subject = active, roomId = active.room.id
     let disposed = false, fetching = false
     let timer: ReturnType<typeof setTimeout>
     // This poll owns job history; loadDetail must not fetch the same transcript.
+    // An event for this room starts a poll at once (refreshRoomProgress), so the
+    // timer below is only the fallback for a missed one.
     const cached = detailRef.current.roomId === roomId ? detailRef.current : undefined
     let previous = new Map<string, string>(cached?.roomJobs.map(job => [job.id, job.status]))
     let revision = cached?.roomJobsRevision
@@ -4070,12 +4476,12 @@ function TeamApp({ identity, onIdentityChange, onLogout }: { identity: Identity;
         setDetail(current => current.roomId === roomId ? { ...current, roomJobs: items, roomJobsRevision: result.revision, messages: withRoomStreams(current.messages, items, current.roomMessages, subject.room!.conversation_kind) } : current)
         if (ended) void loadDetailRef.current(activeRef.current?.id === subject.id ? activeRef.current : subject, true)
       } catch { /* Keep the current progress until the connection recovers. */ }
-      finally { fetching = false; if (!disposed) timer = setTimeout(() => void poll(), [...previous.values()].some(status => ['running', 'cancel_requested', 'queued', 'retry_wait'].includes(status)) ? 1200 : 10_000) }
+      finally { fetching = false; if (!disposed) timer = setTimeout(() => void poll(), [...previous.values()].some(status => ['running', 'cancel_requested', 'queued', 'retry_wait'].includes(status)) ? fallbackInterval(pushed, 5000, 1200) : fallbackInterval(pushed, 30_000, 10_000)) }
     }
     refreshRoomProgressRef.current = () => { void poll() }
     void poll()
     return () => { disposed = true; clearTimeout(timer); refreshRoomProgressRef.current = () => {} }
-  }, [active?.id, shellView, activeRoomBackend])
+  }, [active?.id, shellView, activeRoomBackend, pushed])
   useEffect(() => {
     let rosterTimer: ReturnType<typeof setTimeout> | undefined
     let workDetailTimer:ReturnType<typeof setTimeout>|undefined
@@ -4118,8 +4524,21 @@ function TeamApp({ identity, onIdentityChange, onLogout }: { identity: Identity;
       return
     }
 
-    if (data.type === 'agent.history.changed') {
-      if(current?.agent?.id===data.agent_id&&currentPrivateSessionRef.current===data.session_id)refreshAgentHistoryRef.current()
+    if (data.type === 'session.changed') {
+      // The Hub said a session of this account changed on another device or by an
+      // agent. What is read again depends only on what is on screen.
+      const view = { agentId: current?.agent?.id, sessionId: currentPrivateSessionRef.current }
+      if (sessionChangeActions(data as SessionChange, view).directory) scheduleRoster()
+      sessionChangedRef.current(data as SessionChange)
+      return
+    }
+    if (data.type === 'binding.changed' || data.type === 'device.changed') {
+      // The Hub said that the execution settings of a session changed on another
+      // device, or that a computer of this account was registered, replaced or
+      // revoked. The open control listens for these events itself. The directory
+      // lists computers and agents with their settings, so it is read again when
+      // the change is not in the agent being read.
+      if (data.type === 'device.changed' || data.agent_id !== current?.agent?.id) scheduleRoster()
       return
     }
     if (data.type === 'team.room.agent_job') {
@@ -4133,13 +4552,7 @@ function TeamApp({ identity, onIdentityChange, onLogout }: { identity: Identity;
 
     if (data.type === 'team.organization.changed') { void loadSubjectsRef.current(); return }
     if (data.type === 'team.direct.read' || data.type === 'team.room.read' || data.type === 'notification.changed' || data.type === 'work_item.read') { scheduleRoster(); return }
-    if (data.type === 'hub.reconnected') {
-      void loadSubjectsRef.current()
-      if(current?.member)void refreshDirectConversationRef.current(current)
-      if(current?.agent)refreshAgentHistoryRef.current()
-      if(current?.room||current?.workItem)void loadDetailRef.current(current,true)
-      return
-    }
+    if (data.type === 'hub.reconnected') { scheduleReconcileRef.current(); return }
     if (data.type === 'team.direct.message') {
       const peer=data.sender_user_id===identity.user_id?data.recipient_user_id:data.sender_user_id
       if(!peer||![data.sender_user_id,data.recipient_user_id].includes(identity.user_id))return
@@ -4210,14 +4623,21 @@ function TeamApp({ identity, onIdentityChange, onLogout }: { identity: Identity;
     if ((!deviceApprovalActive&&!activeStreaming&&!agentActivity.some(item=>item.subjectId===active?.id&&item.sessionId===detail.activeSession?.id)) || !active?.agent || !detail.activeSession) { setApproval(null); return }
     let disposed = false
     let timer: ReturnType<typeof setTimeout>
-    const poll = async () => {
+    const read = async () => {
       try { const result = await api.approvals(active.agent!.id, detail.activeSession!.id); if (!disposed) setApproval(result.items[0] || null) }
       catch { /* The live run remains authoritative during a transient polling failure. */ }
-      if (!disposed) timer = setTimeout(() => void poll(), 900)
     }
+    const poll = async () => { await read(); if (!disposed) timer = setTimeout(() => void poll(), fallbackInterval(pushed, 4000, 900)) }
+    // The Hub says when an approval of this session appears or is settled. A read
+    // here is one request on its own: the timer keeps the one steady sequence.
+    const wake = (event: Event) => {
+      const data = hubEvent(event)
+      if (hubReconnected(data) || approvalChangedFor(data, { agentId: active.agent!.id, sessionId: detail.activeSession!.id })) void read()
+    }
+    window.addEventListener('synbeat:hub-event', wake)
     void poll()
-    return () => { disposed = true; clearTimeout(timer) }
-  }, [active?.id, detail.activeSession?.id, activeStreaming, deviceApprovalActive, agentActivity.some(item=>item.subjectId===active?.id&&item.sessionId===detail.activeSession?.id)])
+    return () => { disposed = true; clearTimeout(timer); window.removeEventListener('synbeat:hub-event', wake) }
+  }, [active?.id, detail.activeSession?.id, activeStreaming, deviceApprovalActive, pushed, agentActivity.some(item=>item.subjectId===active?.id&&item.sessionId===detail.activeSession?.id)])
 
   // A room Agent runs headless in the background; without this poll a pending
   // tool approval would sit invisible until its timeout and the room would
@@ -4226,35 +4646,37 @@ function TeamApp({ identity, onIdentityChange, onLogout }: { identity: Identity;
     if (shellView !== 'messages' || !active?.room || activeRoomBackend !== 'legacy') { setRoomApproval(null); return }
     let disposed = false
     let timer: ReturnType<typeof setTimeout>
-    const poll = async () => {
+    const read = async () => {
       const accessRevision=roomAccessRevisionRef.current
       try { const result = await api.roomApprovals(active.room!.id); if (!disposed&&accessRevision===roomAccessRevisionRef.current) setRoomApproval(result.items[0] || null); if(window.synbeatDesktop){const permission=await api.localRoomPermissions(active.room!.id);if(!disposed&&accessRevision===roomAccessRevisionRef.current)setLocalRoomPermissionModes(current=>({...current,[active.room!.id]:permission.mode}))} }
       catch { /* Keep the last known approval during a transient polling failure. */ }
-      if (!disposed) timer = setTimeout(() => void poll(), 1500)
     }
+    const poll = async () => { await read(); if (!disposed) timer = setTimeout(() => void poll(), fallbackInterval(pushed, 5000, 1500)) }
+    // The Hub says when an approval of this room appears or is settled.
+    const wake = (event: Event) => {
+      const data = hubEvent(event)
+      if (hubReconnected(data) || approvalChangedFor(data, { roomId: active.room!.id })) void read()
+    }
+    window.addEventListener('synbeat:hub-event', wake)
     void poll()
-    return () => { disposed = true; clearTimeout(timer) }
-  }, [active?.id, shellView, activeRoomBackend])
+    return () => { disposed = true; clearTimeout(timer); window.removeEventListener('synbeat:hub-event', wake) }
+  }, [active?.id, shellView, activeRoomBackend, pushed])
 
   const visibleSubjects = useMemo(() => subjects.filter((subject) => {
     const needle = query.trim().toLowerCase()
     return (subject.kind !== 'human' || subject.recent) && (!needle || `${subject.name} ${subject.preview}`.toLowerCase().includes(needle))
   }), [query, subjects])
-  const [mentionIndex,setMentionIndex]=useState(0)
-  const [composingMention,setComposingMention]=useState(false)
-  const [mentionCaret,setMentionCaret]=useState(0)
   const pickedMembers=useRef(new Map<string,PickedMember[]>())
-  const mentionRange=mentionAt(draft,mentionCaret)
-  const mentionQuery=mentionRange?.query??''
   const joinedAgentIds = active?.room ? groupAgents[active.room.id] || [] : []
-  const roomAgents = active?.room ? groupAgentSubjects[active.room.id] || [] : []
+  const roomAgents = active?.room ? groupAgentSubjects[active.room.id] || noSubjects : noSubjects
   const mentionNames=useMemo(()=>active?.room?[...roomAgents.map(a=>a.name),...detail.members.map(m=>m.username)]:undefined,[active?.room,roomAgents,detail.members])
-  const mentionCandidates = useMemo(() => [...roomAgents, ...subjects].filter((subject, index, all) => all.findIndex((item) => item.id === subject.id) === index).filter((subject) => {
+  // Who can be picked in this room. The composer narrows the list by what was typed.
+  const mentionable = useMemo(() => [...roomAgents, ...subjects].filter((subject, index, all) => all.findIndex((item) => item.id === subject.id) === index).filter((subject) => {
     if (subject.kind === 'team') return false
     if (active?.room && subject.agent && !joinedAgentIds.includes(subject.agent.id)) return false
     if (active?.room && subject.member && !detail.members.some((member) => member.user_id === subject.member?.user_id)) return false
-    return !mentionQuery || subject.name.toLowerCase().includes(mentionQuery) || subject.mentionName?.toLowerCase().includes(mentionQuery) || subject.agent?.createdBy?.toLowerCase().includes(mentionQuery)
-  }).slice(0, 8), [active?.id, detail.members, joinedAgentIds, mentionQuery, subjects, roomAgents])
+    return true
+  }), [active?.id, detail.members, joinedAgentIds, subjects, roomAgents])
 
 
   const removeGroupAgent = async (agentId: string) => {
@@ -4323,60 +4745,36 @@ function TeamApp({ identity, onIdentityChange, onLogout }: { identity: Identity;
     setAssetDialog(null)
   }
 
-  const showMentions=Boolean(active?.room&&mentionsOpen&&!composingMention&&mentionRange)
-  useLayoutEffect(()=>{
-    if(showMentions) document.getElementById('room-mention-'+mentionIndex)?.scrollIntoView({block:'nearest'})
-  },[showMentions,mentionIndex,mentionQuery])
-  useEffect(()=>{setMentionsOpen(false)},[composerKey])
-  const updateDraft = (value:string,caret:number) => {
-    setMentionIndex(0)
-    if (!active || !composerKey) return
-    pickedMembers.current.set(composerKey,rebasePicks(draft,value,pickedMembers.current.get(composerKey)??[]))
-    setDrafts(current=>({...current,[composerKey]:value}))
-    setMentionCaret(caret)
-    setMentionsOpen(Boolean(active.room&&mentionAt(value,caret)))
+  // Tokens arrive faster than the display refreshes. Each event still updates its
+  // run immediately; the transcript commit is merged so the list renders once per frame.
+  const flushStreamFrame = (agentId: string) => {
+    const pending = streamFrames.current.get(agentId)
+    if (!pending) return
+    streamFrames.current.delete(agentId)
+    pending.cancel?.()
+    const { entries, run } = pending
+    setDetail(current => {
+      const messages = applyStreamFrame(current.messages, entries, run.message,
+        entry => activeIdRef.current === `agent:${agentId}` && current.activeSession?.id === entry.sessionId, applyAgentEvent)
+      return messages === current.messages ? current : { ...current, messages }
+    })
   }
-
-  const pendingCaret=useRef<{value:string;caret:number;key:string}|null>(null)
-  const focusComposer=(value:string,caret:number)=>{
-    pendingCaret.current={value,caret,key:composerKey}
-  }
-  useLayoutEffect(()=>{
-    const pending=pendingCaret.current
-    pendingCaret.current=null
-    if(pending&&pending.key===composerKey) {
-      const {value,caret}=pending
-      const field=composerRef.current
-      if(field&&field===composerRef.current&&field.value===value) {
-        field.focus()
-        field.setSelectionRange(caret,caret)
-      }
-    }
-  })
-
-  const openMentions = () => {
-    if (!active?.room || !composerKey) return
-    const start=composerRef.current?.selectionStart??draft.length
-    const end=composerRef.current?.selectionEnd??start
-    const value=draft.slice(0,start)+'@'+draft.slice(end)
-    updateDraft(value,start+1)
-    focusComposer(value,start+1)
-  }
-
-  const insertMention = (subject: Subject) => {
-    if (!active?.room || !composerKey || !mentionRange) return
-    const name=subject.mentionName||subject.name
-    const {value,start,caret}=replaceMention(draft,mentionRange.start,mentionRange.end,name)
-    updateDraft(value,caret)
-    const id=subject.agent?.id??subject.member?.user_id
-    if(id) pickedMembers.current.get(composerKey)?.push({start,name,kind:subject.agent?'agent':'user',id})
-    setMentionsOpen(false)
-    focusComposer(value,caret)
+  const scheduleStreamFrame = (agentId: string, run: LiveAgentRun, entry: StreamFrameEntry) => {
+    let pending = streamFrames.current.get(agentId)
+    // A replacement stream never inherits the previous run's uncommitted events.
+    if (pending && pending.run !== run) { flushStreamFrame(agentId); pending = undefined }
+    pending ??= { run, entries: [], cancel: undefined }
+    pending.entries.push(entry)
+    streamFrames.current.set(agentId, pending)
+    if (pending.cancel) return
+    if (typeof requestAnimationFrame === 'function') { const handle = requestAnimationFrame(() => flushStreamFrame(agentId)); pending.cancel = () => cancelAnimationFrame(handle) }
+    else { const handle = setTimeout(() => flushStreamFrame(agentId), 16); pending.cancel = () => clearTimeout(handle) }
   }
 
   const finishStreaming = (agentId: string, streamId:string) => {
     const run = liveRunsRef.current.get(agentId)
     if(!run||run.streamId!==streamId)return
+    flushStreamFrame(agentId)
     if(activeIdRef.current!==`agent:${agentId}`||!conversationVisibleRef.current||!isAppVisible())setAgentUnread(current=>({...current,[`agent:${agentId}`]:(current[`agent:${agentId}`]||0)+1}))
     if(run?.pendingMessages?.length){const ids=new Set(run.pendingMessages.map(message=>message.id));setDetail(current=>({...current,messages:current.messages.map(message=>ids.has(message.id)?{...message,delivery:'undelivered'}:message)}))}
     liveRunsRef.current.delete(agentId)
@@ -4390,6 +4788,7 @@ function TeamApp({ identity, onIdentityChange, onLogout }: { identity: Identity;
     if (['tool_result','run.completed','run.failed','run.cancelled'].includes(eventType)) setWorkspaceFilesRevision(value => value + 1)
     if (eventType === 'run.started') {run.runId = String(data.run_id || '');run.segmentStartedAt=Date.now()}
     if(eventType==='run.snapshot'&&Array.isArray(data.messages)){
+      flushStreamFrame(agentId)
       const subject=subjects.find(subject=>subject.agent?.id===agentId)
       if(subject){
         const rows=data.messages as AgentMessage[],firstUser=rows.findIndex(row=>row.role==='user')
@@ -4407,6 +4806,7 @@ function TeamApp({ identity, onIdentityChange, onLogout }: { identity: Identity;
       }
     }
     if(eventType==='message.queued'){
+      flushStreamFrame(agentId)
       const now=String(data.created_at||new Date().toISOString()),requestId=String(data.request_id)
       acknowledgeSteering(requestId)
       if(run.pendingMessages?.some(message=>message.id===`queued:${requestId}`)||run.segments?.some(message=>message.steeringRequestId===requestId))return
@@ -4416,6 +4816,7 @@ function TeamApp({ identity, onIdentityChange, onLogout }: { identity: Identity;
       return
     }
     if(eventType==='message.accepted'){
+      flushStreamFrame(agentId)
       const now=String(data.created_at||new Date().toISOString()),requestId=String(data.request_id||crypto.randomUUID())
       acknowledgeSteering(requestId)
       if(run.segments?.some(message=>message.steeringRequestId===requestId))return
@@ -4429,6 +4830,7 @@ function TeamApp({ identity, onIdentityChange, onLogout }: { identity: Identity;
       return
     }
     if(eventType==='run.cancelled'){
+      flushStreamFrame(agentId)
       run.segments=(run.segments||[]).map(message=>message.blocks?{...message,blocks:finishAgentTools(message.blocks,'cancelled')}:message)
       const previousIds=new Set(run.segments.map(message=>message.id))
       setDetail(current=>activeIdRef.current!==`agent:${agentId}`||current.activeSession?.id!==run.sessionId?current:{...current,messages:current.messages.map(message=>previousIds.has(message.id)&&message.blocks?{...message,blocks:finishAgentTools(message.blocks,'cancelled')}:message)})
@@ -4439,11 +4841,7 @@ function TeamApp({ identity, onIdentityChange, onLogout }: { identity: Identity;
     const messageId=previous?.id||run.messageId
     if(previous)run.segments=run.segments!.map(message=>message.id===messageId?applyAgentEvent(message,eventType,data):message)
     else run.message=applyAgentEvent(run.message,eventType,data)
-    setDetail(current=>{
-      if(activeIdRef.current!==`agent:${agentId}`||current.activeSession?.id!==run.sessionId)return current
-      if(!current.messages.some(message=>message.id===messageId))return {...current,messages:[...current.messages,run.message]}
-      return {...current,messages:current.messages.map(message=>message.id===messageId?applyAgentEvent(message,eventType,data):message)}
-    })
+    scheduleStreamFrame(agentId, run, { sessionId: run.sessionId, messageId, eventType, data })
   }
 
   const runAgent = (agent: Agent, session: AgentSession, text: string, displayText = text, messageAttachments: NonNullable<UiMessage['attachments']> = [], permissionMode: PermissionMode = 'default') => new Promise<void>((resolve) => {
@@ -4494,7 +4892,7 @@ function TeamApp({ identity, onIdentityChange, onLogout }: { identity: Identity;
     const delegation = pending.session.work_delegation
     if (!delegation) return
     const key = `agent:${pending.session.agent_id}:${pending.session.id}`
-    const restoreDraft = () => setDrafts(current => ({ ...current, [key]: current[key] || delegation.prompt }))
+    const restoreDraft = () => { if (!readComposerDraft(key)) writeComposerDraft(key, delegation.prompt) }
     const binding = privateControl.view?.binding
     if (pending.prompt && binding?.enabled && binding.online) {
       const subjectId = `agent:${pending.session.agent_id}`
@@ -4507,8 +4905,13 @@ function TeamApp({ identity, onIdentityChange, onLogout }: { identity: Identity;
     } else if (!detail.messages.length) restoreDraft()
   }, [active?.agent?.id, detail.loading, detail.activeSession?.id, privateControl.view, privateControl.unavailable])
 
+  const priorNativeChat=useRef<{agent:string;session:string}|undefined>(undefined)
   const openSession = async (session: AgentSession) => {
     if (!active?.agent || liveRunsRef.current.has(active.agent.id)) return
+    // A row of a list read before another device deleted the session does not bring it back.
+    if (isSessionDeleted(deletedSessionsRef.current, active.agent.id, session.id)) return
+    if(nativeAgent&&detail.activeSession?.native_connection_id&&detail.activeSession.native_connection_id===nativeAgent.nativeRuntimeConnectionId)
+      priorNativeChat.current={agent:nativeAgent.id,session:detail.activeSession.id}
     if (detail.activeSession?.id === session.id && !detail.loading && !detail.loadError) {
       setHistoryOpen(false)
       return
@@ -4522,12 +4925,24 @@ function TeamApp({ identity, onIdentityChange, onLogout }: { identity: Identity;
     requestedPrivateSessionRef.current.set(agentId, session.id)
     setHistoryOpen(false)
     setError('')
-    setDetail(current => ({ ...current, workspaceId: session.workspace_id, loading: true, loadError: undefined, activeSession: session, messages: [], files: [] }))
+    // Rows opened from History are filed under their own key, like loadDetail
+    // does. Without it the cache-write effect stored them under the key of
+    // whichever session loadDetail last read.
+    detailSubjectRef.current = active.id
+    const cacheKey = agentSessionCacheKey(active.id, session.id)
+    detailCacheKeyRef.current = cacheKey
+    const cached = conversationCacheRef.current.get(cacheKey)
+    // Rows already seen render at once while the history is read again behind
+    // them. The session list stays the live one.
+    setDetail(current => cached
+      ? { ...cached, sessions: current.sessions, activeSession: session, workspaceId: session.workspace_id || cached.workspaceId, loading: false, loadError: undefined }
+      : { ...current, workspaceId: session.workspace_id, loading: true, loadError: undefined, activeSession: session, messages: [], files: [] })
     try {
-      const messages = (await api.sessionMessages(agentId, session.id, controller.signal)).items
+      const page = await api.sessionHistory(agentId, session.id, controller.signal, newestHistory)
       if (!ownsView()) return
-      const history = agentHistory(messages, active, identity.username, session.work_delegation)
-      setDetail(current => ownsView() ? { ...current, loading: false, privateReadCursor:{sessionId:session.id,throughId:Math.max(0,...messages.map(row=>Number(row.id)||0))}, messages: history } : current)
+      rememberHistoryRevision(agentId, session.id, page.revision)
+      const history = agentHistory(page.items, active, identity.username, session.work_delegation)
+      setDetail(current => ownsView() ? { ...current, loading: false, refreshedAt: Date.now(), historyOlder: page.older ?? null, historyLead: historyLeadText(page.lead, session.work_delegation), privateReadCursor:{sessionId:session.id,throughId:Math.max(0,...page.items.map(row=>Number(row.id)||0))}, messages: history } : current)
     } catch (reason) {
       if (!ownsView()) return
       const loadError = errorText(reason)
@@ -4542,23 +4957,25 @@ function TeamApp({ identity, onIdentityChange, onLogout }: { identity: Identity;
     if(!active?.agent||creatingEnvironmentSession.current)return
     creatingEnvironmentSession.current=true
     const agentId=active.agent.id,subjectId=active.id
+    const stillSelected=()=>activeIdRef.current===subjectId&&(!firstMessage||!nativeTarget||draftTargetRef.current===nativeTarget)
     try{
       let request=pendingHubConversation.current.get(agentId)
       if(!request){request=Array.from(crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,'0')).join('');pendingHubConversation.current.set(agentId,request)}
       const created:AgentSession&{system_session_id:string}=await api.createHubConversation(agentId,request)
       pendingHubConversation.current.delete(agentId)
-      if(activeIdRef.current!==subjectId)return
+      if(!stillSelected())return
       if(beforeOpen)await beforeOpen(created.system_session_id)
-      if(activeIdRef.current!==subjectId)return
+      if(!stillSelected())return
       detailReadAbortRef.current?.abort()
       const session:AgentSession={...created,id:created.system_session_id,execution_kind:created.execution_kind,shared:true}
       requestedPrivateSessionRef.current.set(agentId,session.id)
-      if(firstMessage)firstHubMessage.current={subjectId,sessionId:session.id,text:firstMessage}
+      if(firstMessage)firstHubMessage.current={subjectId,sessionId:session.id,text:firstMessage,nativeTarget}
       if(openEnvironment)setEnvironmentSessionToOpen(session.id)
       const from=subjectId+':new',to=subjectId+':'+session.id
-      setDrafts(values=>({...values,[to]:values[to]||values[from]||'',[from]:''}))
+      writeComposerDraft(to,readComposerDraft(to)||readComposerDraft(from))
+      draftTakenFrom.current=from
       setAttachmentsBySubject(values=>({...values,[to]:values[to]?.length?values[to]:values[from]||[],[from]:[]}))
-      setDetail(current=>({...current,subjectId,loading:false,loadError:undefined,workspaceId:session.workspace_id,activeSession:session,sessions:[session,...current.sessions.filter(item=>item.id!==session.id)],messages:current.activeSession?.id===session.id?current.messages:[]}))
+      setDetail(current=>({...current,subjectId,loading:false,loadError:undefined,workspaceId:session.workspace_id,activeSession:session,sessions:[session,...current.sessions.filter(item=>item.id!==session.id)],messages:current.activeSession?.id===session.id?current.messages:[],historyOlder:current.activeSession?.id===session.id?current.historyOlder??null:null,historyLead:current.activeSession?.id===session.id?current.historyLead:undefined}))
       setHistoryOpen(false)
       return session
     }catch(reason){
@@ -4566,17 +4983,33 @@ function TeamApp({ identity, onIdentityChange, onLogout }: { identity: Identity;
       throw reason
     }finally{creatingEnvironmentSession.current=false}
   }
-  const switchNativeFolder=async(grant:Parameters<typeof nativeDirectory.choose>[0])=>{
-    const current=detail.activeSession?.id
+  const openNativeDraft=(grant?:Parameters<typeof nativeDirectory.choose>[0])=>{
+    if(!nativeAgent||!active)return
+    detailRequestRef.current++
+    detailReadAbortRef.current?.abort()
+    requestedPrivateSessionRef.current.set(nativeAgent.id,NATIVE_DRAFT_SESSION_ID)
+    setDetail(current=>({...current,loading:false,loadError:undefined,activeSession:null,privateReadCursor:undefined,historyOlder:null,historyLead:undefined,messages:[],files:[]}))
+    setHistoryOpen(false);setError('')
+    if(grant)nativeDirectory.choose(grant,NATIVE_DRAFT_SESSION_ID)
+    else setEnvironmentSessionToOpen(NATIVE_DRAFT_SESSION_ID)
+  }
+  const switchNativeFolder=async(grant:Parameters<typeof nativeDirectory.choose>[0],roster?:import('@synbeat/types').NativeRemoteFolders)=>{
+    const current=nativeSession
     if(!nativeAgent?.nativeRuntimeConnectionId||!current||!active)return
-    const stillHere=()=>activeIdRef.current===active.id&&detailRef.current.activeSession?.id===current
-    const {items}=await api.nativeFolderHistory(nativeAgent.id)
+    const stillHere=()=>activeIdRef.current===active.id&&(detailRef.current.activeSession?.id||NATIVE_DRAFT_SESSION_ID)===current
+    if(!roster&&!window.synbeatDesktop){
+      const remote=await nativeDirectory.readFolders()
+      if(!stillHere())return
+      roster=remote
+      grant=remote.items.find(row=>row.id===grant.id)??grant
+    }
+    const items=roster?.history??(await api.nativeFolderHistory(nativeAgent.id)).items
     if(!stillHere())return
     const target=nativeFolderTarget(current,nativeAgent.nativeRuntimeConnectionId,grant,nativeDirectory.grant,items,detail.sessions,
-      !!otherRuntime||detail.messages.length>0||nativeActivity.items.length>0)
+      !!otherRuntime||!!chatOrigin||!!roster?.currentFolderUnavailable||nativeDirectory.folderConflict||
+      detail.messages.length>0||nativeActivity.items.length>0)
     if(target===null){
-      const created=await createUnifiedSession()
-      if(created)nativeDirectory.choose(grant,created.id)
+      openNativeDraft(grant)
       return
     }
     if(target!==current){
@@ -4586,15 +5019,48 @@ function TeamApp({ identity, onIdentityChange, onLogout }: { identity: Identity;
       await openSession(destination)
       return
     }
-    if(nativeAgent.nativeHarness!=='claude-code'&&nativeDirectory.grant?.id!==grant.id)
-      await api.setLocalNativePermission(nativeAgent.id,current,'request')
-    if(stillHere())nativeDirectory.choose(grant,current)
+    const sameFolder=nativeDirectory.grant?.id===grant.id
+    if(current!==NATIVE_DRAFT_SESSION_ID&&(nativeAgent.nativeHarness!=='claude-code'||nativeActivity.permissionMode==='auto')&&!sameFolder){
+      await api.setNativePermission(nativeAgent,current,'request')
+      if(stillHere())nativeActivity.permissionSaved('request')
+    }
+    if(stillHere())nativeDirectory.choose(grant,current,sameFolder?nativeDirectory.historyMode:undefined)
   }
-  const historySelection=nativeAgent?.nativeRuntimeConnectionId&&nativeAgent.nativeRuntimeRevision!=null&&nativeDirectory.grant&&
-    detail.activeSession?.agent_id===nativeAgent.id?{agentId:nativeAgent.id,sessionId:detail.activeSession.id,connectionId:nativeAgent.nativeRuntimeConnectionId,
-      bindingRevision:nativeAgent.nativeRuntimeRevision,workspaceGrantId:nativeDirectory.grant.id}:undefined
-  const transcript=useNativeTranscript(nativeDirectory.historyMode?historySelection:undefined)
-  const browserSelection=historySelection
+  const fileDirectory=nativeDirectory.grant??(nativeDirectory.fileProject&&{...nativeDirectory.fileProject,read_only:true})
+  const fileSelection=useMemo(()=>nativeAgent?.nativeRuntimeConnectionId&&nativeAgent.nativeRuntimeRevision!=null&&fileDirectory&&
+    nativeSession?{agentId:nativeAgent.id,sessionId:nativeSession,connectionId:nativeAgent.nativeRuntimeConnectionId,
+      bindingRevision:nativeAgent.nativeRuntimeRevision,workspaceGrantId:fileDirectory.id}:undefined,
+    [nativeAgent?.id,nativeAgent?.nativeRuntimeConnectionId,nativeAgent?.nativeRuntimeRevision,nativeSession,fileDirectory?.id])
+  const chatSelection=nativeDirectory.grant?fileSelection:undefined
+  const historySelection=window.synbeatDesktop||nativeDirectory.historyMode?chatSelection:undefined
+  const hasNativeHistory=!!nativeDirectory.historyMode||nativeActivity.items.length>0
+  const transcript=useNativeTranscript(hasNativeHistory?historySelection:undefined,!!nativeActivity.active)
+  const transcriptReconnect=!!historySelection&&!otherRuntime&&transcript.view?.status==='reconnect'
+  const writerSelection=hasNativeHistory&&!otherRuntime&&!transcriptReconnect&&nativeAgent?.nativeHarness!=='claude-code'
+    &&!(nativeDirectory.historyMode==='fork'&&!nativeActivity.items.length)?chatSelection:undefined
+  const writer=useCodexWriter(writerSelection,!!nativeActivity.active||!!nativeActivity.items.some(item=>item.task.requiresReview),
+    nativeActivity.items.at(-1)?.task.id)
+  const reconnectChat=transcriptReconnect||writer.needsReconnect
+  const [branching,setBranching]=useState(false)
+  const forkCurrentChat=async()=>{
+    const source=writerSelection,folder=nativeDirectory.grant
+    if(!source||!active||!folder||branching||!writer.locked||!writer.canFork)return
+    setBranching(true)
+    try{
+      const created=await createUnifiedSession(false,undefined,async sessionId=>{
+        const result=await api.codexFork({...source,sessionId},source.sessionId)
+        if(!result.linked)throw Error(localText('Could not create the branch.','未能创建分支。'))
+      })
+      if(!created)return
+      nativeDirectory.choose(folder,created.id,'fork')
+      const target=active.id+':'+created.id
+      writeComposerDraft(target,readComposerDraft(composerKey)||readComposerDraft(target))
+      writeComposerDraft(composerKey,'')
+      setError('')
+    }catch(reason){setError(errorText(reason))}
+    finally{setBranching(false)}
+  }
+  const browserSelection=chatSelection
   const openNativeHistory=()=>{
     if(!browserSelection)return
     setHistoryOpen(false)
@@ -4610,7 +5076,7 @@ function TeamApp({ identity, onIdentityChange, onLogout }: { identity: Identity;
       if(!result.link||result.link.id!==id||result.link.mode!==mode)throw Error()
     }
     let sid=selection.sessionId
-    if(!sid||linked||detail.messages.length||nativeActivity.items.length){
+    if(!sid||sid===NATIVE_DRAFT_SESSION_ID||linked||otherRuntime||detail.messages.length||nativeActivity.items.length){
       const created=await createUnifiedSession(false,undefined,bind)
       if(!created)throw Error()
       sid=created.id
@@ -4622,11 +5088,9 @@ function TeamApp({ identity, onIdentityChange, onLogout }: { identity: Identity;
   }
   const newSession = () => {
     if (!active?.agent || liveRunsRef.current.has(active.agent.id)||privateControl.active) return
+    if(nativeAgent){openNativeDraft(nativeDirectory.grant);return}
     if(unifiedFirst){
-      const grant=nativeAgent?nativeDirectory.grant:undefined
-      void createUnifiedSession(Boolean(nativeAgent&&!grant)).then(created=>{
-        if(created&&grant)nativeDirectory.choose(grant,created.id)
-      }).catch(reason=>setError(errorText(reason)))
+      void createUnifiedSession().catch(reason=>setError(errorText(reason)))
       return
     }
     const agentId=active.agent.id
@@ -4647,17 +5111,53 @@ function TeamApp({ identity, onIdentityChange, onLogout }: { identity: Identity;
     } catch (reason) { setError(errorText(reason)); throw reason }
   }
 
+  /** The Hub said a session of the open agent changed elsewhere. The directory
+   * was dealt with by the caller; this keeps the agent's own views current. */
+  const sessionChanged = (data: SessionChange) => {
+    const current = activeRef.current
+    const requested = requestedPrivateSessionRef.current.get(data.agent_id) === data.session_id
+    if (data.state === 'deleted') {
+      forgetSession(deletedSessionsRef.current, data.agent_id, data.session_id)
+      if (requested) requestedPrivateSessionRef.current.delete(data.agent_id)
+      conversationCacheRef.current.clear()
+    }
+    if (!current?.agent || current.agent.id !== data.agent_id) return
+    const actions = sessionChangeActions(data, { agentId: current.agent.id, sessionId: currentPrivateSessionRef.current })
+    if (data.state === 'deleted') {
+      setDetail(state => ({ ...state, sessions: state.sessions.filter(item => item.id !== data.session_id) }))
+      // The conversation on screen is gone, or the one that was asked for and has not arrived
+      // yet: a retry would ask for it again. Show what the agent has left, as deleting it here does.
+      if (actions.leave || requested) {
+        // The conversation on screen is gone. Show what the agent has left, as deleting it here does.
+        const rest = detailRef.current.sessions.filter(item => item.agent_id === data.agent_id && !isSessionDeleted(deletedSessionsRef.current, data.agent_id, item.id)).sort((a, b) => b.created_at.localeCompare(a.created_at))
+        if (rest.length) void openSession(rest[0])
+        else {
+          // Nothing is on hand to show instead. The list may merely have failed to load, so the
+          // agent is read again: it shows what is left, or the welcome when nothing is.
+          requestedPrivateSessionRef.current.delete(current.agent.id)
+          void loadDetailRef.current(current, true)
+        }
+      }
+      return
+    }
+    void refreshSessionListRef.current(current)
+    // The conversation on screen only checks whether its history moved.
+    if (actions.history) refreshAgentHistoryRef.current()
+  }
+  const sessionChangedRef = useRef(sessionChanged); sessionChangedRef.current = sessionChanged
+
   const deleteSession = async (session: AgentSession) => {
     if (!active?.agent) return
     const subjectId=active.id,agentId=active.agent.id
     try {
       await api.deleteSession(agentId, session.id, session.version)
+      forgetSession(deletedSessionsRef.current, agentId, session.id)
       conversationCacheRef.current.clear()
       if(activeIdRef.current!==subjectId)return
       detailReadAbortRef.current?.abort()
       detailRequestRef.current++
       setDetail(current => ({ ...current, sessions: current.sessions.filter(item => item.id !== session.id) }))
-      if (detail.activeSession?.id === session.id) {
+      if (detail.activeSession?.id === session.id || requestedPrivateSessionRef.current.get(agentId) === session.id) {
         const rest = detail.sessions.filter((item) => item.id !== session.id).sort((a, b) => b.created_at.localeCompare(a.created_at))
         if (rest.length) await openSession(rest[0])
         else { requestedPrivateSessionRef.current.delete(active.agent.id); setDetail((current) => ({ ...current, activeSession: null, sessions: [], messages: [] })) }
@@ -4667,9 +5167,11 @@ function TeamApp({ identity, onIdentityChange, onLogout }: { identity: Identity;
     } catch (reason) { setError(errorText(reason)); throw reason }
   }
 
+  // A row that is in memory but not mounted: the transcript mounts back to it, then the jump lands.
+  const jumpIntoTranscript = useRef<(target: string) => boolean>(() => false)
   const jumpToMessage = (messageId: string) => {
     const target = active?.room ? roomMessageJumpTarget(messageId, detail.roomMessages, roomConversationJobs, roomConversationRows) : messageId
-    if (!target || !scrollToMessage(target)) {
+    if (!target || !scrollToMessage(target) && !jumpIntoTranscript.current(target)) {
       if (active?.room && identity.hub_capabilities?.durable_events) {
         setMessageContext({roomId:active.room.id,messageId})
         return
@@ -4741,17 +5243,26 @@ function TeamApp({ identity, onIdentityChange, onLogout }: { identity: Identity;
   const send = async () => {
     const subjectKey = active?.id || ''
     const draftKey = composerKey
-    const text = draft.trim()
+    const draft = readComposerDraft(draftKey), text = draft.trim()
     const filesToSend = [...attachments]
     if (!active || (!text && !filesToSend.length) || detail.loading || conversationReadOnly || postingSubjectsRef.current.has(subjectKey)) return
     if(privateControl.active)return
-    if(nativeAgent&&!window.synbeatDesktop){setError(localText('Open the desktop app on the connected computer.','请在已连接的电脑上打开桌面客户端。'));return}
-    if(nativeAgent&&!detail.activeSession){try{await createUnifiedSession(true)}catch(reason){setError(errorText(reason))}return}
+    if(nativeAgent&&permissionSaving)return
+    if(nativeAgent&&!detail.activeSession){
+      const folder=nativeDirectory.grant
+      if(!folder){nativeDirectory.setOpen(true);return}
+      if(filesToSend.length){setError(tr('codexAttachments'));return}
+      try{
+        const created=await createUnifiedSession(false,text,draftPermission==='auto'||draftPermission==='full'&&nativeAgent.nativeHarness!=='claude-code'
+          ? async sid=>{await api.setNativePermission(nativeAgent,sid,draftPermission,folder.id)}:undefined)
+        if(created)nativeDirectory.choose(folder,created.id)
+      }catch(reason){setError(errorText(reason))}
+      return
+    }
     if(active.agent&&unifiedFirst&&!detail.activeSession){try{await createUnifiedSession(false,text)}catch(reason){setError(errorText(reason))}return}
     if(!nativeAgent&&active.agent&&privateControl.requiresSetup){privateControl.setEnvironmentOpen(true);return}
     if (active.agent?.nativeRuntimeConnectionId) {
-      if (!window.synbeatDesktop) { setError(tr('codexDesktop')); return }
-      if(nativeDirectory.restoring)return
+      if(nativeDirectory.restoring||reconnectChat||writer.locked||branching)return
       if (!detail.activeSession || !nativeDirectory.grant) { nativeDirectory.setOpen(true); return }
       if(nativePending?.key===nativeDirectory.key||nativeActivity.items.some(v=>v.task.requiresReview||['queued','running','cancelling'].includes(v.task.state))){setError(localText('Finish or review the previous reply first.','请先等待上一条回复或核对未确认的结果。'));return}
       const workspaceGrantId = nativeDirectory.grant.id
@@ -4761,17 +5272,22 @@ function TeamApp({ identity, onIdentityChange, onLogout }: { identity: Identity;
       const requestId = previous?.text === text ? previous.id : privateRequestId()
       directRequests.current.set(subjectKey, { text, id: requestId })
       try {
-        setDrafts(current=>({...current,[draftKey]:''}))
+        writeComposerDraft(draftKey,'')
         setNativePending({key:nativeDirectory.key,known:nativeActivity.items.map(v=>v.task.id),message:{id:requestId,author:identity.username,avatar:avatarText(identity.username),accent:accentFor(identity.username),text,time:displayTime(new Date().toISOString()),mine:true,connectionStatus:localText('Sending…','发送中…')}})
         scrollToBottom()
-        const submitted=await api.submitLocalNativeTask(active.agent.id, detail.activeSession.id, text, requestId, workspaceGrantId, active.agent.nativeRuntimeConnectionId,active.agent.nativeRuntimeRevision)
+        const submitted:import('@synbeat/types').NativeRuntimeTask & {view?:import('@synbeat/types').NativeRuntimeTaskView}=window.synbeatDesktop
+          ? await api.submitLocalNativeTask(active.agent.id,detail.activeSession.id,text,requestId,workspaceGrantId,active.agent.nativeRuntimeConnectionId,active.agent.nativeRuntimeRevision)
+          : await remoteChat<import('@synbeat/types').NativeRuntimeTask>(active.agent,detail.activeSession.id,{kind:'submit',message:text,requestId,workspaceGrantId})
         setNativePending(p=>p?.message.id===requestId?{...p,taskId:submitted.id,message:{...p.message,connectionStatus:undefined}}:p)
-        nativeActivity.refresh()
+        if(activeIdRef.current===active.id&&detailRef.current.activeSession?.id===detail.activeSession.id)
+          nativeActivity.refresh(submitted.view?.task.id===submitted.id?submitted.view:undefined)
         directRequests.current.delete(subjectKey)
         setError(''); scrollToBottom()
       } catch (reason) {
-        setDrafts(current=>current[draftKey]?current:{...current,[draftKey]:draft})
-        setNativePending(p=>p?.message.id===requestId?undefined:p);setError(errorText(reason)) }
+        if(!readComposerDraft(draftKey))writeComposerDraft(draftKey,draft)
+        setNativePending(p=>p?.message.id===requestId?undefined:p);nativeActivity.refresh()
+        setError(writer.handleConflict(reason)?'':errorText(reason))
+      }
       finally { finishPosting(subjectKey) }
       return
     }
@@ -4780,7 +5296,7 @@ function TeamApp({ identity, onIdentityChange, onLogout }: { identity: Identity;
     if (['hub'].includes(detail.activeSession?.storage || '') && !privateControl.hubManaged && active.agent) { setError(tr('cloudContinue')); return }
     if (!beginPosting(subjectKey)) return
     scrollToBottom()
-    setDrafts((current) => ({ ...current, [draftKey]: '' })); setMentionsOpen(false)
+    writeComposerDraft(draftKey, ''); closeMentions.current()
     const replyId = active.room ? replyTo?.id : undefined
     const workDelegationId=active.room?.conversation_kind==='agent_team'?teamWorkSelection[active.room.id]?.id:undefined
     const picks=active.room?rebasePicks(draft,draft.trimStart(),pickedMembers.current.get(draftKey)??[]):[]
@@ -4864,11 +5380,9 @@ function TeamApp({ identity, onIdentityChange, onLogout }: { identity: Identity;
         if (!session.workspace_id) throw new ApiError(409, localText("No workspace available for this chat", "当前会话没有可用的 Workspace"))
         const uploaded: NonNullable<UiMessage['attachments']> = []
         if (filesToSend.length) {
-          const batch = crypto.randomUUID()
-          for (const file of filesToSend) {
-            const stored = await api.uploadWorkspaceFile(session.workspace_id, file, `attachments/${batch}`, session.id)
-            uploaded.push({ name: file.name, path: stored.path, size: stored.size, type: file.type || 'application/octet-stream' })
-          }
+          const batch = crypto.randomUUID(), workspaceId = session.workspace_id, sessionId = session.id
+          const stored = await Promise.all(filesToSend.map(file => api.uploadWorkspaceFile(workspaceId, file, `attachments/${batch}`, sessionId)))
+          uploaded.push(...filesToSend.map((file, index) => ({ name: file.name, path: stored[index].path, size: stored[index].size, type: file.type || 'application/octet-stream' })))
         }
         const attachmentContext = uploaded.length
           ? (currentLanguage() === 'en' ? `\n\nAttachments uploaded to /workspace. Read them as needed:\n${uploaded.map((file) => `- ${file.name}: ${file.path}`).join('\n')}` : `\n\n附件已上传到当前 /workspace，请按需读取：\n${uploaded.map((file) => `- ${file.name}: ${file.path}`).join('\n')}`)
@@ -4886,7 +5400,7 @@ function TeamApp({ identity, onIdentityChange, onLogout }: { identity: Identity;
       setPendingDirect(value=>Object.fromEntries(Object.entries(value).filter(([key])=>key!==subjectKey)))
       setError(errorText(reason))
       if(active.room&&!pickedMembers.current.has(draftKey)) pickedMembers.current.set(draftKey,picks)
-      setDrafts((current) => ({ ...current, [draftKey]: (current[draftKey] || '').trim() ? current[draftKey] : text }))
+      if(!readComposerDraft(draftKey).trim())writeComposerDraft(draftKey,text)
       if (filesToSend.length) setSubjectAttachments(draftKey, filesToSend)
     }
     finally { setPendingDirect(value=>Object.fromEntries(Object.entries(value).filter(([key])=>key!==subjectKey))); finishPosting(subjectKey) }
@@ -4895,7 +5409,14 @@ function TeamApp({ identity, onIdentityChange, onLogout }: { identity: Identity;
   useEffect(() => {
     const pending = firstHubMessage.current
     if (!pending) return
-    if(nativeAgent){firstHubMessage.current=null;return}
+    if(pending.nativeTarget){
+      // Never forward a delayed first message to a different tool, device or directory.
+      if(pending.subjectId===active?.id&&pending.sessionId===detail.activeSession?.id&&nativeDirectory.restoring)return
+      firstHubMessage.current=null
+      if(pending.subjectId===active?.id&&pending.sessionId===detail.activeSession?.id&&
+         nativeTarget===pending.nativeTarget&&readComposerDraft(composerKey).trim()===pending.text)void send()
+      return
+    }
     if (pending.subjectId !== active?.id || pending.sessionId !== detail.activeSession?.id) {
       firstHubMessage.current = null
       return
@@ -4903,8 +5424,8 @@ function TeamApp({ identity, onIdentityChange, onLogout }: { identity: Identity;
     if (!privateControl.view) return
     firstHubMessage.current = null
     const binding = privateControl.view.binding
-    if (binding?.enabled && binding.online && binding.execution_target === 'cloud_sandbox' && draft.trim() === pending.text) void send()
-  }, [active?.id, detail.activeSession?.id, privateControl.view, draft])
+    if (binding?.enabled && binding.online && binding.execution_target === 'cloud_sandbox' && readComposerDraft(composerKey).trim() === pending.text) void send()
+  }, [active?.id, detail.activeSession?.id, privateControl.view,nativeTarget,nativeDirectory.restoring])
 
   const openNewRoom = () => {
     setNewRoom({ name: '', organization: '', userIds: [], agentIds: [] })
@@ -5014,7 +5535,7 @@ function TeamApp({ identity, onIdentityChange, onLogout }: { identity: Identity;
   }
 
   const queueDraftDuringRun = () => {
-    const text = draft.trim()
+    const text = readComposerDraft(composerKey).trim()
     if (!active?.agent || !text) return
     const run = liveRunsRef.current.get(active.agent.id)
     const privateConsentId = privateQueueing ? privateControl.view?.binding?.consent_id : undefined
@@ -5030,7 +5551,7 @@ function TeamApp({ identity, onIdentityChange, onLogout }: { identity: Identity;
       createdAt: new Date().toISOString(),
       privateConsentId,
     }])
-    setDrafts((current) => ({ ...current, [composerKey]: '' }))
+    writeComposerDraft(composerKey, '')
     setQueueCollapsed(false)
   }
 
@@ -5119,13 +5640,13 @@ function TeamApp({ identity, onIdentityChange, onLogout }: { identity: Identity;
   }
 
   const editQueuedMessage = (message: QueuedAgentMessage) => {
-    if (draft.trim()) {
+    if (readComposerDraft(composerKey).trim()) {
       setError(tr('emptyDraft'))
       composerRef.current?.focus()
       return
     }
     setQueuedAgentMessages((current) => current.filter((item) => item.id !== message.id))
-    setDrafts((current) => ({ ...current, [`agent:${message.agentId}:${message.sessionId}`]: message.text }))
+    writeComposerDraft(`agent:${message.agentId}:${message.sessionId}`, message.text)
     requestAnimationFrame(() => composerRef.current?.focus())
   }
 
@@ -5248,6 +5769,13 @@ function TeamApp({ identity, onIdentityChange, onLogout }: { identity: Identity;
     } catch (reason) { streamIntoMessage(agentId, assistantId, 'run.failed', { message: errorText(reason) }); finishStreaming(agentId,assistantId) }
   }
 
+  // Transcript rows outlive the render that built them. An action a row hands out reads the
+  // current function through a ref instead of the closure of that earlier render.
+  const retryRef = useRef(retry); retryRef.current = retry
+  const jumpToMessageRef = useRef(jumpToMessage); jumpToMessageRef.current = jumpToMessage
+  const togglePinnedRef = useRef(togglePinned); togglePinnedRef.current = togglePinned
+  const openRelayDialogRef = useRef(openRelayDialog); openRelayDialogRef.current = openRelayDialog
+  const openMessageAsWorkRef = useRef(openMessageAsWork); openMessageAsWorkRef.current = openMessageAsWork
   const bypassAllowed = Boolean(identity?.hub_capabilities?.unsafe_bypass_allowed)
   const shownApproval: RoomApproval | ToolApproval | null = active?.room ? roomApproval : approval
   const approvalActor = shownApproval && 'agent_name' in shownApproval ? shownApproval.agent_name : active?.name
@@ -5292,8 +5820,11 @@ function TeamApp({ identity, onIdentityChange, onLogout }: { identity: Identity;
   const totalUnread=subjects.reduce((total,subject)=>total+subjectUnread(subject),0)
   const directWorkbenchRunning = Boolean(active?.agent && detail.subjectId === active.id && (privateControl.active || !!nativeActivity.active || nativePending?.key===nativeDirectory.key || detail.messages.some(message => message.running)))
   const activityLabel = (subject: Subject) => conversationActivityLabel(subject.id, agentActivity,
-    Boolean(subject.agent && (nativeWorking.has(subject.agent.id) || streamingAgents.includes(subject.agent.id) || postingSubjects.includes(subject.id) || (active?.id === subject.id && directWorkbenchRunning))))
-  const renderSidebarSubject = (subject: Subject) => <button type="button" aria-current={active?.id === subject.id ? 'page' : undefined} key={subject.id} className={cn('conversation-row flex w-full cursor-pointer items-center gap-2.5 rounded-xl p-2.5 text-left transition-colors', active?.id === subject.id ? 'bg-primary/10' : 'hover:bg-secondary/70')} onClick={() => { setActiveId(subject.id); setMobileListOpen(false); setHistoryOpen(false); setMentionsOpen(false) }}><Avatar subject={{...subject,presence:activityLabel(subject)?'working':subject.presence}} /><span className="block min-w-0 flex-1"><span className="flex min-w-0 items-center justify-between gap-2"><strong className="truncate text-[13px] font-[620] text-foreground">{subject.name}</strong><time className="shrink-0 text-[11px] text-muted-foreground">{subject.time}</time></span><span className="mt-1 flex items-center justify-between gap-2 text-[11px] text-muted-foreground"><span className="truncate">{activityLabel(subject)&&<span className="mr-1.5 text-primary">{activityLabel(subject)==='工作中'&&<span aria-hidden="true" className="mr-1 inline-block size-1.5 animate-pulse rounded-full bg-primary motion-reduce:animate-none" />}{activityLabel(subject) === '工作中' ? tr('working') : tr('pendingApproval')} ·</span>}{subject.preview}</span>{subjectUnread(subject) ? <b className="grid h-[18px] min-w-[18px] shrink-0 place-items-center rounded-full bg-destructive px-[5px] text-[10px] font-medium text-white" aria-label={tr('unreadCount', {count: subjectUnread(subject)})}>{subjectUnread(subject)>99?'99+':subjectUnread(subject)}</b> : null}</span></span></button>
+    Boolean(subject.agent && (nativeWorking.has(subject.agent.id) || (remoteAgent?.id===subject.agent.id&&!!nativeActivity.active) || streamingAgents.includes(subject.agent.id) || postingSubjects.includes(subject.id) || (active?.id === subject.id && directWorkbenchRunning))))
+  // A row is built again only when what it shows changed: whether it is the open conversation, what
+  // it is doing, how much of it is unread, and the language. A value a row comes to read beyond
+  // these belongs here too.
+  const renderSidebarSubject = (subject: Subject) => sidebarRow(subject, [active?.id === subject.id, activityLabel(subject), subjectUnread(subject), tr], () => <button type="button" aria-current={active?.id === subject.id ? 'page' : undefined} key={subject.id} className={cn('conversation-row flex w-full cursor-pointer items-center gap-2.5 rounded-xl p-2.5 text-left transition-colors', active?.id === subject.id ? 'bg-primary/10' : 'hover:bg-secondary/70')} onClick={() => { setActiveId(subject.id); setMobileListOpen(false); setHistoryOpen(false); closeMentions.current() }}><Avatar subject={{...subject,presence:activityLabel(subject)?'working':subject.presence}} /><span className="block min-w-0 flex-1"><span className="flex min-w-0 items-center justify-between gap-2"><strong className="truncate text-[13px] font-[620] text-foreground">{subject.name}</strong><time className="shrink-0 text-[11px] text-muted-foreground">{subject.time}</time></span><span className="mt-1 flex items-center justify-between gap-2 text-[11px] text-muted-foreground"><span className="truncate">{activityLabel(subject)&&<span className="mr-1.5 text-primary">{activityLabel(subject)==='工作中'&&<span aria-hidden="true" className="mr-1 inline-block size-1.5 animate-pulse rounded-full bg-primary motion-reduce:animate-none" />}{activityLabel(subject) === '工作中' ? tr('working') : tr('pendingApproval')} ·</span>}{subject.preview}</span>{subjectUnread(subject) ? <b className="grid h-[18px] min-w-[18px] shrink-0 place-items-center rounded-full bg-destructive px-[5px] text-[10px] font-medium text-white" aria-label={tr('unreadCount', {count: subjectUnread(subject)})}>{subjectUnread(subject)>99?'99+':subjectUnread(subject)}</b> : null}</span></span></button>)
 
   const roomConversationJobs = useMemo(() => activeRoomBackend === 'cloud' ? roomCloudConversationJobs(roomCloudTasks.tasks) : detail.roomJobs,
     [activeRoomBackend,roomCloudTasks.tasks,detail.roomJobs])
@@ -5315,7 +5846,7 @@ function TeamApp({ identity, onIdentityChange, onLogout }: { identity: Identity;
     ? roomCloudAttention ? {label:tr('benchAttention'),description:tr('benchReview'),tone:'attention' as const} : roomCloudRunning ? {label:tr('benchBusy'),description:tr('benchCount', {count: roomCloudRunning}),tone:'busy' as const} : workbenchStatus(active.room.work_items, detail.roomId === active.room.id ? detail.workActivity : [], detail.roomId === active.room.id ? detail.roomJobs : [], identity.username, Boolean(shownApproval), tr)
     : { label: directWorkbenchNeedsApproval ? tr('benchApprove') : directWorkbenchRunning ? tr('benchBusy') : tr('benchIdle'), description: directWorkbenchNeedsApproval ? tr('benchApprovalHint') : directWorkbenchRunning ? tr('benchRunningHint') : tr('benchIdleHint'), tone: directWorkbenchNeedsApproval ? 'attention' as const : directWorkbenchRunning ? 'busy' as const : 'idle' as const }
   const closeWorkbench = () => { if (active) workbenchDismissals.current.set(active.id, (workbenchDismissals.current.get(active.id) || 0) + 1); setWorkbenchSubjectId(null); setWorkbenchExpanded(false); setWorkbenchFocusOnOpen(true) }
-  const conversationReadOnly = !!otherRuntime || Boolean(active?.agent && !privateControl.hubManaged && (window.synbeatDesktop ? ['hub'].includes(detail.activeSession?.storage || '') : detail.activeSession?.execution_kind === 'hub-device'&&!privateControl.enabled))
+  const conversationReadOnly = !!otherRuntime || Boolean(active?.agent && !nativeAgent && !privateControl.hubManaged && (window.synbeatDesktop ? ['hub'].includes(detail.activeSession?.storage || '') : detail.activeSession?.execution_kind === 'hub-device'&&!privateControl.enabled))
   const privateTask = privateControl.view?.task
   useEffect(()=>{
     for(const event of privateTask?.snapshot.events||[])if(event.kind==='steering'&&event.id)acknowledgeSteering(event.id)
@@ -5330,8 +5861,7 @@ function TeamApp({ identity, onIdentityChange, onLogout }: { identity: Identity;
   },[privateTask?.snapshot.events])
   const privateQueueing = privateControl.active || (privateControl.enabled && activeQueuedMessages.some(message => message.privateConsentId && !message.error))
   const agentRunActive = activeStreaming || privateControl.active || !!nativeActivity.active
-  const stopInComposer = !!nativeActivity.active || (agentRunActive && !draft.trim())
-  const composerStopping = nativeActivity.active ? nativeActivity.disabled || nativeActivity.active.task.state==='cancelling' : privateControl.active ? privateControl.busy || privateTask?.state === "cancelling" : stopping
+  const composerStopping =nativeActivity.active ? nativeActivity.disabled || nativeActivity.active.task.state==='cancelling' : privateControl.active ? privateControl.busy || privateTask?.state === "cancelling" : stopping
   const privateTaskInHistory = Boolean(privateTask && detail.messages.some(message => message.runId === privateTask.id))
   const cloudReplyInHistory = Boolean(privateTask && detail.messages.some(message => message.runId === privateTask.id && (message.finalText || message.failure || message.stopped || message.blocks?.some(block => block.kind === 'text'))))
   const liveCloudTask = privateTask && !privateTask.automation && (privateTask.execution_mode === 'cloud_loop' || privateControl.hubDevice) && privateTask.agent_id === active?.agent?.id
@@ -5340,13 +5870,22 @@ function TeamApp({ identity, onIdentityChange, onLogout }: { identity: Identity;
       || (['failed', 'cancelled', 'interrupted'].includes(privateTask.state) && !cloudReplyInHistory)) ? privateTask : null
   let conversationMessages = roomConversationRows
   const imported=transcript.view?.messages
+  const continuations=new Map<string,UiMessage[]>()
   if(active?.agent&&historySelection&&imported?.length){
-    const previous:UiMessage[]=imported.map((row,index)=>{
+    const previous:UiMessage[]=[]
+    const visibleTasks=new Set(nativeActivity.items.map(item=>item.task.id))
+    imported.forEach((row,index)=>{
       const mine=row.role==='user'
-      return {id:'cli-history:'+historySelection.sessionId+':'+index,localTranscript:true,mine,
+      const message:UiMessage={id:'cli-history:'+historySelection.sessionId+':'+index,localTranscript:true,mine,
         time:row.at?displayTime(new Date(row.at).toISOString()):'',text:row.text,markdown:!mine,
         author:mine?identity.username:active.name,avatar:mine?avatarText(identity.username):active.avatar,
         accent:mine?accentFor(identity.username):active.accent}
+      if(!row.afterTaskId||!visibleTasks.has(row.afterTaskId))previous.push(message)
+      else{
+        const group=continuations.get(row.afterTaskId)??[]
+        group.push(message)
+        continuations.set(row.afterTaskId,group)
+      }
     })
     conversationMessages=[...previous,...conversationMessages]
   }
@@ -5361,9 +5900,12 @@ function TeamApp({ identity, onIdentityChange, onLogout }: { identity: Identity;
       const time=displayTime(task.createdAt),running=['queued','running','cancelling'].includes(task.state)
       if(requestText)replies.push({id:'cli-user:'+task.id,author:identity.username,avatar:avatarText(identity.username),accent:accentFor(identity.username),text:requestText,time,mine:true,runId:task.id})
       replies.push({id:'cli-reply:'+task.id,author:active.name,avatar:active.avatar,accent:active.accent,time,runId:task.id,
-        blocks:nativeTaskBlocks(content,task.state),running,startedAt:content.startedAt??Date.parse(task.createdAt),
+        blocks:nativeTaskBlocks(content,task.state).map(block=>block.kind==='tool'&&block.detail
+          ?{...block,readDetail:nativeActivity.readDetail}:block),running,startedAt:content.startedAt??Date.parse(task.createdAt),
         durationMs:content.endedAt!=null&&content.startedAt!=null?Math.max(0,content.endedAt-content.startedAt):task.endedAt?Math.max(0,Date.parse(task.endedAt)-Date.parse(task.createdAt)):undefined,
         progress:running?{phase:task.state==='queued'?'waiting':'working',since:Date.parse(task.createdAt),label:task.state==='queued'?localText('Waiting for this computer','等待本机接收'):localText('Responding','正在回复')}:undefined})
+      const following=continuations.get(task.id)
+      if(following)replies.push(...following)
     }
     conversationMessages=[...conversationMessages,...replies]
   }
@@ -5402,12 +5944,11 @@ function TeamApp({ identity, onIdentityChange, onLogout }: { identity: Identity;
     conversationMessages=[...conversationMessages,{id:`sending:${queued.id}`,author:identity.username,avatar:avatarText(identity.username),accent:accentFor(identity.username),text:queued.text,time:displayTime(queued.createdAt),mine:true,runId:submitted.runId||liveRunsRef.current.get(queued.agentId)?.runId,delivery:submitted.delivery==='sending'?'steer_sending':stillRunning?'steer_pending':'undelivered'}]
   }
   if(active&&pendingDirect[active.id]&&!(active.agent&&privateControl.active))conversationMessages=[...conversationMessages,pendingDirect[active.id]]
-  useLayoutEffect(preserveReadingPosition, [preserveReadingPosition, imported, roomConversationRows, detail.roomHasOlder, detail.directHasOlder, liveCloudTask?.id,nativeActivity.items.at(-1)?.task.id,nativeActivity.items.at(-1)?.content.outputText])
   const detailSyncFailed = !detail.loading && detail.subjectId === active?.id && Boolean(detail.loadError)
   const agentExecution = active?.agent && !detail.loading && detail.subjectId === active.id ? conversationMessages.filter(message => !message.mine && message.blocks).at(-1) : undefined
-  const renderRoomDrawer = (surface: 'workbench' | 'sidebar') => active?.room ? <WorkDrawer selectedWorkId={selectedRoomWorkIds[active.room.id]??undefined} detailRequest={workDetailRequest?.roomId === active.room.id ? workDetailRequest : undefined} surface={surface} onReferenceFile={referenceConversationFile} approvalPanel={null} key={active.room.id} discussionDraft={drafts[`work:${active.room.id}:${(active.room?.execution_capabilities?.workflows ? selectedRoomWorkIds[active.room.id] : active.workItem?.process_run_id) || ""}`] || ""} onDiscussionDraftChange={value => setDrafts(current => ({ ...current, [`work:${active.room!.id}:${(active.room?.execution_capabilities?.workflows ? selectedRoomWorkIds[active.room.id] : active.workItem?.process_run_id) || ""}`]: value }))} expanded={surface === 'workbench' && workbenchExpanded} onJumpToMessage={(id) => { closeWorkbench(); requestAnimationFrame(() => jumpToMessage(id)) }} subject={active} detail={detail} tab={surface === 'workbench' ? 'work' : drawerTab} setTab={setDrawerTab} onClose={() => { if (surface === 'workbench') setWorkbenchSubjectId(null); else setDrawerOpen(false); setWorkbenchExpanded(false) }} people={subjects.filter(subject => subject.agent || contacts.some(m => m.user_id === subject.member?.user_id && m.organization_id === (active.room?.organization_id || identity.organization_id)))} memberAgents={roomAgents} joinedAgentIds={joinedAgentIds} agentGrants={groupAgentGrants[active.room.id] || {}} onToggleMember={(person) => void toggleGroupMember(person)} onRemoveHuman={removeGroupHuman} onAdjustAssets={adjustAgentAssets} onOpenMember={person => { setActiveId(person.id); setHistoryOpen(false); setMentionsOpen(false); setShellView('messages') }} onSelectWork={(workItemId) => setSelectedRoomWorkIds((current) => ({ ...current, [active.room!.id]: workItemId }))} onCreateWork={() => void openWorkLink()} username={identity.username} onAssistantSession={openWorkAssistantSession} onAssistantTeam={openWorkAssistantTeam} onRefresh={() => { if(activeRoomBackend==='cloud')roomCloudTasks.refresh(); void loadSubjects(); if (active) void loadDetail(active, true) }} filesRevision={workspaceFilesRevision} /> : null
+  const renderRoomDrawer = (surface: 'workbench' | 'sidebar') => active?.room ? <WorkDrawer selectedWorkId={selectedRoomWorkIds[active.room.id]??undefined} detailRequest={workDetailRequest?.roomId === active.room.id ? workDetailRequest : undefined} surface={surface} onReferenceFile={referenceConversationFile} approvalPanel={null} key={active.room.id} discussionDraft={drafts[`work:${active.room.id}:${(active.room?.execution_capabilities?.workflows ? selectedRoomWorkIds[active.room.id] : active.workItem?.process_run_id) || ""}`] || ""} onDiscussionDraftChange={value => setDrafts(current => ({ ...current, [`work:${active.room!.id}:${(active.room?.execution_capabilities?.workflows ? selectedRoomWorkIds[active.room.id] : active.workItem?.process_run_id) || ""}`]: value }))} expanded={surface === 'workbench' && workbenchExpanded} onJumpToMessage={(id) => { closeWorkbench(); requestAnimationFrame(() => jumpToMessage(id)) }} subject={active} detail={detail} tab={surface === 'workbench' ? 'work' : drawerTab} setTab={setDrawerTab} onClose={() => { if (surface === 'workbench') setWorkbenchSubjectId(null); else setDrawerOpen(false); setWorkbenchExpanded(false) }} people={subjects.filter(subject => subject.agent || contacts.some(m => m.user_id === subject.member?.user_id && m.organization_id === (active.room?.organization_id || identity.organization_id)))} memberAgents={roomAgents} joinedAgentIds={joinedAgentIds} agentGrants={groupAgentGrants[active.room.id] || {}} onToggleMember={(person) => void toggleGroupMember(person)} onRemoveHuman={removeGroupHuman} onAdjustAssets={adjustAgentAssets} onOpenMember={person => { setActiveId(person.id); setHistoryOpen(false); closeMentions.current(); setShellView('messages') }} onSelectWork={(workItemId) => setSelectedRoomWorkIds((current) => ({ ...current, [active.room!.id]: workItemId }))} onCreateWork={() => void openWorkLink()} username={identity.username} onAssistantSession={openWorkAssistantSession} onAssistantTeam={openWorkAssistantTeam} onRefresh={() => { if(activeRoomBackend==='cloud')roomCloudTasks.refresh(); void loadSubjects(); if (active) void loadDetail(active, true) }} filesRevision={workspaceFilesRevision} /> : null
 
-  const conversationDrawer = active?.room ? renderRoomDrawer('sidebar') : active?.agent ? <AgentDrawer directory={nativeDirectory.grant} restoringDirectory={nativeDirectory.restoring} executionControl={privateControl} onOpenEnvironment={nativeAgent&&detail.activeSession ? ()=>nativeDirectory.setOpen(true) : otherRuntime ? undefined : privateControl.eligible ? () => privateControl.setEnvironmentOpen(true) : unifiedFirst && !detail.activeSession?.work_delegation ? () => { void createUnifiedSession(true).catch(reason => setError(errorText(reason))) } : undefined} onOpenUsage={() => openUsage(active.agent!.id)} onReferenceFile={referenceConversationFile} subject={active} detail={{...detail,messages:conversationMessages}} workspace={agentProjectFor(workspaces, active.agent.id)} tab={drawerTab} setTab={setDrawerTab} onClose={() => setDrawerOpen(false)} onChanged={() => { setWorkspaceFilesRevision(value => value + 1); if (active) void loadDetail(active, true); void loadSubjects() }} filesRevision={workspaceFilesRevision} /> : active?.kind === 'human' ? <HumanDrawer postgresHub={postgresHub} tab={drawerTab} setTab={setDrawerTab} onReferenceFile={referenceConversationFile} subject={active} onClose={() => setDrawerOpen(false)} onChanged={() => { if (active) void loadDetail(active, true) }} filesRevision={workspaceFilesRevision} /> : null
+  const conversationDrawer = active?.room ? renderRoomDrawer('sidebar') : active?.agent ? <AgentDrawer directory={fileDirectory} chatSelection={fileSelection} onReselectProject={nativeDirectory.reselect} restoringDirectory={nativeDirectory.restoring} executionControl={privateControl} onOpenEnvironment={nativeAgent&&nativeSession ? ()=>nativeDirectory.setOpen(true) : otherRuntime ? undefined : privateControl.eligible ? () => privateControl.setEnvironmentOpen(true) : unifiedFirst && !detail.activeSession?.work_delegation ? () => { void createUnifiedSession(true).catch(reason => setError(errorText(reason))) } : undefined} onOpenUsage={() => openUsage(active.agent!.id)} onReferenceFile={referenceConversationFile} subject={active} detail={{...detail,messages:conversationMessages}} workspace={agentProjectFor(workspaces, active.agent.id)} tab={drawerTab} setTab={setDrawerTab} onClose={() => setDrawerOpen(false)} onChanged={() => { setWorkspaceFilesRevision(value => value + 1); if (active) void loadDetail(active, true); void loadSubjects() }} filesRevision={workspaceFilesRevision} /> : active?.kind === 'human' ? <HumanDrawer postgresHub={postgresHub} tab={drawerTab} setTab={setDrawerTab} onReferenceFile={referenceConversationFile} subject={active} onClose={() => setDrawerOpen(false)} onChanged={() => { if (active) void loadDetail(active, true) }} filesRevision={workspaceFilesRevision} /> : null
 
   const backToMore = mobile && <button type="button" className="mobile-back-to-more flex min-h-12 shrink-0 items-center gap-2 border-b border-border bg-card px-4 text-sm text-muted-foreground hover:text-foreground" onClick={() => setShellView('more')}><ArrowLeft className="size-4" />{localText("Back to More", "返回更多")}</button>
 
@@ -5447,15 +5988,17 @@ function TeamApp({ identity, onIdentityChange, onLogout }: { identity: Identity;
   </PopoverContent>
 </Popover>
 
-  const conversationAgents = [...new Map([...(groupAgentSubjects[active?.room?.id || ''] || []), ...subjects.filter(subject => subject.agent)].map(subject => [subject.id, subject])).values()]
+  // Both lists keep their identity until an input changes. A transcript row is reused only
+  // while everything it reads is the same object.
+  const conversationAgents = useMemo(() => [...new Map([...(groupAgentSubjects[active?.room?.id || ''] || noSubjects), ...subjects.filter(subject => subject.agent)].map(subject => [subject.id, subject])).values()], [groupAgentSubjects[active?.room?.id || ''], subjects])
   const historySessions = detail.sessions.map(session => session.title || session.id !== detail.activeSession?.id ? session : {
-    ...session, title: conversationTitle(detail.messages.find(message => message.mine && message.text)?.text || privateControl.view?.task?.message || ''),
+    ...session, title: conversationTitle(detail.historyLead || detail.messages.find(message => message.mine && message.text)?.text || privateControl.view?.task?.message || ''),
   })
   const renderHistorySession=(session:AgentSession,previous=false)=><SessionRow key={session.id} session={session} current={session.id === detail.activeSession?.id}
     readOnly={session.id===activeSessionId?!!otherRuntime:!!otherChatRuntime(nativeAgent?.nativeRuntimeConnectionId,session.native_connection_id,
       !!session.has_managed_history||previous&&!!session.title)} busy={activeStreaming||!!pendingNative||!!nativeActivity.active}
     onOpen={() => void openSession(session)} onRename={title => renameSession(session, title)} onDelete={() => deleteSession(session)} />
-  const conversationPeople = [...new Map([...(active?.member ? [active.member] : []), ...detail.members, ...contacts, ...organizationMembers].map(person => [person.user_id, { id: person.user_id, name: person.username, avatarDataUrl: person.avatar_data_url }])).values()]
+  const conversationPeople = useMemo(() => [...new Map([...(active?.member ? [active.member] : []), ...detail.members, ...contacts, ...organizationMembers].map(person => [person.user_id, { id: person.user_id, name: person.username, avatarDataUrl: person.avatar_data_url }])).values()], [active?.member, detail.members, contacts, organizationMembers])
 
   const roomOrganizations = [...new Map(organizationMembers.filter(m => m.organization_name && m.organization_id).map(m => [m.organization_id!, m.organization_name!])).entries()]
   const newRoomDialog = newRoomOpen && <Dialog open onOpenChange={(open) => { if (!open && !creatingRoom) setNewRoomOpen(false) }}>
@@ -5471,7 +6014,71 @@ function TeamApp({ identity, onIdentityChange, onLogout }: { identity: Identity;
       </DialogContent>
     </Dialog>
 
-  return <SidePanelProvider scope={`${active?.id || 'none'}:${detail.activeSession?.id || ''}`} request={panelRequest} onReveal={() => { setDrawerOpen(true); closeWorkbench() }}><div data-workbench-shell={workbenchOpen} data-mobile-list={mobileListOpen || !active} data-mobile-conversation={shellView === 'messages' && !mobileListOpen && Boolean(active)} className="app-shell relative flex h-full w-full min-w-0 overflow-hidden"><div className="mac-window-titlebar" aria-hidden="true"><span>{localText("SynBeat", "即应 SynBeat")}</span></div><NetworkStatus />{newRoomDialog}<RoomJoinDialog open={roomJoinOpen} onOpenChange={setRoomJoinOpen} onJoined={async roomId => { await loadSubjects(); setActiveId('room:' + roomId); setShellView('messages'); setMobileListOpen(false); setDrawerOpen(true); setDrawerTab('details') }} />
+  // Draft chats have no session ID yet. Do not carry a file preview into another project.
+  // The same message objects for the same transcript, and the list of what a transcript row
+  // reads besides its message. A row that reads nothing new is used again as it is.
+  const transcriptRows = useMemo(() => active?.agent ? mergeSteeredTurns(conversationMessages.map(message=>message.mine?{...message,avatarDataUrl:identity.avatar_data_url,avatarId:identity.user_id}:message)) : conversationMessages,
+    [conversationMessages, active?.agent, identity.avatar_data_url, identity.user_id])
+  const transcriptReads = [active, identity, subjects, highlightedId, openRoomExecutions, conversationAgents, conversationPeople, mentionNames, roomSteers,
+    detail.workspaceId, detail.activeSession?.id, tr, nativeActivity.items.length ? nativeActivity.items : undefined]
+  // An Agent chat mounts its newest rows first; the others are already in memory and mount when
+  // the reader comes near the top. The first mounted row is remembered per chat, so a reading
+  // place survives switching away and back.
+  const transcriptScope = JSON.stringify([active?.id, detail.activeSession?.id])
+  const [transcriptWindows, setTranscriptWindows] = useState(() => new Map<string, string>())
+  const rememberedFirst = active?.agent ? transcriptWindows.get(transcriptScope) : undefined
+  const mountedFrom = !active?.agent ? 0 : rememberedFirst === undefined
+    ? Math.max(0, transcriptRows.length - TRANSCRIPT_WINDOW)
+    : Math.max(0, transcriptRows.findIndex(message => message.id === rememberedFirst))
+  const hiddenAbove = mountedFrom > 0
+  const mountedRows = hiddenAbove ? transcriptRows.slice(mountedFrom) : transcriptRows
+  const mountTranscriptFrom = (from: number) => setTranscriptWindows(windows => {
+    const next = new Map(windows)
+    next.delete(transcriptScope)
+    next.set(transcriptScope, transcriptRows[from].id)
+    if (next.size > TRANSCRIPT_CHAT_MEMORY) next.delete(next.keys().next().value!)
+    return next
+  })
+  const revealSentinel = useRef<HTMLDivElement>(null)
+  const revealEarlier = useRef(() => {})
+  revealEarlier.current = () => { if (mountedFrom > 0) mountTranscriptFrom(Math.max(0, mountedFrom - TRANSCRIPT_WINDOW)) }
+  const pendingJump = useRef('')
+  jumpIntoTranscript.current = target => {
+    const at = transcriptRows.findIndex(message => message.id === target)
+    if (at < mountedFrom) { pendingJump.current = target; mountTranscriptFrom(Math.max(0, at - TRANSCRIPT_WINDOW)); return true }
+    return false
+  }
+  useEffect(() => {
+    const sentinel = revealSentinel.current, viewport = scrollRef.current
+    if (!hiddenAbove || !sentinel || !viewport || typeof IntersectionObserver === 'undefined') return
+    const observer = new IntersectionObserver(entries => { if (entries.some(entry => entry.isIntersecting)) revealEarlier.current() },
+      { root: viewport, rootMargin: `${TRANSCRIPT_REVEAL_SCREENS * 100}% 0px 0px 0%` })
+    observer.observe(sentinel)
+    return () => observer.disconnect()
+  }, [hiddenAbove])
+  // New rows extend the window while the reader follows the end. Once they read higher up, the
+  // first mounted row stays where it is so nothing moves under them.
+  useEffect(() => {
+    if (active?.agent && awayFromBottom && rememberedFirst === undefined && hiddenAbove) mountTranscriptFrom(mountedFrom)
+  }, [awayFromBottom])
+  // The reading place is restored first. After it, keep revealing while the top is still this
+  // close, so a short batch, or mounted rows shorter than the viewport, never leaves a dead end.
+  useLayoutEffect(preserveReadingPosition, [preserveReadingPosition, imported, roomConversationRows, detail.roomHasOlder, detail.directHasOlder, liveCloudTask?.id,nativeActivity.items.at(-1)?.task.id,nativeActivity.items.at(-1)?.content.outputText, mountedFrom])
+  useLayoutEffect(() => {
+    const viewport = scrollRef.current
+    if (hiddenAbove && viewport && viewport.scrollTop <= viewport.clientHeight * TRANSCRIPT_REVEAL_SCREENS) revealEarlier.current()
+  }, [hiddenAbove, mountedFrom])
+  useLayoutEffect(() => {
+    const target = pendingJump.current
+    if (!target || !scrollToMessage(target)) return
+    pendingJump.current = ''
+    setHighlightedId(target)
+    setTimeout(() => setHighlightedId(current => current === target ? '' : current), 1800)
+  }, [mountedFrom])
+  const returnChat=otherRuntime&&nativeAgent?returnToNativeChat(historySessions,nativeAgent.nativeRuntimeConnectionId,
+    priorNativeChat.current?.agent===nativeAgent.id?priorNativeChat.current.session:undefined):undefined
+  const projectScope=nativeDirectory.fileProject?.id??(nativeDirectory.grant?.workspace_id.startsWith('native-project:')?nativeTarget:undefined)
+  return <SidePanelProvider scope={JSON.stringify([active?.id,detail.activeSession?.id,projectScope])} request={panelRequest} onReveal={() => { setDrawerOpen(true); closeWorkbench() }}><div data-workbench-shell={workbenchOpen} data-mobile-list={mobileListOpen || !active} data-mobile-conversation={shellView === 'messages' && !mobileListOpen && Boolean(active)} className="app-shell relative flex h-full w-full min-w-0 overflow-hidden"><div className="mac-window-titlebar" aria-hidden="true"><span>{localText("SynBeat", "即应 SynBeat")}</span></div><NetworkStatus />{newRoomDialog}<RoomJoinDialog open={roomJoinOpen} onOpenChange={setRoomJoinOpen} onJoined={async roomId => { await loadSubjects(); setActiveId('room:' + roomId); setShellView('messages'); setMobileListOpen(false); setDrawerOpen(true); setDrawerTab('details') }} />
 <aside className="app-rail flex w-[52px] shrink-0 flex-col items-center border-r border-border bg-sidebar py-2.5"><div className="brand-mark relative mb-5 size-[34px]"><img src="./icons/synbeat-mark.png" alt="SynBeat" className="size-full" /><i className="absolute -right-px -bottom-px size-[9px] rounded-full border-2 border-sidebar bg-[#3bc48b]" /></div><nav aria-label={tr('navigation')} className="flex flex-col items-center gap-1.5"><RailButton icon={<span className="relative"><MessageCircleMore />{totalUnread>0&&<b className="absolute -right-2 -top-2 grid min-w-3.5 place-items-center rounded-full bg-destructive px-1 text-[9px] leading-[14px] text-white">{totalUnread>99?'99+':totalUnread}</b>}</span>} label={tr('messages')} active={shellView === 'messages'} onClick={() => { setShellView('messages'); if (mobile) setMobileListOpen(true) }} /><RailButton icon={<Users />} label={tr('contacts')} active={shellView === 'contacts'} onClick={() => setShellView('contacts')} />{mobile ? <><RailButton icon={<MoreHorizontal />} label={tr('more')} active={['more', 'files', 'connectors', 'market'].includes(shellView)} onClick={() => setShellView('more')} /></> : <><RailButton icon={<FolderOpen />} label={tr('files')} active={shellView === 'files'} onClick={() => setShellView('files')} /><RailButton icon={<Plug />} label={localText('Connectors','连接器')} active={shellView === 'connectors'} onClick={() => setShellView('connectors')} /><RailButton icon={<Store />} label={tr('market')} active={shellView === 'market'} onClick={() => setShellView('market')} /></>}</nav><div className="mt-auto flex flex-col items-center gap-1.5">{!mobile && <>{notificationsPopover}<RailButton icon={<Settings />} label={tr('settings')} active={shellView === 'settings'} onClick={() => setShellView('settings')} /></>}<Popover open={avatarOpen} onOpenChange={open => { if (mobile && open) { setAvatarOpen(false); setNotificationOpen(false); setSettingsSection(null); setShellView('settings') } else setAvatarOpen(open) }}><PopoverTrigger asChild><button type="button" className={cn('mt-1.5 grid size-[31px] cursor-pointer place-items-center rounded-full bg-gradient-to-br from-[#6072e3] to-[#8a6bd7] text-xs font-bold text-white transition-shadow', (avatarOpen || mobile && shellView === 'settings') && 'ring-2 ring-primary/40')} data-rail-account aria-label={tr('account')} aria-current={mobile && shellView === 'settings' ? 'page' : undefined} title={identity.username}>{<img src={identity.avatar_data_url || defaultAvatar('human', identity.user_id)} alt="" className="size-full rounded-full object-cover" />}</button></PopoverTrigger><PopoverContent side="right" align="end" sideOffset={6} className="w-52 p-2"><div className="flex items-center gap-2.5 px-1.5 pt-1 pb-2.5"><span className="grid size-9 shrink-0 place-items-center rounded-[10px] bg-gradient-to-br from-[#6072e3] to-[#8a6bd7] text-xs font-bold text-white">{<img src={identity.avatar_data_url || defaultAvatar('human', identity.user_id)} alt="" className="size-full rounded-[10px] object-cover" />}</span><div className="min-w-0"><strong className="block truncate text-xs font-[620]">{identity.username}</strong><small className="block truncate text-[10px] text-muted-foreground">{identity.role === 'admin' ? tr('admin') : tr('user')}</small></div></div><button type="button" className="flex h-[34px] w-full cursor-pointer items-center gap-2 rounded-lg px-2 text-xs text-muted-foreground transition-colors hover:bg-accent/60 hover:text-foreground [&_svg]:size-4" onClick={() => { setAvatarOpen(false); setSettingsSection('account'); setShellView('settings') }}><User />{tr('accountSettings')}</button><InstallTeamApp install={installation} /><button type="button" className="hidden max-[760px]:flex h-11 w-full items-center gap-2 rounded-lg px-2 text-xs text-muted-foreground hover:bg-accent [&_svg]:size-4" onClick={() => { setAvatarOpen(false); setShellView('market') }}><Store />{tr('market')}</button><button type="button" className="hidden max-[760px]:flex h-11 w-full items-center gap-2 rounded-lg px-2 text-xs text-muted-foreground hover:bg-accent [&_svg]:size-4" onClick={() => { setAvatarOpen(false); setShellView('settings') }}><Settings />{tr('settings')}</button><button type="button" className="flex h-[34px] w-full items-center gap-2 rounded-lg px-2 text-xs text-muted-foreground hover:bg-accent/60 [&_svg]:size-4" onClick={() => openUsage()}><BarChart3 />{tr('usage')}</button><button type="button" className="flex h-[34px] w-full cursor-pointer items-center gap-2 rounded-lg px-2 text-xs text-muted-foreground transition-colors hover:bg-destructive/10 hover:text-destructive [&_svg]:size-4" onClick={() => { setAvatarOpen(false); logout() }}><LogOut />{tr('logout')}</button></PopoverContent></Popover></div></aside>{approvalNotices.length>0&&!notificationOpen&&<div className="fixed bottom-16 left-16 z-50 flex w-[min(320px,calc(100vw-80px))] flex-col gap-2" data-approval-reminder role="region" aria-label={localText("Approval reminder", "待授权提醒")} aria-live="polite">{approvalNotices.slice(0,3).map(item=><div key={item.id} className="rounded-xl border border-border bg-card p-3 shadow-float"><div className="flex items-center gap-2"><BadgeCheck className="size-4 shrink-0 text-primary" /><strong className="min-w-0 flex-1 truncate text-xs">{item.name} {localText("Approval required", "需要授权")}</strong><button type="button" aria-label={(currentLanguage() === 'en' ? `Dismiss approval reminder for ${item.name}` : `关闭 ${item.name} 的授权提醒`)} className="text-muted-foreground hover:text-foreground" onClick={()=>setDismissedApprovalNotices(current=>[...current,item.approvals.map(approval=>approval.id).sort().join(',')])}><X className="size-3.5" /></button></div><p className="my-2 line-clamp-2 text-[11px] text-muted-foreground">{item.approvals[0]?.summary}</p><button type="button" className="text-xs font-medium text-primary hover:underline" onClick={()=>void openAgentActivity(item)}>{localText("Review now", "前往处理")}{item.approvals.length>1?(currentLanguage() === 'en' ? ` (${item.approvals.length} items)` : `（${item.approvals.length} 项）`):''}</button></div>)}{approvalNotices.length>3&&<button type="button" className="rounded-lg border border-border bg-card p-2 text-xs shadow-panel" onClick={()=>setNotificationOpen(true)}>{localText("Another ", "还有")} {approvalNotices.length-3} {localText("items, view all", "项，查看全部")}</button>}</div>}
     {shellView === 'contacts' && <PeopleCenter loadStatus={<SubjectLoadStatus errors={subjectLoadErrors} busy={subjectsRefreshing} onRetry={() => void loadSubjects()} />} onCreateRoom={openNewRoom} requestedAction={contactAction} onActionHandled={() => setContactAction(null)} identity={identity} members={organizationMembers} contacts={contacts} agents={subjects.flatMap((subject) => subject.agent ? [subject.agent] : [])} rooms={subjects.flatMap((subject) => subject.room ? [subject.room] : [])} onChanged={loadSubjects} onOpenTeam={(room) => { setActiveId(`room:${room.id}`); setShellView('messages'); setMobileListOpen(false) }} onChatMember={(member) => { setActiveId(`human:${member.user_id}`); setShellView('messages'); setMobileListOpen(false) }} onChatAgent={(agent) => { setActiveId(`agent:${agent.id}`); setShellView('messages'); setMobileListOpen(false) }} />}
     <AgentTeams postgresHub={postgresHub} createRef={messageTeamCreationRef} agents={subjects.flatMap(subject => subject.agent ? [subject.agent] : [])} rooms={[]} onChanged={loadSubjects} onOpen={room => { setActiveId(`room:${room.id}`); setShellView('messages'); setMobileListOpen(false) }} />
@@ -5487,9 +6094,11 @@ function TeamApp({ identity, onIdentityChange, onLogout }: { identity: Identity;
         setActiveId(subject.id);setShellView('messages');setMobileListOpen(false)
         if(subject.id===activeIdRef.current)void loadDetail(subject,true)
       }
-    }} onArchiveChanged={loadSubjects} devices={<DevicesSettings agents={Object.fromEntries(subjects.flatMap(item => item.agent ? [[item.agent.id, item.agent.name]] : []))} onAgent={openAgentPermissions} />} usageAgentId={usageAgentId} mobileActions={mobile ? <InstallTeamApp install={installation} /> : undefined} identity={identity} onIdentityChange={(updated) => { onIdentityChange(updated); if (updated.organization_id === identity.organization_id) void loadSubjects() }} theme={theme} setTheme={setTheme} onLogout={logout} section={settingsSection} setSection={setSettingsSection} />}
-    {shellView === 'messages' && <>
-    <aside data-conversation-list className={cn("flex min-h-0 w-[320px] shrink-0 flex-col border-r border-border bg-card max-[900px]:w-[285px] app-nav-pane", "conversation-list")}>
+    }} onArchiveChanged={loadSubjects} devices={<DevicesSettings agents={Object.fromEntries(subjects.flatMap(item => item.agent ? [[item.agent.id, item.agent.name]] : []))} pushedEvents={pushed} onAgent={openAgentPermissions} />} usageAgentId={usageAgentId} mobileActions={mobile ? <InstallTeamApp install={installation} /> : undefined} identity={identity} onIdentityChange={(updated) => { onIdentityChange(updated); if (updated.organization_id === identity.organization_id) void loadSubjects() }} theme={theme} setTheme={setTheme} onLogout={logout} section={settingsSection} setSection={setSettingsSection} />}
+    {/* The conversation list and transcript stay mounted while another module is shown: rebuilding
+        them on the way back was most of what a switch cost. Everything around them unmounts as before. */}
+    <>
+    <aside data-conversation-list className={cn("flex min-h-0 w-[320px] shrink-0 flex-col border-r border-border bg-card max-[900px]:w-[285px] app-nav-pane", "conversation-list", !messagesShown && 'hidden')}>
       <header className="flex h-12 shrink-0 items-center justify-between border-b border-border px-4 pl-[19px]"><div className="flex items-baseline gap-1.5 text-[19px] tracking-[-0.03em]"><strong className="font-[680]">{language === 'zh-CN' ? '即应' : 'SynBeat'}</strong>{language === 'zh-CN' && <span className="font-[430] text-muted-foreground">SynBeat</span>}</div>{mobile && notificationsPopover}</header>
       <SubjectLoadStatus errors={subjectLoadErrors} busy={subjectsRefreshing} onRetry={() => void loadSubjects()} />
       <div className="flex items-center gap-2 px-3.5 pt-2.5">
@@ -5498,25 +6107,34 @@ function TeamApp({ identity, onIdentityChange, onLogout }: { identity: Identity;
       </div>
       <div className="min-h-0 flex-1 overflow-y-auto px-[7px] pt-2 pb-2.5">{loading ? <div className="flex h-[180px] flex-col items-center justify-center gap-2 text-xs text-muted-foreground"><LoaderCircle className="spin size-[19px]" /><span>{tr('syncActive')}</span></div> : visibleSubjects.length ? messageGroups.filter((group) => !query.trim() || group.items.length > 0).map((group) => <div key={group.key}><CollapsibleGroupHeader label={group.label} count={group.items.length} expanded={messageGroupsExpanded[group.key]} onToggle={() => setMessageGroupsExpanded((current) => ({ ...current, [group.key]: !current[group.key] }))} />{messageGroupsExpanded[group.key] && <div className="pl-2">{group.items.map(renderSidebarSubject)}</div>}</div>) : <div className="flex h-[180px] flex-col items-center justify-center gap-2 text-xs text-muted-foreground"><Search className="size-[19px]" /><span>{tr('noMatch')}</span></div>}</div>
     </aside>
-    <main className="conversation-main relative flex min-w-0 flex-1 flex-col bg-canvas">{active ? <>
+    <main className={cn('conversation-main relative flex min-w-0 flex-1 flex-col bg-canvas', !messagesShown && 'hidden')}>{active ? <>
       {messageContext && active.room?.id === messageContext.roomId && <RoomMessageContext key={`${messageContext.roomId}:${messageContext.messageId}`} {...messageContext} onClose={() => setMessageContext(null)} />}
-      <header className="conversation-toolbar relative z-[4] flex h-[54px] shrink-0 items-center justify-between border-b border-border bg-card/90 px-4 pl-5 backdrop-blur-[14px]"><div className="flex min-w-0 items-center gap-2"><button type="button" data-chat-back aria-label={tr('conversationList')} className="hidden size-8 shrink-0 place-items-center rounded-lg hover:bg-secondary max-[760px]:grid" onClick={() => setMobileListOpen(true)}><ArrowLeft className="size-4" /></button><h1 className="m-0 truncate text-[15px] font-[650] text-foreground">{active.name}</h1><span className="shrink-0 rounded-[5px] border border-border bg-secondary px-1.5 py-0.5 text-[10px] font-[550] text-muted-foreground">{active.room?.conversation_kind === 'agent_team' ? tr('agentTeam') : tr(kindLabel[active.kind])}</span></div><div className="flex shrink-0 items-center gap-1.5"><Popover open={historyOpen} onOpenChange={open => { if (mobile && open && workbenchOpen) closeWorkbench(); setHistoryOpen(open) }}><PopoverTrigger asChild><button type="button" aria-label={tr('historyTitle')} className="flex h-8 cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-input bg-card px-[9px] text-xs text-muted-foreground shadow-[0_1px_2px_rgb(15_23_42/0.025)] transition-colors hover:bg-secondary/70 hover:text-foreground max-[900px]:w-8 max-[900px]:gap-0 max-[900px]:px-0 max-[900px]:text-[0px] [&_svg]:size-3.5 [&_svg:last-child:not(:first-child)]:size-[11px] [&_svg:last-child]:max-[900px]:hidden"><History />{tr('history')}<ChevronDown /></button></PopoverTrigger><PopoverContent side="bottom" align="end" sideOffset={8} className="w-[min(286px,calc(100vw-24px))] p-[7px] max-[760px]:data-[state=closed]:hidden"><div className="flex items-center justify-between px-[7px] pt-[5px] pb-[9px]"><strong className="text-xs font-semibold">{tr('historyTitle')}</strong><button type="button" className="flex cursor-pointer items-center gap-1 bg-transparent text-[11px] text-primary disabled:cursor-default disabled:text-muted-foreground/50 [&_svg]:size-[13px]" onClick={newSession} disabled={!active.agent || activeStreaming||privateControl.active||!!nativeAgent&&(nativeDirectory.restoring||!!pendingNative||!!nativeActivity.active)}><Plus />{tr('startSession')}</button></div>{nativeAgent?.nativeRuntimeConnectionId&&window.synbeatDesktop
+      <header className="conversation-toolbar relative z-[4] flex h-[54px] shrink-0 items-center justify-between border-b border-border bg-card/90 px-4 pl-5 backdrop-blur-[14px]"><div className="flex min-w-0 items-center gap-2"><button type="button" data-chat-back aria-label={tr('conversationList')} className="hidden size-8 shrink-0 place-items-center rounded-lg hover:bg-secondary max-[760px]:grid" onClick={() => setMobileListOpen(true)}><ArrowLeft className="size-4" /></button><h1 className="m-0 truncate text-[15px] font-[650] text-foreground">{active.name}</h1><span className="shrink-0 rounded-[5px] border border-border bg-secondary px-1.5 py-0.5 text-[10px] font-[550] text-muted-foreground">{active.room?.conversation_kind === 'agent_team' ? tr('agentTeam') : tr(kindLabel[active.kind])}</span></div><div className="flex shrink-0 items-center gap-1.5"><Popover open={historyOpen} onOpenChange={open => { if (mobile && open && workbenchOpen) closeWorkbench(); setHistoryOpen(open) }}><PopoverTrigger asChild><button type="button" aria-label={tr('historyTitle')} className="flex h-8 cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-input bg-card px-[9px] text-xs text-muted-foreground shadow-[0_1px_2px_rgb(15_23_42/0.025)] transition-colors hover:bg-secondary/70 hover:text-foreground max-[900px]:w-8 max-[900px]:gap-0 max-[900px]:px-0 max-[900px]:text-[0px] [&_svg]:size-3.5 [&_svg:last-child:not(:first-child)]:size-[11px] [&_svg:last-child]:max-[900px]:hidden"><History />{tr('history')}<ChevronDown /></button></PopoverTrigger><PopoverContent side="bottom" align="end" sideOffset={8} className="w-[min(360px,calc(100vw-24px))] p-[7px] max-[760px]:data-[state=closed]:hidden"><div className="flex items-center justify-between px-[7px] pt-[5px] pb-[9px]"><strong className="text-xs font-semibold">{tr('historyTitle')}</strong><button type="button" className="flex cursor-pointer items-center gap-1 bg-transparent text-[11px] text-primary disabled:cursor-default disabled:text-muted-foreground/50 [&_svg]:size-[13px]" onClick={newSession} disabled={!active.agent || activeStreaming||privateControl.active||!!nativeAgent&&(nativeDirectory.restoring||!!pendingNative||!!nativeActivity.active)}><Plus />{tr('startSession')}</button></div>{nativeAgent?.nativeRuntimeConnectionId&&(window.synbeatDesktop||nativeSession&&nativeAgent.nativeRuntimeRevision)
           ?<NativeFolderHistory key={nativeDirectory.key+':'+(nativeDirectory.grant?.id??'')} agent={nativeAgent.id} tool={runtimeName(nativeAgent)} connection={nativeAgent.nativeRuntimeConnectionId}
             folder={nativeDirectory.grant} rememberedGrant={nativeDirectory.rememberedGrant} sessions={historySessions} render={renderHistorySession}
             busy={!!pendingNative||!!nativeActivity.active||detail.loading} restoring={nativeDirectory.restoring}
-            browse={openNativeHistory}/>
+            cached={nativeDirectory.history} remote={!window.synbeatDesktop&&nativeSession&&nativeAgent.nativeRuntimeRevision?{session:nativeSession,revision:nativeAgent.nativeRuntimeRevision,read:nativeDirectory.readFolders}:undefined}
+            browse={browserSelection?openNativeHistory:undefined}/>
           :active.agent && historySessions.length ? historySessions.map(session=>renderHistorySession(session)) : <button type="button" className="flex w-full cursor-pointer items-center justify-between rounded-lg bg-accent p-[9px] text-left text-foreground [&_svg]:size-3.5"><span className="flex items-center gap-[7px]"><MessageCircleMore /><b className="text-xs font-[570]">{active.name}</b></span><small className="text-[10px] text-muted-foreground">{tr('current')}</small></button>}</PopoverContent></Popover>{(active.room || active.agent) && <WorkbenchTrigger buttonRef={workbenchTriggerRef} open={workbenchOpen} status={status} onClick={() => { if (workbenchOpen) closeWorkbench(); else { setHistoryOpen(false); setWorkbenchFocusOnOpen(true); setWorkbenchSubjectId(active.id); setWorkbenchPage(active.room ? 'running' : 'progress'); setWorkbenchExpanded(false) } }} />}<button type="button" ref={detailsTriggerRef} aria-label={tr('details')} aria-expanded={drawerOpen} title={tr('details')} className={cn('grid size-8 shrink-0 place-items-center rounded-lg border [&_svg]:size-4', drawerOpen ? 'border-primary/30 bg-primary/10 text-primary' : 'border-border bg-card text-muted-foreground hover:bg-secondary')} onClick={() => { setHistoryOpen(false); if (mobile && !drawerOpen && workbenchOpen) closeWorkbench(); setDrawerOpen(open => !open) }}>{drawerOpen ? <PanelRightClose /> : <PanelRightOpen />}</button></div></header>
       <div className="conversation-stage relative flex min-h-0 flex-1" data-workbench-pinned={workbenchOpen && workbenchPinned && !workbenchExpanded}>
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-      {active.room?.conversation_kind === 'agent_team' && active.room.execution_capabilities?.assistant_delegations?.team!==false && <TeamWorkAssistantBanner key={"team-assistant:"+active.room.id} room={active.room} jobs={roomConversationJobs} selected={teamWorkSelection[active.room.id]} onSelect={link => setTeamWorkSelection(current => ({ ...current, [active.room!.id]: link }))} onReturn={returnToAssistantWork} />}
-      {active.agent && detail.activeSession?.work_delegation && <WorkAssistantBanner key={detail.activeSession.id} session={detail.activeSession} running={privateControl.active} onReturn={returnToAssistantWork} />}
+      {messagesShown && active.room?.conversation_kind === 'agent_team' && active.room.execution_capabilities?.assistant_delegations?.team!==false && <TeamWorkAssistantBanner key={"team-assistant:"+active.room.id} room={active.room} jobs={roomConversationJobs} selected={teamWorkSelection[active.room.id]} onSelect={link => setTeamWorkSelection(current => ({ ...current, [active.room!.id]: link }))} onReturn={returnToAssistantWork} />}
+      {messagesShown && active.agent && detail.activeSession?.work_delegation && <WorkAssistantBanner key={detail.activeSession.id} session={detail.activeSession} running={privateControl.active} onReturn={returnToAssistantWork} />}
       {error && (!detailSyncFailed || error !== detail.loadError) && <button type="button" className="absolute top-[64px] left-1/2 z-[7] flex max-w-[min(520px,calc(100%-32px))] -translate-x-1/2 cursor-pointer items-center gap-3 rounded-[9px] border border-destructive/20 bg-destructive/10 px-3 py-[9px] text-left text-xs text-destructive shadow-panel" onClick={() => setError('')}>{error}<X className="size-3.5" /></button>}
       {detailSyncFailed && <div role="status" data-testid="conversation-sync-status" className="absolute top-3 left-1/2 z-[6] flex max-w-[calc(100%-32px)] -translate-x-1/2 items-center gap-2 rounded-lg border border-border bg-popover px-3 py-1 text-xs text-muted-foreground shadow-panel"><span>{detail.messages.length ? tr('incomplete') : tr('loadFailed')}</span><Button variant="ghost" size="sm" onClick={() => void loadDetail(active, true)}>{tr('tryAgain')}</Button></div>}
        <div className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto bg-canvas" ref={scrollRef} data-testid="conversation-scroll" style={{ overflowAnchor: 'none' }}>
         <div ref={contentRef} className="flow-root">
         {nativeActivity.more&&<div className="flex justify-center py-3"><Button variant="ghost" size="sm" disabled={nativeActivity.paging} onClick={()=>void nativeActivity.loadOlder()}>{localText('Load earlier messages','加载更早的消息')}</Button></div>}
-        {(active.room && detail.roomHasOlder || active.member && detail.directHasOlder) && <div className="flex justify-center py-3"><Button variant="ghost" size="sm" disabled={loadingOlder} onClick={() => void loadOlderMessages()}>{loadingOlder ? tr('loading') : tr('older')}</Button></div>}
+        {(active.room && detail.roomHasOlder || active.member && detail.directHasOlder || active.agent && detail.subjectId === active.id && detail.activeSession?.agent_id === active.agent.id && detail.historyOlder) && <div className="flex justify-center py-3"><Button variant="ghost" size="sm" disabled={loadingOlder} onClick={() => void loadOlderMessages()}>{loadingOlder ? tr('loading') : tr('older')}</Button></div>}
         {active.room && <div className="sticky top-0 z-[3] mx-auto w-[min(760px,calc(100%-48px))] bg-canvas/95 pt-[13px] pb-1 backdrop-blur-[10px] max-[900px]:w-[calc(100%-30px)]"><RoomAnchorBar room={active.room} pinnedMessages={(detail.roomPinned?.map(message => ({id:message.id,author:message.user,text:message.text,pinnedAt:message.pinned_at})) ?? detail.messages).filter((message) => message.pinnedAt && message.id && !message.id.includes(':')).sort((a, b) => String(b.pinnedAt).localeCompare(String(a.pinnedAt))).map((message) => ({ id: message.id as string, user: message.author, text: message.text || '' }))} canManage={['owner','admin','manager'].includes(active.room.my_role || '')} onEditAnnouncement={saveAnnouncement} onUnpin={async (messageId) => { if (active.room) { await api.unpinRoomMessage(active.room.id, messageId); await loadDetail(active, true) } }} onJump={jumpToMessage} /></div>}
+        {!otherRuntime&&(nativeDirectory.fileProject||remoteAgent&&nativeDirectory.folderConflict)&&!nativeDirectory.grant&&!nativeDirectory.restoring&&<p role="status" className="mx-auto w-[min(760px,calc(100%-48px))] pt-3 text-xs text-muted-foreground">
+          {nativeDirectory.fileProject
+            ?localText('You can browse this folder. Choose an environment to continue in a separate chat.','原目录的文件可查看。要继续对话，请选择执行环境打开对应会话或新草稿。')
+            :localText('The original folder is no longer authorized. Choose a folder to open a separate chat. This history will stay here.','此会话原有的目录授权已失效。选择目录后会打开对应会话或新草稿，原记录保留。')}
+          {' '}<button type="button" className="text-primary" onClick={nativeDirectory.reselect}>{localText('Choose folder again','重新选择目录')}</button>
+        </p>}
+        {remoteAgent&&!otherRuntime&&nativeActivity.remoteError&&<p role="status" className="mx-auto w-[min(760px,calc(100%-48px))] pt-3 text-xs text-muted-foreground">
+          {nativeActivity.retrying ? localText('Reading chat…','正在重新读取会话…') : <>{nativeActivity.remoteError} <button type="button" className="text-primary" onClick={nativeActivity.retry}>{localText('Retry','重试')}</button></>}</p>}
         {conversationReadOnly && !otherRuntime && <p role="status" data-testid="conversation-execution-location" className="mx-auto w-[min(760px,calc(100%-48px))] pt-3 text-xs text-muted-foreground">{window.synbeatDesktop ? tr('cloudView') : tr('localView')}</p>}
         {active.agent && !active.agent.nativeRuntimeConnectionId && privateControl.eligible && privateControl.view?.cloud_config_overridden && (() => {
           const pinned = privateControl.view!.cloud_config
@@ -5532,11 +6150,12 @@ function TeamApp({ identity, onIdentityChange, onLogout }: { identity: Identity;
           </div>
         })()}
         <div className="conversation-transcript mx-auto">
-          {!detail.loading&&historySelection&&nativeDirectory.historyMode&&
-            (transcript.view?.status==='loading'?<p role="status" className="my-3 text-center text-xs text-muted-foreground">{localText('Loading local history…','正在读取本机历史…')}</p>
+        {hiddenAbove && <div ref={revealSentinel} aria-hidden="true" data-transcript-earlier="" className="h-px" />}
+          {!detail.loading&&historySelection&&hasNativeHistory&&
+            (transcript.view?.status==='loading'&&nativeDirectory.historyMode?<p role="status" className="my-3 text-center text-xs text-muted-foreground">{localText('Loading local history…','正在读取本机历史…')}</p>
             :transcript.view?.status==='consent'||transcript.view?.status==='failed'?<button type="button" onClick={transcript.show} className="mx-auto my-3 block rounded-lg px-3 py-2 text-xs text-primary hover:bg-secondary">
-              {transcript.view.status==='consent'?localText('Show local history','显示本机历史'):localText('Could not load local history. Retry','本机历史读取失败，点击重试')}</button>:null)}
-          {detail.loading ? <div className="flex min-h-[240px] items-center justify-center gap-2 text-[13px] text-muted-foreground"><LoaderCircle className="spin size-[17px]" />{tr('loadingChat')}</div> : conversationMessages.length ? (active.agent?mergeSteeredTurns(conversationMessages.map(message=>message.mine?{...message,avatarDataUrl:identity.avatar_data_url,avatarId:identity.user_id}:message)):conversationMessages).map((message) => {
+              {transcript.view.status==='consent'?localText('Show local history','显示本机历史'):<>{transcript.view.error} {localText('Retry','重试')}</>}</button>:null)}
+          {detail.loading||(!mountedRows.length&&!otherRuntime&&nativeActivity.awaitingRemotePage&&!nativeActivity.remoteError) ? <div className="flex min-h-[240px] items-center justify-center gap-2 text-[13px] text-muted-foreground"><LoaderCircle className="spin size-[17px]" />{tr('loadingChat')}</div> : mountedRows.length ? mountedRows.map((message) => transcriptRow(message, transcriptReads, () => {
             if (message.notice) {
               const member = subjects.find(subject => subject.id === message.noticeMemberId)
               const nameRange = member && message.text?.match(/「([^」]+)」/)
@@ -5585,10 +6204,10 @@ function TeamApp({ identity, onIdentityChange, onLogout }: { identity: Identity;
                 </div>
                 {!message.mine && message.connectionStatus && <p role="status" className="mb-1 text-xs text-muted-foreground">{deliveryText(message.connectionStatus)}</p>}
                 {message.workTitle && <div className="mb-1.5 flex min-w-0 items-center gap-1.5 text-[10px] text-muted-foreground"><BriefcaseBusiness className="size-3 shrink-0" /><span className="truncate" title={message.workTitle}>{message.workTitle}</span></div>}
-                {message.execution && !message.blocks && <RoomExecutionProcess execution={message.execution} open={Boolean(openRoomExecutions[`${active.id}:${message.execution.id}`])} onOpenChange={open => { const key = `${active.id}:${message.execution!.id}`; setOpenRoomExecutions(current => Boolean(current[key]) === open ? current : { ...current, [key]: open }) }} onRefresh={() => { if (active.room) void loadDetail(active, true) }} />}
-                {message.relay ? <RelayCard relay={message.relay} /> : message.suggestion ? <RelaySuggestionCard suggestion={message.suggestion} onRelay={(prefill) => openRelayDialog(prefill)} /> : message.agentJob ? <AgentJobCard job={message.agentJob} /> : <AgentMessageBody message={message} mentionNames={mentionNames} onRetry={retry} autoExpand={Boolean(active.agent || active.room?.conversation_kind === 'agent_team')} />}
-                {message.id.startsWith('cli-reply:')&&message.runId&&nativeActivity.controls(message.runId)}
-                {message.replyTo && <button type="button" disabled={message.replyTo === 'missing'} className={cn('mt-1 flex max-w-full items-baseline gap-1.5 self-start rounded-[8px] border-l-2 border-primary/40 bg-secondary/70 px-2 py-1 text-left text-xs text-muted-foreground transition-colors enabled:hover:bg-secondary', message.mine && 'self-end')} onClick={() => { const target = message.replyTo; if (target && target !== 'missing') jumpToMessage(target.id) }}>{message.replyTo === 'missing' ? <span className="line-clamp-1">{tr('missingOriginal')}</span> : <><b className="max-w-[42%] truncate font-[600] text-muted-foreground">{message.replyTo.author}</b><span className="line-clamp-1 flex-1">{message.replyTo.text.replace(/\s+/g, ' ').slice(0, 60)}</span></>}</button>}
+                {message.execution && !message.blocks && <RoomExecutionProcess execution={message.execution} open={Boolean(openRoomExecutions[`${active.id}:${message.execution.id}`])} onOpenChange={open => { const key = `${active.id}:${message.execution!.id}`; setOpenRoomExecutions(current => Boolean(current[key]) === open ? current : { ...current, [key]: open }) }} onRefresh={() => { const current = activeRef.current; if (current?.room) void loadDetailRef.current(current, true) }} />}
+                {message.relay ? <RelayCard relay={message.relay} /> : message.suggestion ? <RelaySuggestionCard suggestion={message.suggestion} onRelay={(prefill) => openRelayDialogRef.current(prefill)} /> : message.agentJob ? <AgentJobCard job={message.agentJob} /> : <AgentMessageBody message={message} mentionNames={mentionNames} onRetry={(item: UiMessage) => retryRef.current(item)} autoExpand={Boolean(active.agent || active.room?.conversation_kind === 'agent_team')} />}
+                {message.id.startsWith('cli-reply:')&&message.runId&&nativeActivityRef.current.controls(message.runId)}
+                {message.replyTo && <button type="button" disabled={message.replyTo === 'missing'} className={cn('mt-1 flex max-w-full items-baseline gap-1.5 self-start rounded-[8px] border-l-2 border-primary/40 bg-secondary/70 px-2 py-1 text-left text-xs text-muted-foreground transition-colors enabled:hover:bg-secondary', message.mine && 'self-end')} onClick={() => { const target = message.replyTo; if (target && target !== 'missing') jumpToMessageRef.current(target.id) }}>{message.replyTo === 'missing' ? <span className="line-clamp-1">{tr('missingOriginal')}</span> : <><b className="max-w-[42%] truncate font-[600] text-muted-foreground">{message.replyTo.author}</b><span className="line-clamp-1 flex-1">{message.replyTo.text.replace(/\s+/g, ' ').slice(0, 60)}</span></>}</button>}
 
 
                 {message.attachments?.length && (message.attachmentWorkspaceId || detail.workspaceId) ? <div><MessageAttachments sessionId={detail.activeSession?.id} workspaceId={message.attachmentWorkspaceId || detail.workspaceId!} items={message.attachments} />{!message.attachments.some(file=>file.workspace_id === 'direct-attachment') && <button type="button" className="mt-1 text-[11px] text-muted-foreground hover:text-foreground hover:underline" onClick={() => { setDrawerTab('files'); setDrawerOpen(true); closeWorkbench() }}>{tr('conversationFiles')}</button>}</div> : null}
@@ -5600,18 +6219,18 @@ function TeamApp({ identity, onIdentityChange, onLogout }: { identity: Identity;
                     mine={Boolean(message.mine)}
                     pinned={Boolean(message.pinnedAt)}
                     onReply={() => { setReplyTo({ id: message.id, author: message.author, text: message.text || message.attachments?.map(file => file.name).join('、') || '' }); composerRef.current?.focus() }}
-                    onPin={canPin ? () => void togglePinned(message) : undefined}
-                    onRelay={canRelay ? () => openRelayDialog({ sourceMessageId: message.id, content: (message.text || '').slice(0, 2000) }) : undefined}
-                    onWork={() => openMessageAsWork(message)}
+                    onPin={canPin ? () => void togglePinnedRef.current(message) : undefined}
+                    onRelay={canRelay ? () => openRelayDialogRef.current({ sourceMessageId: message.id, content: (message.text || '').slice(0, 2000) }) : undefined}
+                    onWork={() => openMessageAsWorkRef.current(message)}
                   />}
                   {!message.mine && (message.runId || message.execution?.jobs.at(-1)?.run_id) && <RunUsage inline runId={message.runId || message.execution?.jobs.at(-1)?.run_id} running={message.running || message.execution?.live} />}
-                  {message.execution && <AgentJobCard footerOnly job={message.execution.jobs.at(-1)!} onChanged={() => { if (active.room) void loadDetail(active, true) }} />}
-                  {message.failure && message.runId && message.retryable !== false && <button type="button" className="flex items-center gap-1 hover:text-foreground" onClick={() => retry(message)}><RotateCcw className="size-3" />{tr('tryAgain')}</button>}
+                  {message.execution && <AgentJobCard footerOnly job={message.execution.jobs.at(-1)!} onChanged={() => { const current = activeRef.current; if (current?.room) void loadDetailRef.current(current, true) }} />}
+                  {message.failure && message.runId && message.retryable !== false && <button type="button" className="flex items-center gap-1 hover:text-foreground" onClick={() => retryRef.current(message)}><RotateCcw className="size-3" />{tr('tryAgain')}</button>}
                 </div>
               </div>
             </article>
-          }) : nativeAgent&&nativeDirectory.historyMode&&historySelection ? null : active.agent ? <AgentConversationWelcome key={active.id + ':' + (detail.activeSession?.id || 'new')} agent={active.agent} onModelChanged={async () => { await loadSubjects(); if (active) await loadDetail(active, true); await privateControl.refreshEnvironment() }} providerId={privateControl.view?.cloud_config?.provider_id || active.agent.llmProvider} model={privateControl.view?.cloud_config?.model || active.agent.llmModel || tr('noModel')} environment={nativeAgent ? runtimeName(nativeAgent)+' · '+(nativeDirectory.grant?.workspace_name||localText('Select a folder','选择工作目录')) : privateControl.eligible ? environmentStatus(privateControl.view, privateControl.localEnvironment, privateControl.unavailable).label : window.synbeatDesktop ? tr('localRun') : tr('configuredRun')} onChoose={prompt => { setDrafts(current => ({ ...current, [composerKey]: prompt })); requestAnimationFrame(() => composerRef.current?.focus()) }} /> : <div className="flex min-h-[280px] flex-1 flex-col items-center justify-center text-center text-muted-foreground"><MessageCircleMore className="size-7" /><h2 className="mt-3 mb-[5px] text-sm text-foreground">{tr('startChat')}</h2><p className="m-0 max-w-[360px] text-xs leading-[1.55]">{active.kind === 'human' ? tr('firstMessage') : tr('firstPrompt')}</p></div>}
-        {nativeAgent&&historySelection&&!otherRuntime&&(nativeDirectory.historyMode||nativeActivity.items.length>0)&&
+          })) : nativeAgent&&!otherRuntime&&(nativeDirectory.historyMode&&historySelection||nativeActivity.awaitingRemotePage) ? null : active.agent ? <AgentConversationWelcome key={active.id + ':' + (detail.activeSession?.id || 'new')} agent={active.agent} onModelChanged={async () => { await loadSubjects(); if (active) await loadDetail(active, true); await privateControl.refreshEnvironment() }} providerId={privateControl.view?.cloud_config?.provider_id || active.agent.llmProvider} model={privateControl.view?.cloud_config?.model || active.agent.llmModel || tr('noModel')} environment={nativeAgent ? runtimeName(nativeAgent)+' · '+(nativeDirectory.grant?.workspace_name||localText('Select a folder','选择工作目录')) : privateControl.eligible ? [privateControl.folderIssue?.name,environmentStatus(privateControl.view, privateControl.localEnvironment, privateControl.unavailable, privateControl.folderIssue).label].filter(Boolean).join(' · ') : window.synbeatDesktop ? tr('localRun') : tr('configuredRun')} onChoose={prompt => { writeComposerDraft(composerKey, prompt); requestAnimationFrame(() => composerRef.current?.focus()) }} /> : <div className="flex min-h-[280px] flex-1 flex-col items-center justify-center text-center text-muted-foreground"><MessageCircleMore className="size-7" /><h2 className="mt-3 mb-[5px] text-sm text-foreground">{tr('startChat')}</h2><p className="m-0 max-w-[360px] text-xs leading-[1.55]">{active.kind === 'human' ? tr('firstMessage') : tr('firstPrompt')}</p></div>}
+        {window.synbeatDesktop&&nativeAgent&&historySelection&&!otherRuntime&&!reconnectChat&&!writer.locked&&(nativeDirectory.historyMode||nativeActivity.items.length>0)&&
           <NativeHandoff key={nativeDirectory.key+':'+historySelection.workspaceGrantId} selection={historySelection}
             claude={nativeAgent.nativeHarness==='claude-code'} busy={!!nativeActivity.active||!!pendingNative||detail.loading}
             pendingFork={nativeDirectory.historyMode==='fork'&&!nativeActivity.items.length}/>}
@@ -5619,16 +6238,45 @@ function TeamApp({ identity, onIdentityChange, onLogout }: { identity: Identity;
         </div>
       </div>
       </div>
+      <ComposerDraft composerKey={composerKey} mentionable={mentionable} inRoom={Boolean(active?.room)} pickedMembers={pickedMembers} composerRef={composerRef} closeRef={closeMentions}
+        resizeKey={JSON.stringify([shellView, approval?.id, roomApproval?.id])} awayFromBottom={awayFromBottom} scrollToBottom={scrollToBottom}>
+      {({ draft, mentionIndex, composingMention, mentionsOpen, showMentions, mentionCandidates, updateDraft, openMentions, insertMention, focusComposer, setMentionIndex, setMentionCaret, setMentionsOpen, setComposingMention }) => {
+        const stopInComposer = !!nativeActivity.active || (agentRunActive && !draft.trim())
+        return <>
       <footer className={cn("conversation-footer relative shrink-0 bg-canvas/95 px-5 pt-[11px] pb-[var(--composer-bottom-gap)]",composerApproval&&"z-20")}>
         {awayFromBottom && <button type="button" aria-label={tr('jumpLatest')} title={tr('jumpLatest')} onClick={scrollToBottom} className="absolute bottom-[calc(100%+12px)] left-1/2 z-[7] grid size-9 -translate-x-1/2 place-items-center rounded-full border border-border bg-card text-muted-foreground shadow-panel transition-colors hover:bg-secondary hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"><ArrowDown className="size-[18px]" /></button>}
         <div className="chat-composer relative mx-auto w-[min(760px,100%)] rounded-[13px] border border-input bg-card px-2.5 pt-[9px] pb-[7px] shadow-[0_8px_28px_-17px_rgb(15_23_42/0.34)] transition-[border-color,box-shadow] focus-within:border-ring/40 focus-within:ring-[3px] focus-within:ring-primary/10">
-          {approvalPanel || (otherRuntime&&active.agent&&!detail.loading?<div data-testid="runtime-history-readonly" className="flex flex-wrap items-center gap-3 px-1 py-1.5">
+          {approvalPanel || (writer.locked&&!detail.loading&&!pendingNative?<div data-testid="codex-writer-locked" className="flex flex-wrap items-center gap-2 px-1 py-1.5">
+            <p role="status" className="min-w-[170px] flex-1 text-xs leading-relaxed text-muted-foreground">
+              {localText('Another Codex client still has this chat open, even if it is idle. Close it there to continue here. Your draft is saved.','其他 Codex 客户端仍打开着此会话，空闲时也可能占用。关闭后会自动恢复输入，草稿已保留。')}
+            </p>
+            <button type="button" className="rounded-lg px-2 py-2 text-xs hover:bg-secondary disabled:opacity-60" disabled={writer.checking||branching} onClick={writer.recheck}>
+              {writer.checking?localText('Checking…','正在检查…'):localText('Check again','重新检查')}
+            </button>
+            {writer.canFork&&<button type="button" disabled={branching} onClick={()=>void forkCurrentChat()} className="rounded-lg bg-secondary px-3 py-2 text-xs font-medium hover:bg-accent disabled:opacity-50">
+              {branching?localText('Creating…','正在创建…'):localText('Continue in a branch','创建分支继续')}
+            </button>}
+          </div>:reconnectChat&&!detail.loading&&!nativeActivity.active?<div className="flex flex-wrap items-center gap-3 px-1 py-1.5">
+            <p role="status" className="min-w-[150px] flex-1 text-xs leading-relaxed text-muted-foreground">
+              {window.synbeatDesktop
+                ?transcript.view?.error||localText('Confirm the current account to continue this older Codex chat.','确认当前账号后，即可继续这条旧版 Codex 会话。')
+                :localText('Open this chat in SynBeat on the connected computer and reconnect it to Codex. Then check again here.','请在连接 Codex 的电脑上打开 SynBeat，进入此会话并重新关联原会话，再回来检查。')}
+            </p>
+            <button type="button" data-testid="reconnect-codex-history" disabled={transcript.view?.pending||writer.checking} onClick={transcriptReconnect?transcript.show:writer.recheck}
+              className="shrink-0 rounded-lg bg-secondary px-3 py-2 text-xs font-medium hover:bg-accent disabled:opacity-50">
+              {transcript.view?.pending||writer.checking?localText('Checking…','正在核对…'):window.synbeatDesktop?localText('Reconnect original chat','重新关联原会话'):localText('Check again','重新检查')}
+            </button>
+          </div>:otherRuntime&&active.agent&&!detail.loading?<div data-testid="runtime-history-readonly" className="flex flex-wrap items-center gap-3 px-1 py-1.5">
             <p role="status" className="min-w-[150px] flex-1 text-xs leading-relaxed text-muted-foreground">
               {otherRuntime==='managed'
                 ?localText('Read-only. Switch back to a built-in runtime to continue this chat.','此会话只读。切回内置运行方式后可继续对话。')
                 :localText('Read-only. To continue, reconnect the original tool on its computer.','此会话只读。切回原电脑上的工具连接后可继续对话。')}
             </p>
-            {(!nativeAgent||window.synbeatDesktop)&&<button type="button" onClick={newSession} disabled={activeStreaming||!!pendingNative||!!nativeActivity.active||nativeDirectory.restoring}
+            {returnChat&&nativeAgent&&<button type="button" data-testid="return-native-chat" disabled={activeStreaming||!!pendingNative||!!nativeActivity.active||detail.loading}
+              onClick={()=>void openSession(returnChat)} className="shrink-0 rounded-lg bg-primary px-3 py-2 text-xs font-medium text-primary-foreground disabled:opacity-50">
+              {localText('Return to '+runtimeName(nativeAgent)+' chat','返回 '+runtimeName(nativeAgent)+' 会话')}
+            </button>}
+            {active.agent&&<button type="button" onClick={newSession} disabled={activeStreaming||!!pendingNative||!!nativeActivity.active||nativeDirectory.restoring}
               className="flex shrink-0 items-center gap-1 rounded-lg bg-secondary px-3 py-2 text-xs font-medium hover:bg-accent disabled:opacity-50">
               <Plus className="size-3.5"/>{nativeAgent?localText('New chat with '+runtimeName(nativeAgent),'用 '+runtimeName(nativeAgent)+' 新建会话'):tr('startSession')}
             </button>}
@@ -5653,7 +6301,9 @@ function TeamApp({ identity, onIdentityChange, onLogout }: { identity: Identity;
           </div>}
           {replyTo && <div data-testid="reply-quote" className="mb-1.5 flex items-center gap-1.5 px-1"><Reply className="size-3 shrink-0 text-primary" /><b className="shrink-0 text-[10px] font-[600] text-muted-foreground">{replyTo.author}</b><span className="min-w-0 flex-1 truncate text-[10px] text-muted-foreground">{replyTo.text.replace(/\s+/g, ' ').slice(0, 80)}</span><button type="button" aria-label={tr('cancelReply')} className="grid size-4 shrink-0 cursor-pointer place-items-center rounded text-muted-foreground transition-colors hover:bg-accent hover:text-foreground" onClick={() => setReplyTo(null)}><X className="size-3" /></button></div>}
           {attachments.length > 0 && <div className="mb-1.5 flex flex-wrap gap-1.5 px-1">{attachments.map((file, index) => <span key={`${file.name}:${index}`} className="flex max-w-[220px] items-center gap-1.5 rounded-md bg-secondary px-2 py-1 text-[10px]"><Paperclip className="size-3 text-primary" /><span className="truncate">{file.name}</span><button type="button" aria-label={tr('removeFile', {name: file.name})} disabled={posting} onClick={() => composerKey && setSubjectAttachments(composerKey, (current) => current.filter((_, itemIndex) => itemIndex !== index))}><X className="size-3" /></button></span>)}</div>}
-          <textarea className="block min-h-[48px] w-full resize-none border-0 bg-transparent px-[5px] py-1 text-[13px] leading-normal text-foreground outline-none placeholder:text-muted-foreground" ref={composerRef} value={draft} aria-controls={showMentions?'room-mentions':undefined} aria-activedescendant={showMentions&&mentionCandidates[mentionIndex]?'room-mention-'+mentionIndex:undefined} onCompositionStart={()=>setComposingMention(true)} onCompositionEnd={()=>setComposingMention(false)} onChange={(event) => updateDraft(event.target.value,event.target.selectionStart)} onSelect={event=>{if(mentionsOpen){const caret=event.currentTarget.selectionStart;setMentionCaret(caret);if(!mentionAt(draft,caret))setMentionsOpen(false)}}} onKeyDown={(event) => {
+          <textarea className="block min-h-[48px] w-full resize-none border-0 bg-transparent px-[5px] py-1 text-[13px] leading-normal text-foreground outline-none placeholder:text-muted-foreground" ref={composerRef} value={draft}
+            onFocus={remoteAgent&&!otherRuntime&&!nativeActivity.active?nativeDirectory.prepareOnFocus:undefined}
+            aria-controls={showMentions?'room-mentions':undefined} aria-activedescendant={showMentions&&mentionCandidates[mentionIndex]?'room-mention-'+mentionIndex:undefined} onCompositionStart={()=>setComposingMention(true)} onCompositionEnd={()=>setComposingMention(false)} onChange={(event) => updateDraft(event.target.value,event.target.selectionStart)} onSelect={event=>{if(mentionsOpen){const caret=event.currentTarget.selectionStart;setMentionCaret(caret);if(!mentionAt(draft,caret))setMentionsOpen(false)}}} onKeyDown={(event) => {
             if(event.nativeEvent.isComposing||composingMention||event.nativeEvent.keyCode===229) return
             if(event.key==='Escape'&&showMentions){event.preventDefault();event.stopPropagation();setMentionsOpen(false);return}
             if(showMentions&&mentionCandidates.length&&!event.shiftKey&&!event.ctrlKey&&!event.metaKey&&!event.altKey){
@@ -5681,23 +6331,30 @@ function TeamApp({ identity, onIdentityChange, onLogout }: { identity: Identity;
               <button type="button" aria-label={tr('mention')} className={cn('grid size-[29px] cursor-pointer place-items-center rounded-[7px] bg-transparent transition-colors hover:bg-accent/60 hover:text-foreground [&_svg]:size-[15px]', mentionsOpen ? 'bg-primary/10 text-primary hover:bg-primary/15 hover:text-primary' : 'text-muted-foreground', !active.room && 'hidden')} onClick={openMentions}><AtSign /></button>
               <button type="button" aria-label={tr('linkWork')} title={tr('linkWork')} className={cn('grid size-[29px] cursor-pointer place-items-center rounded-[7px] bg-transparent text-muted-foreground transition-colors hover:bg-accent/60 hover:text-foreground [&_svg]:size-[15px]', !active.room && 'hidden')} onClick={() => void openWorkLink()}><Link2 /></button>
               {active.room && !identity.hub_capabilities?.durable_events && <RoomPermissionModeSelect room={window.synbeatDesktop?{...active.room,permission_mode:localRoomPermissionModes[active.room.id]||'request'}:active.room} busy={updatingRoomPermission} bypassAllowed={bypassAllowed} cloudModes={cloudModes} onChange={(mode) => void updateRoomPermissionMode(mode)} />}
-              {window.synbeatDesktop && nativeAgent && detail.activeSession?.agent_id===nativeAgent.id && (nativeAgent.nativeHarness==='claude-code'
-                ? <DirectPermissionModeSelect value="request" nativeTool="claude-code" readOnly={nativeDirectory.grant?.read_only} bypassAllowed={false} onChange={()=>{}}/>
-                : <NativePermissionModeSelect key={nativeAgent.id+':'+detail.activeSession.id+':'+nativeDirectory.grant?.id} agentId={nativeAgent.id} sessionId={detail.activeSession.id} readOnly={nativeDirectory.grant?.read_only} onError={setError}/>)}
+              {nativeAgent && nativeSession && !otherRuntime && (nativeSession!==NATIVE_DRAFT_SESSION_ID&&!nativeActivity.permissionMode&&(nativeActivity.remoteError||nativeActivity.remoteReady)
+                ? <button type="button" className="composer-permission px-1.5 text-[10px] text-muted-foreground" disabled={nativeActivity.retrying} onClick={nativeActivity.retry}>{nativeActivity.retrying?localText('Retrying…','正在重试…'):localText('Retry loading permissions','重试加载权限')}</button>
+                : nativeSession!==NATIVE_DRAFT_SESSION_ID&&!nativeActivity.permissionMode
+                  ? <span role="status" className="composer-permission inline-flex items-center gap-1.5 px-1.5 text-[10px] text-muted-foreground"><LoaderCircle className="spin size-3.5"/>{localText('Checking permissions…','正在读取权限…')}</span>
+                : <DirectPermissionModeSelect key={nativeDirectory.key} value={nativeSession===NATIVE_DRAFT_SESSION_ID?draftPermission:nativeActivity.permissionMode??'request'}
+                    nativeTool={nativeAgent.nativeHarness==='claude-code'?'claude-code':'codex'} nativeFolder={nativeDirectory} bypassAllowed={false}
+                    busy={permissionSaving} onChange={changeNativePermission}/>)}
               {active.agent && !active.agent.nativeRuntimeConnectionId && (privatePermissionMode || (!privateControl.hubManaged && !privateControl.enabled && !(unifiedFirst && !detail.activeSession))) && <DirectPermissionModeSelect value={privatePermissionMode || directPermissionMode} bypassAllowed={bypassAllowed} cloudModes={cloudModes} privateModes={privateModes} cloudSandbox={privateBinding?.execution_target === 'cloud_sandbox'} cloudNetwork={privateCloudNetwork} readOnly={privateBinding?.read_only} busy={Boolean(privateModes && privateControl.permissionBusy)} onReauthorize={reauthorizePrivateWorkspace} onChange={(mode) => {
                 if (privateModes && (mode === 'request' || mode === 'auto' || mode === 'full')) void privateControl.setPermissionMode(mode).catch(() => undefined)
                 else setDirectPermissionModes((current) => ({ ...current, [directPermissionKey]: mode }))
               }} />}
             </div>
             <span className="text-[10px] text-muted-foreground">{nativeDirectory.restoring?localText('Restoring folder…','正在恢复目录…'):(activeStreaming || privateQueueing) && draft.trim() ? tr('enterQueue') : agentRunActive ? tr('generating') : tr('enterSend')}</span>
-            <button type="button" className={cn('grid size-[29px] cursor-pointer place-items-center rounded-[7px] transition-colors disabled:cursor-default disabled:opacity-30 [&_svg]:size-[15px]', stopInComposer ? 'border border-border bg-card text-destructive hover:bg-destructive/5 [&_svg]:size-[11px] [&_svg]:fill-current' : 'bg-primary text-primary-foreground hover:bg-primary/90')} onClick={() => { if (stopInComposer) { if(nativeActivity.active) void nativeActivity.stop(); else if (privateControl.active) void privateControl.control('cancel').catch(() => undefined); else void stopAgent() } else if (activeStreaming || privateQueueing) queueDraftDuringRun(); else void send() }} disabled={stopInComposer ? composerStopping : ((!draft.trim() && !attachments.length) || detail.loading || nativeDirectory.restoring || conversationReadOnly || posting)} data-composer-action={stopInComposer ? 'stop' : 'send'} aria-label={stopInComposer ? tr('stopAgent') : posting ? tr('sending') : tr('send')}>{stopInComposer ? (composerStopping ? <LoaderCircle className="spin fill-none" /> : <Square />) : <ArrowUp />}</button>
+            <button type="button" className={cn('grid size-[29px] cursor-pointer place-items-center rounded-[7px] transition-colors disabled:cursor-default disabled:opacity-30 [&_svg]:size-[15px]', stopInComposer ? 'border border-border bg-card text-destructive hover:bg-destructive/5 [&_svg]:size-[11px] [&_svg]:fill-current' : 'bg-primary text-primary-foreground hover:bg-primary/90')} onClick={() => { if (stopInComposer) { if(nativeActivity.active) void nativeActivity.stop(); else if (privateControl.active) void privateControl.control('cancel').catch(() => undefined); else void stopAgent() } else if (activeStreaming || privateQueueing) queueDraftDuringRun(); else void send() }} disabled={stopInComposer ? composerStopping : ((!draft.trim() && !attachments.length) || detail.loading || nativeDirectory.restoring || permissionSaving || conversationReadOnly || posting)} data-composer-action={stopInComposer ? 'stop' : 'send'} aria-label={stopInComposer ? tr('stopAgent') : posting ? tr('sending') : tr('send')}>{stopInComposer ? (composerStopping ? <LoaderCircle className="spin fill-none" /> : <Square />) : <ArrowUp />}</button>
           </div>
           </>)}
         </div>
       </footer>
+        </>
+      }}
+      </ComposerDraft>
       </div>
-      {workbenchOpen && <div className="workbench-gutter" aria-hidden="true" />}
-      {workbenchOpen && <WorkbenchPanel onRefresh={() => { void loadDetail(active, true); if (active.room) { refreshRoomProgressRef.current(); if (activeRoomBackend === 'cloud') roomCloudTasks.refresh() } }} key={active.id} pinned={workbenchPinned} onPinnedChange={value => { setWorkbenchPinned(value); try { localStorage.setItem('team_workbench_pinned', String(value)) } catch { /* Optional preference. */ } }} expanded={workbenchExpanded} onExpandedChange={setWorkbenchExpanded} onClose={closeWorkbench} triggerRef={workbenchTriggerRef} subject={active.name} focusOnOpen={workbenchFocusOnOpen} page={workbenchPage} onPageChange={setWorkbenchPage} runningCount={active.room ? (active.room.execution_capabilities?.cloud_tasks ? roomCloudRunning : runningRoomChats.length) : undefined}>
+      {messagesShown && workbenchOpen && <div className="workbench-gutter" aria-hidden="true" />}
+      {messagesShown && workbenchOpen && <WorkbenchPanel onRefresh={() => { void loadDetail(active, true); if (active.room) { refreshRoomProgressRef.current(); if (activeRoomBackend === 'cloud') roomCloudTasks.refresh() } }} key={active.id} pinned={workbenchPinned} onPinnedChange={value => { setWorkbenchPinned(value); try { localStorage.setItem('team_workbench_pinned', String(value)) } catch { /* Optional preference. */ } }} expanded={workbenchExpanded} onExpandedChange={setWorkbenchExpanded} onClose={closeWorkbench} triggerRef={workbenchTriggerRef} subject={active.name} focusOnOpen={workbenchFocusOnOpen} page={workbenchPage} onPageChange={setWorkbenchPage} runningCount={active.room ? (active.room.execution_capabilities?.cloud_tasks ? roomCloudRunning : runningRoomChats.length) : undefined}>
         <div id="workbench-progress-content" className="min-h-0 flex-1 flex-col" style={{ display: workbenchPage === 'progress' ? 'flex' : 'none' }}>
         {active.room ? renderRoomDrawer('workbench') : <div className="min-h-0 flex-1 overflow-y-auto p-4">
           <div role="status" className="flex items-center gap-2 text-sm font-medium">
@@ -5722,18 +6379,18 @@ function TeamApp({ identity, onIdentityChange, onLogout }: { identity: Identity;
       </WorkbenchPanel>}
       </div>
     </> : <div className="flex min-h-[280px] flex-1 flex-col items-center justify-center text-center text-muted-foreground"><Inbox className="size-7" /><h2 className="mt-3 mb-[5px] text-sm text-foreground">{tr('noSubjects')}</h2><p className="m-0 max-w-[360px] text-xs leading-[1.55]">{tr('noSubjectsHint')}</p></div>}</main>
-    {mobile ? drawerOpen && <Dialog open onOpenChange={setDrawerOpen}>
+    {mobile ? drawerOpen && messagesShown && <Dialog open onOpenChange={setDrawerOpen}>
       <DialogContent hideClose className="mobile-details-dialog translate-x-0 translate-y-0" aria-describedby={undefined} onCloseAutoFocus={event => { event.preventDefault(); detailsTriggerRef.current?.focus({ preventScroll: true }) }}>
         <DialogTitle className="sr-only">{tr('details')}</DialogTitle>
         {conversationDrawer}
       </DialogContent>
-    </Dialog> : <div className={cn('conversation-sidebar-host', drawerOpen ? 'contents' : 'hidden')}><PanelVisibility visible={drawerOpen}>{conversationDrawer}</PanelVisibility></div>}
-    {browserSelection&&historyAgent===nativeAgent?.id&&<NativeHistoryDialog key={nativeDirectory.key} selection={browserSelection}
+    </Dialog> : <div className={cn('conversation-sidebar-host', drawerOpen && messagesShown ? 'contents' : 'hidden')}><PanelVisibility visible={drawerOpen}>{conversationDrawer}</PanelVisibility></div>}
+    {messagesShown && browserSelection&&historyAgent===nativeAgent?.id&&<NativeHistoryDialog key={nativeDirectory.key} selection={browserSelection}
       claude={nativeAgent?.nativeHarness==='claude-code'} folder={nativeDirectory.grant?.location||nativeDirectory.grant?.workspace_name||''}
       close={()=>setHistoryAgent('')} attach={attachNativeHistory}/>}
-    {nativeAgent && nativeDirectory.open && detail.activeSession?.agent_id===nativeAgent.id && <NativeDirectoryDialog switchFolder={switchNativeFolder} locked={!!pendingNative||!!nativeActivity.active||nativeActivity.items.some(i=>i.task.requiresReview)||detail.loading} owned={nativeAgent.createdBy===identity.username} key={nativeDirectory.key} agent={nativeAgent} session={detail.activeSession.id} control={nativeDirectory} onPermissions={()=>openAgentPermissions(nativeAgent.id)}/>}
-    {!nativeAgent&&privateControl.eligible&&<ExecutionEnvironmentDialog agentId={active?.agent?.createdBy===identity.username?active?.agent?.id:undefined} control={privateControl} localBusy={activeStreaming} onPermissions={() => { if (active?.agent) openAgentPermissions(active.agent.id) }} />}
-    {relayDraft && active?.room && <Dialog open onOpenChange={(open) => { if (!open && !relaying) setRelayDraft(null) }}>
+    {messagesShown && nativeAgent && nativeDirectory.open && nativeSession && <NativeDirectoryDialog switchFolder={switchNativeFolder} locked={!!pendingNative||!!nativeActivity.active||nativeActivity.items.some(i=>i.task.requiresReview)||detail.loading} owned={nativeAgent.createdBy===identity.username} key={nativeDirectory.key+':'+nativeDirectory.projectEpoch} agent={nativeAgent} session={nativeSession} control={nativeDirectory} onPermissions={()=>openAgentPermissions(nativeAgent.id)}/>}
+    {messagesShown && !nativeAgent&&privateControl.eligible&&<ExecutionEnvironmentDialog agentId={active?.agent?.createdBy===identity.username?active?.agent?.id:undefined} control={privateControl} localBusy={activeStreaming} onPermissions={() => { if (active?.agent) openAgentPermissions(active.agent.id) }} />}
+    {messagesShown && relayDraft && active?.room && <Dialog open onOpenChange={(open) => { if (!open && !relaying) setRelayDraft(null) }}>
       <DialogContent className="max-w-[440px]" onOpenAutoFocus={(event) => event.preventDefault()}>
         <DialogHeader>
           <DialogTitle className="text-sm">{tr('relay')}</DialogTitle>
@@ -5764,8 +6421,8 @@ function TeamApp({ identity, onIdentityChange, onLogout }: { identity: Identity;
       </DialogContent>
     </Dialog>}
 
-    {assetDialog && <AgentRoomAssetsDialog key={`${assetDialog.roomId}:${assetDialog.agent.id}:${assetDialog.joined}`} roomId={assetDialog.roomId} agent={assetDialog.agent} joined={assetDialog.joined} initialSkills={assetDialog.skills} initialMemory={assetDialog.memory} defaultAll={assetDialog.defaultAll} cloud={postgresHub} assetsAvailable={assetDialog.joined||!resourceOrganization(assetDialog.roomId)||resourceOrganization(assetDialog.roomId)===identity.organization_id} onClose={cancelAssetGrant} onDone={() => void finishAssetGrant()} />}
-    {workLinkOpen && active?.room && <Dialog open onOpenChange={(open) => { if (!open && !linkingWork) { setWorkLinkOpen(false); setMessageWorkSource(null) } }}>
+    {messagesShown && assetDialog && <AgentRoomAssetsDialog key={`${assetDialog.roomId}:${assetDialog.agent.id}:${assetDialog.joined}`} roomId={assetDialog.roomId} agent={assetDialog.agent} joined={assetDialog.joined} initialSkills={assetDialog.skills} initialMemory={assetDialog.memory} defaultAll={assetDialog.defaultAll} cloud={postgresHub} assetsAvailable={assetDialog.joined||!resourceOrganization(assetDialog.roomId)||resourceOrganization(assetDialog.roomId)===identity.organization_id} onClose={cancelAssetGrant} onDone={() => void finishAssetGrant()} />}
+    {messagesShown && workLinkOpen && active?.room && <Dialog open onOpenChange={(open) => { if (!open && !linkingWork) { setWorkLinkOpen(false); setMessageWorkSource(null) } }}>
       <DialogContent className="flex max-h-[calc(100vh-48px)] max-w-[500px] flex-col gap-4 overflow-y-auto" onOpenAutoFocus={(event) => event.preventDefault()}>
         <DialogHeader><DialogTitle>{messageWorkSource ? tr('workTurnMessageIntoWork') : tr('workLinkWork')}</DialogTitle><DialogDescription>{messageWorkSource ? tr('workTheMessageIsIncludedCreateThe') : tr('workFollowProgressAndSeeTheWorkflow')}</DialogDescription></DialogHeader>
         {!active.room.execution_capabilities?.workflows&&<div className="grid grid-cols-2 rounded-lg bg-secondary p-[3px]"><button type="button" className={cn('h-8 cursor-pointer rounded-[7px] text-xs transition-colors', workLinkMode === 'existing' ? 'bg-card text-foreground shadow-sm' : 'text-muted-foreground hover:text-foreground')} onClick={() => setWorkLinkMode('existing')}>{tr('workChooseExistingWork')}</button><button type="button" className={cn('h-8 cursor-pointer rounded-[7px] text-xs transition-colors', workLinkMode === 'new' ? 'bg-card text-foreground shadow-sm' : 'text-muted-foreground hover:text-foreground')} onClick={() => setWorkLinkMode('new')}>{tr('workCreateNewWork')}</button></div>}
@@ -5781,8 +6438,8 @@ function TeamApp({ identity, onIdentityChange, onLogout }: { identity: Identity;
         <DialogFooter className="flex-row gap-2"><Button variant="secondary" disabled={linkingWork} onClick={() => { setWorkLinkOpen(false); setMessageWorkSource(null) }}>{tr('workCancel')}</Button><Button disabled={linkingWork || (workLinkMode === 'existing' ? !selectedWorkItemId : !newWorkTitle.trim())} onClick={() => void attachWork()}>{linkingWork && <LoaderCircle className="spin" />}{workLinkMode === 'existing' ? tr('workLinkToGroupChat') : newWorkKind === 'workflow' ? tr('workConfirmAndStartWorkflow') : messageWorkSource ? tr('workCreateWork') : tr('workCreateAndLink')}</Button></DialogFooter>
       </DialogContent>
     </Dialog>}
-    {graphEditorOpen && <WorkGraphEditor teamWorkflow workingCopies={Boolean(identity.hub_capabilities?.working_copy_files)} graph={newWorkGraph} people={[...roomAgents, ...detail.members.map((member): Subject => ({ id: `human:${member.user_id}`, kind: 'human', name: member.username, avatar: avatarText(member.username), accent: accentFor(member.user_id), preview: '', time: '', unread: 0, meta: '', presence: 'online' }))]} currentUsername={identity.username} onClose={() => setGraphEditorOpen(false)} onSave={(graph) => { setNewWorkGraph(graph); setGraphEditorOpen(false) }} />}
-    </>}
+    {messagesShown && graphEditorOpen && <WorkGraphEditor teamWorkflow workingCopies={Boolean(identity.hub_capabilities?.working_copy_files)} graph={newWorkGraph} people={[...roomAgents, ...detail.members.map((member): Subject => ({ id: `human:${member.user_id}`, kind: 'human', name: member.username, avatar: avatarText(member.username), accent: accentFor(member.user_id), preview: '', time: '', unread: 0, meta: '', presence: 'online' }))]} currentUsername={identity.username} onClose={() => setGraphEditorOpen(false)} onSave={(graph) => { setNewWorkGraph(graph); setGraphEditorOpen(false) }} />}
+    </>
   </div></SidePanelProvider>
 }
 

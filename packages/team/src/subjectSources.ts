@@ -1,6 +1,6 @@
 import { localText } from './language'
 import { directoryId, rememberOrganization } from './organizationContext'
-import { api, ApiError, type OrganizationInfo } from './api'
+import { api, ApiError, type DirectConversation, type OrganizationInfo } from './api'
 
 const labels = { get agents() { return localText("Agent", "智能体") }, get workspaces() { return localText("Workspace", "工作空间") }, get rooms() { return localText("Group chat", "群聊") }, get members() { return localText("Organization members", "组织成员") }, get notifications() { return localText("Notifications", "通知") }, get directUnreads() { return localText("Unread messages", "未读消息") }, get contacts() { return localText("Contacts", "联系人") }, get directConversations() { return localText("Direct chat", "私聊") } } as const
 type Source = keyof typeof labels
@@ -56,14 +56,32 @@ export async function loadSubjectSources(previous: SubjectSources, onProgress?: 
       }
     }
   }
+  // Each directory is read once per refresh. Unread badges come from the same
+  // conversation rows when the Hub reports them; older Hubs keep a separate read.
+  const directory = new Map<Exclude<Source, 'agents'>, Promise<{ items: unknown[]; unread_count: number }>>()
+  const load = (key: Exclude<Source, 'agents'>) => {
+    let pending = directory.get(key)
+    if (!pending) {
+      pending = (async () => {
+        const results = await Promise.all([inOrganization(key), ...(await organizationList).map(org => inOrganization(key, org))])
+        return { items: results.flatMap(result => result.items as unknown[]), unread_count: results.reduce((n, r) => n + ('unread_count' in r ? Number(r.unread_count) : 0), 0) }
+      })()
+      directory.set(key, pending)
+    }
+    return pending
+  }
   await Promise.all((Object.keys(labels) as Source[]).map(async key => {
     try {
       let value
       if (key === 'agents') value = await api.agents(true)
-      else {
-        const results = await Promise.all([inOrganization(key), ...(await organizationList).map(org => inOrganization(key, org))])
-        value = { items: results.flatMap(result => result.items as unknown[]), unread_count: results.reduce((n, r) => n + ('unread_count' in r ? Number(r.unread_count) : 0), 0) }
-      }
+      else if (key === 'directUnreads') {
+        value = await load('directConversations').then(directory => {
+          const rows = directory.items as (DirectConversation & { unread?: number })[]
+          return rows.every(item => typeof item.unread === 'number')
+            ? { items: rows.filter(item => item.unread! > 0).map(item => ({ sender_user_id: item.peer_user_id, count: item.unread! })), unread_count: 0 }
+            : load(key)
+        }).catch(() => load(key))
+      } else value = await load(key)
       if (!Array.isArray(value?.items)) throw new Error(localText("Incompatible server response", "服务器返回的数据格式不兼容"))
       Object.assign(data, { [key]: value })
     } catch (error) {

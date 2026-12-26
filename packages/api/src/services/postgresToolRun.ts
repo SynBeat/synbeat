@@ -95,6 +95,11 @@ export async function createPostgresToolRun(input:{authorization:PostgresToolAut
         console.info('[postgres-cloud-command]',{jobId:lease.jobId,attempt:lease.attempt,elapsedMs:Date.now()-started,
           timeoutMs:call.operation.timeoutMs,timedOut:!!result.timedOut,renewed:callRef!==activeRef,status:result.status,returnedBytes:Buffer.byteLength(result.output??'')})
       }
+      // A server that takes the connection and then never answers shows here with the step that
+      // waited. The server's address is left out on purpose; its id is enough to find it.
+      if(call.operation.operation==='mcp'&&(process.env.SYNBEAT_EXECUTION_DIAGNOSTICS==='1'||result.status!=='completed'||Date.now()-started>=10_000))
+        console.info('[postgres-cloud-mcp]',{jobId:lease.jobId,attempt:lease.attempt,elapsedMs:Date.now()-started,
+          action:call.operation.action,...(call.operation.serverId===undefined?{}:{server:call.operation.serverId}),status:result.status,returnedBytes:Buffer.byteLength(result.output??'')})
       await input.authorization.checkActive(activeCapability)
       stage='finish'
       const persisted=await store.finish(receipt,result)

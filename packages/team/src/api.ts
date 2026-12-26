@@ -27,11 +27,14 @@ function withAgentAvatar(agent: Agent): Agent {
 }
 import type { AgentDeviceWorkspaceGrant, ExecutionDeviceList, PrivateExecutionMode, PrivateExecutionView, PrivateLoopPermissionMode, PrivateTask } from '@synbeat/types'
 import { connectHub, connectDurableHub, type HubEventPage } from './hubConnection'
-import { collectConversationMessages, type ConversationMessagePage } from './conversationLoading'
+import { collectConversationMessages, type ConversationHistory, type ConversationMessagePage } from './conversationLoading'
+export type { ConversationHistory } from './conversationLoading'
 import { isNativeMobile, mobileHubOrigin } from './mobileNative'
 import { consumeAgentStream, type RunSnapshot } from './agentStream'
 import { createSerialPoll } from './serialPoll'
 import { createRequestSignal } from './requestSignal'
+import { nativeViewReader } from './nativeViewReader'
+import { measureSince } from './timings'
 const TOKEN_KEY = 'hub_access_token'
 const USER_KEY = 'hub_username'
 import type { TeamDesktopBridge, WorkAssistantDelegation } from '@synbeat/types'
@@ -294,7 +297,7 @@ export interface Identity {
   user_id: string
   username: string
   email: string
-  hub_capabilities?: { postgres_identity_preview?:boolean; legacy_context_history?:boolean; agent_home?:boolean; agent_routines?:boolean; runtime_administration?:boolean; unsafe_bypass_allowed: boolean; durable_events?: boolean; working_copy_files?: boolean; cloud_permission_modes?: boolean; shared_private_conversations?: boolean; private_execution_control?: boolean; remote_tool_execution?: boolean; hub_private_conversations?: boolean; hub_device_conversations?: boolean; hub_execution_harnesses?:string[]; hub_dsh_conversations?:boolean; hub_opencode_conversations?:boolean }
+  hub_capabilities?: { postgres_identity_preview?:boolean; legacy_context_history?:boolean; agent_home?:boolean; agent_routines?:boolean; runtime_administration?:boolean; unsafe_bypass_allowed: boolean; durable_events?: boolean; working_copy_files?: boolean; cloud_permission_modes?: boolean; shared_private_conversations?: boolean; private_execution_control?: boolean; remote_tool_execution?: boolean; hub_private_conversations?: boolean; hub_device_conversations?: boolean; hub_execution_harnesses?:string[]; hub_dsh_conversations?:boolean; hub_opencode_conversations?:boolean; newest_private_history?:boolean; room_activity?:boolean }
   role: string
   organization_id: string
   membership_role: string
@@ -607,7 +610,12 @@ export function downloadDirectAttachment(path:string,options?:FileDownloadOption
   return downloadFile(`/api/hub/direct/attachments/${encodeURIComponent(parts[0])}/${parts[1]}`,options)
 }
 
-export function downloadWorkspaceFile(workspaceId: string, path: string, sessionId?: string | null, options?: FileDownloadOptions): Promise<Blob> {
+export function downloadWorkspaceFile(workspaceId: string, path: string, sessionId?: string | null, options?: FileDownloadOptions, project?: import('@synbeat/types').NativeRuntimeSelection): Promise<Blob> {
+  if (project) return nativeProjectFile(project,'download',path,options?.signal).then(({base64}) => {
+    const raw = atob(base64), bytes = new Uint8Array(raw.length)
+    for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i)
+    return new Blob([bytes], { type: 'application/octet-stream' })
+  })
   const query = new URLSearchParams({ path })
   if (sessionId) query.set('session_id', sessionId)
   return downloadFile(`/api/workspace/workspaces/${encodeURIComponent(workspaceId)}/files/download?${query.toString()}`, options)
@@ -1181,10 +1189,104 @@ async function prepareRoomExecution(roomId: string, ids: Array<string | undefine
 }
 
 
+/** SQL history is paged oldest first. A chat longer than one page shows its
+ * newest whole turns at once; the first page still supplies the title text. */
+async function newestHistory<M extends { role: string; content: string }>(first: ConversationMessagePage<M>, newest: () => Promise<ConversationMessagePage<M>>): Promise<ConversationHistory<M>> {
+  const lead = first.items.find(row => row.role === 'user' && row.content)?.content
+  if (!first.next_cursor) return { items: first.items, revision: first.revision, older: null, lead }
+  const latest = await newest()
+  return { items: latest.items, revision: latest.revision, older: latest.next_cursor ?? null, lead }
+}
+const newestPage = <M>(path: string, after: string | undefined, signal?: AbortSignal) =>
+  request<ConversationMessagePage<M>>(path, { signal, timeoutMs: 15000, params: { latest: '1', after, limit: '200' } })
+
 let provisionedForToken: string | null = null
 let provisionInFlight: Promise<unknown> | null = null
 
+type NativeChatTarget=Pick<Agent,'id'|'nativeRuntimeConnectionId'|'nativeRuntimeRevision'>
+export function remoteChat<T>(agent:NativeChatTarget,session:string,action:import('@synbeat/types').NativeRemoteAction,signal?:AbortSignal){
+  if(!agent.nativeRuntimeConnectionId||!agent.nativeRuntimeRevision||!session)
+    return Promise.reject<T>(new ApiError(409,localText('Refresh the agent connection.','请刷新智能体连接。')))
+  if(action.kind==='view'||action.kind==='toolDetail')return readRemoteView<T>(agent,session,action,signal)
+  const start=performance.now()
+  return request<T>('/api/agents/'+encodeURIComponent(agent.id)+'/sessions/'+encodeURIComponent(session)+'/native-tasks/remote',{
+    method:'POST',body:{connectionId:agent.nativeRuntimeConnectionId,bindingRevision:agent.nativeRuntimeRevision,action},
+    signal,timeoutMs:['warm','submit','projects','codexFork','history'].includes(action.kind)?75000:20000})
+    .finally(()=>recordNativeTime(action.kind,start))
+}
+// Retain just the latest duration per operation. Do not attach chat or device data.
+function recordNativeTime(operation:string,start:number){measureSince('native.'+operation,start)}
+type ProjectFileResults = {
+  directory: { entries: WorkspaceFile[]; notice?: string }
+  read: { content: string; size: number }
+  download: { base64: string; filename: string }
+}
+export function nativeProjectFile<K extends import('@synbeat/types').FileBrowseOperation>(
+  selection:import('@synbeat/types').NativeRuntimeSelection,operation:K,path:string,signal?:AbortSignal
+) {
+  const {agentId,sessionId,connectionId,bindingRevision,workspaceGrantId}=selection
+  if (!window.synbeatDesktop) return remoteChat<ProjectFileResults[K]>(
+    {id:agentId,nativeRuntimeConnectionId:connectionId,nativeRuntimeRevision:bindingRevision},sessionId,
+    {kind:'projectFiles',workspaceGrantId,operation,path},signal)
+  return request<ProjectFileResults[K]>('/api/desktop/private/agents/'+encodeURIComponent(agentId)+'/sessions/'+encodeURIComponent(sessionId)+'/native-files',{
+    method:'POST',body:{connectionId,bindingRevision,workspaceGrantId,operation,path},signal
+  })
+}
+
+type ViewAction=Extract<import('@synbeat/types').NativeRemoteAction,{kind:'view'|'toolDetail'}>
+async function readRemoteView<T>(agent:NativeChatTarget,session:string,action:ViewAction,parent?:AbortSignal,
+  receive?:(value:import('@synbeat/types').NativeTaskDelta)=>void):Promise<T>{
+  const path='/api/agents/'+encodeURIComponent(agent.id)+'/sessions/'+encodeURIComponent(session)+'/native-tasks/remote'
+  const token=getToken(),start=performance.now()
+  const deadline=createRequestSignal(48_000,parent)
+  const signal=deadline.signal!
+  try{
+    const data={connectionId:agent.nativeRuntimeConnectionId,bindingRevision:agent.nativeRuntimeRevision,action}
+    const url=scopeResourceUrl(new URL(baseUrl()+path+'?stream=3',window.location.origin),data)
+    // A pre-v3 Hub expects JSON for plain views and SSE only for follows.
+    const response=await fetch(url,{method:'POST',cache:'no-store',signal,
+      headers:{Accept:receive?'text/event-stream':'application/json, text/event-stream','Content-Type':'application/json',...(token?{Authorization:'Bearer '+token}:{})},
+      body:JSON.stringify(data)})
+    if(!response.ok)throw await rawFailure(response)
+    if(!response.headers.get('content-type')?.includes('text/event-stream'))return await response.json() as T
+    const read=nativeViewReader()
+    let last:T|undefined,first=true
+    await consumeAgentStream(response,(event,value)=>{
+      if(first){first=false;recordNativeTime('firstFrame',start)}
+      if(value.status!==200)throw new ApiError(Number(value.status),(value.body as {detail?:string})?.detail||'')
+      const body=read(value.body,event==='native.end')
+      if(body===undefined)return
+      if(event==='native.end')last=body as T
+      else if(event==='native.progress'){
+        const {delta}=body as {delta?:import('@synbeat/types').NativeTaskDelta}
+        if(!receive||!delta)throw Error('Unexpected native progress')
+        receive(delta)
+      }
+    },signal)
+    if(last===undefined)throw Error('Incomplete native reply')
+    return last
+  }catch(error){
+    if(parent?.aborted||error instanceof ApiError)throw error
+    throw new ApiError(0,localText('Could not complete the transfer.','会话传输未完成。'))
+  }finally{deadline.dispose();recordNativeTime(action.kind,start)}
+}
+export function followNativeChat(agent:NativeChatTarget,session:string,follow:string,cursor:number,signal:AbortSignal,
+  receive:(value:import('@synbeat/types').NativeTaskDelta)=>void){
+  type Page=Awaited<ReturnType<typeof api.nativeActivityPage>> & {more?:boolean;tag?:string}
+  return readRemoteView<Page>(agent,session,{kind:'view',follow,cursor},signal,receive)
+}
+function codexChatAction<T>(selection:import('@synbeat/types').NativeRuntimeSelection,sourceSessionId?:string,signal?:AbortSignal){
+  const {agentId,sessionId,connectionId,bindingRevision,workspaceGrantId}=selection
+  if(!window.synbeatDesktop)return remoteChat<T>({id:agentId,nativeRuntimeConnectionId:connectionId,nativeRuntimeRevision:bindingRevision},
+    sessionId,sourceSessionId?{kind:'codexFork',workspaceGrantId,sourceSessionId}:{kind:'codexWriter',workspaceGrantId},signal)
+  return request<T>('/api/desktop/private/agents/'+encodeURIComponent(agentId)+'/sessions/'+encodeURIComponent(sessionId)+'/native-history',{
+    method:'POST',signal,timeoutMs:sourceSessionId?75000:15000,body:{connection_id:connectionId,revision:bindingRevision,
+      workspace_grant_id:workspaceGrantId,action:sourceSessionId?'branch':'writer',id:sourceSessionId}})
+}
 export const api = {
+  remoteFolders:(agent:NativeChatTarget,session:string,signal?:AbortSignal)=>
+    remoteChat<import('@synbeat/types').NativeRemoteFolders>(agent,session,{kind:'folders'},signal),
+  setNativeRemoteAccess:(connection_id:string,enabled:boolean)=>request<{enabled:boolean}>('/api/desktop/private/native-runtimes/remote',{method:'POST',body:{connection_id,enabled}}),
   legacyStates:(offset=0,signal?:AbortSignal,organization?:string)=>request<{items:{source_table:string;source_id:string;title:string|null;status:string|null}[];hasMore:boolean}>('/api/hub/legacy-conversations/states',{params:{organization_context:organization,offset:String(offset)},signal}),
   legacyState:(table:string,id:string,signal?:AbortSignal,organization?:string)=>request<{record:{source_table:string;source_id:string;source:Record<string,string|number|null>};readOnly:true}>('/api/hub/legacy-conversations/states/'+encodeURIComponent(table)+'/'+encodeURIComponent(id),{signal,params:{organization_context:organization}}),
   legacyArtifacts:(offset=0,signal?:AbortSignal,organization?:string)=>request<{items:{id:string;name:string;kind:string;size:number;parent_table:string|null;parent_id:string|null}[];hasMore:boolean}>('/api/hub/legacy-conversations/artifacts',{params:{organization_context:organization,offset:String(offset)},signal}),
@@ -1239,28 +1341,49 @@ export const api = {
       provisionInFlight = request('/api/hub/catalog/official/default', { method: 'POST', timeoutMs: 5000 })
     }
     const pending = provisionInFlight
-    await pending.catch(error => {
-      // Retry transient provisioning failures on the next refresh.
-      if (provisionInFlight === pending) provisionInFlight = null
-      if (error instanceof ApiError && error.status === 401) throw error
-    })
-    const result = await request<{ items: Agent[] }>(privateAgentsPath(), { timeoutMs: 15000, params: summary ? { view: 'summary' } : undefined })
-    return { items: result.items.map(withAgentAvatar) }
+    const list = () => request<{ items: Agent[] }>(privateAgentsPath(), { timeoutMs: 15000, params: summary ? { view: 'summary' } : undefined })
+    // Provisioning runs beside the list instead of ahead of it. The list is
+    // read once more when the assistant may have been created: the Hub made it,
+    // did not say, or never answered. A refusal that arrived created nothing.
+    const [again, result] = await Promise.all([
+      pending.then((value: unknown) => !(typeof value === 'object' && value !== null && 'created' in value && value.created === false), error => {
+        // Retry transient provisioning failures on the next refresh.
+        if (provisionInFlight === pending) provisionInFlight = null
+        if (error instanceof ApiError && error.status === 401) throw error
+        return !(error instanceof ApiError && error.status > 0)
+      }),
+      list(),
+    ])
+    return { items: (again ? await list() : result).items.map(withAgentAvatar) }
   },
   agent: (id: string, signal?: AbortSignal) => request<Agent>(privateAgentPath(id), { signal }).then(withAgentAvatar),
-  localNativePermission:(agent:string,session:string,signal?:AbortSignal)=>request<{mode:'request'|'full'}>(`/api/desktop/private/agents/${encodeURIComponent(agent)}/sessions/${encodeURIComponent(session)}/native-permission`,{signal}),
-  setLocalNativePermission:(agent:string,session:string,mode:'request'|'full')=>request<{mode:'request'|'full'}>(`/api/desktop/private/agents/${encodeURIComponent(agent)}/sessions/${encodeURIComponent(session)}/native-permission`,{method:'PUT',body:{mode}}),
-  warmNativeRuntime: (agent:string,session:string,connection_id:string,revision:number,workspace_grant_id:string,signal:AbortSignal,publish=false) => request(`/api/desktop/private/agents/${encodeURIComponent(agent)}/sessions/${encodeURIComponent(session)}/native-tasks?warm=1`,{method:'POST',body:{connection_id,revision,workspace_grant_id,publish},signal,timeoutMs:50000}),
+  setNativePermission:(agent:Agent,session:string,mode:'request'|'full'|'auto',grant?:string)=>{
+    if(window.synbeatDesktop)return request<{mode:'request'|'full'|'auto'}>(`/api/desktop/private/agents/${encodeURIComponent(agent.id)}/sessions/${encodeURIComponent(session)}/native-permission`,{method:'PUT',
+      body:mode==='auto'?{mode,connection_id:agent.nativeRuntimeConnectionId,revision:agent.nativeRuntimeRevision,workspace_grant_id:grant}:{mode}})
+    if(mode==='auto')throw new Error(localText('Confirm on the connected computer.','请在已连接的电脑上确认。'))
+    return remoteChat<{mode:'request'|'full'}>(agent,session,{kind:'permission',mode})
+  },
+
+  warmNativeRuntime: (agent:string,session:string,connection_id:string,revision:number,workspace_grant_id:string,signal:AbortSignal,publish=false) => !window.synbeatDesktop
+    ? remoteChat({id:agent,nativeRuntimeConnectionId:connection_id,nativeRuntimeRevision:revision},session,{kind:'warm',workspaceGrantId:workspace_grant_id},signal)
+    : request(`/api/desktop/private/agents/${encodeURIComponent(agent)}/sessions/${encodeURIComponent(session)}/native-tasks?warm=1`,{method:'POST',body:{connection_id,revision,workspace_grant_id,publish},signal,timeoutMs:50000}),
   nativeWorking:(signal:AbortSignal)=>request<{agents:string[]}>('/api/desktop/private/native-working',{signal}),
-  nativeProjectAccess:(connection_id:string,kind:'codex'|'claude-code',enabled:boolean)=>request<{enabled:boolean;cancelled?:boolean}>('/api/desktop/private/native-runtimes/projects',{method:'POST',body:{connection_id,kind,enabled},timeoutMs:95000}),
+  forgetNativeProjects:(connection_id:string)=>request('/api/desktop/private/native-runtimes/projects',{method:'POST',body:{connection_id,enabled:false}}),
   nativeProjects:<T extends 'list'|'select'|'restore'>(agent:string,connection_id:string,revision:number,action:T,project_id?:string,signal?:AbortSignal)=>
     request<T extends 'list'?import('@synbeat/types').NativeProjectList:import('@synbeat/types').AgentDeviceWorkspaceGrant&{location:string}>(
       '/api/desktop/private/agents/'+encodeURIComponent(agent)+'/native-projects',{method:'POST',body:{connection_id,revision,action,project_id},signal,timeoutMs:95000}),
-  nativeHistory:(selection:import('@synbeat/types').NativeRuntimeSelection,action:'list'|'preview'|'resume'|'fork'|'current'|'show'|'link'|'handoff',id?:string,signal?:AbortSignal)=>
-    request<import('@synbeat/types').NativeHistoryResponse>('/api/desktop/private/agents/'+encodeURIComponent(selection.agentId)+'/sessions/'+encodeURIComponent(selection.sessionId)+'/native-history',
+  nativeHistory:(selection:import('@synbeat/types').NativeRuntimeSelection,action:'list'|'preview'|'resume'|'fork'|'current'|'show'|'link'|'handoff'|'reconnect',id?:string,signal?:AbortSignal)=>
+    !window.synbeatDesktop&&['list','current','preview','resume','fork'].includes(action)
+    ? remoteChat<import('@synbeat/types').NativeHistoryResponse>({id:selection.agentId,nativeRuntimeConnectionId:selection.connectionId,nativeRuntimeRevision:selection.bindingRevision},selection.sessionId,
+        {kind:'history',workspaceGrantId:selection.workspaceGrantId,operation:action as 'list'|'current'|'preview'|'resume'|'fork',ref:id},signal)
+    : request<import('@synbeat/types').NativeHistoryResponse>('/api/desktop/private/agents/'+encodeURIComponent(selection.agentId)+'/sessions/'+encodeURIComponent(selection.sessionId)+'/native-history',
       {method:'POST',body:{connection_id:selection.connectionId,revision:selection.bindingRevision,workspace_grant_id:selection.workspaceGrantId,action,id},signal,timeoutMs:95000}),
-  nativeFolderHistory:(agent:string,signal?:AbortSignal)=>request<{items:Array<{historyMode?:'resume'|'fork';sessionId:string;workspaceRef:string;connectionId:string;nodeId:string}>}>('/api/desktop/private/agents/'+encodeURIComponent(agent)+'/native-folder-history',{signal}),
-  nativeActivityPage: (agent:string,session:string,signal:AbortSignal,params:{follow?:string;cursor?:string;before?:string})=>request<{items:import('@synbeat/types').NativeRuntimeTaskView[];delta?:undefined}|{delta:import('@synbeat/types').NativeTaskDelta}>(`/api/desktop/private/agents/${encodeURIComponent(agent)}/sessions/${encodeURIComponent(session)}/native-tasks`,{signal,params}),
+  codexWriter:(selection:import('@synbeat/types').NativeRuntimeSelection,signal:AbortSignal)=>
+    codexChatAction<import('@synbeat/types').NativeWriterStatus>(selection,undefined,signal),
+  codexFork:(selection:import('@synbeat/types').NativeRuntimeSelection,sourceSessionId:string)=>
+    codexChatAction<{linked:boolean}>(selection,sourceSessionId),
+  nativeFolderHistory:(agent:string,signal?:AbortSignal,session?:string)=>request<{items:import('@synbeat/types').NativeChatScope[];currentFileProject?:import('@synbeat/types').NativeRemoteFolders['currentFileProject']}>('/api/desktop/private/agents/'+encodeURIComponent(agent)+'/native-folder-history',{signal,params:{session_id:session}}),
+  nativeActivityPage: (agent:string,session:string,signal:AbortSignal,params:{follow?:string;cursor?:string;before?:string})=>request<{items:import('@synbeat/types').NativeRuntimeTaskView[];permissionMode?:'request'|'full'|'auto';delta?:undefined}|{delta:import('@synbeat/types').NativeTaskDelta}>(`/api/desktop/private/agents/${encodeURIComponent(agent)}/sessions/${encodeURIComponent(session)}/native-tasks`,{signal,params}),
   localNativeTasks: (agent: string, session: string, signal?: AbortSignal) => request<{ items: import('@synbeat/types').NativeRuntimeTaskView[] }>(`/api/desktop/private/agents/${encodeURIComponent(agent)}/sessions/${encodeURIComponent(session)}/native-tasks`, { signal }),
   submitLocalNativeTask: (agent: string, session: string, message: string, requestId: string, workspaceGrantId: string, connectionId: string, revision?:number|null) => request<import('@synbeat/types').NativeRuntimeTask>(`/api/desktop/private/agents/${encodeURIComponent(agent)}/sessions/${encodeURIComponent(session)}/native-tasks`, { method: 'POST', body: { message, request_id: requestId, workspace_grant_id: workspaceGrantId, expected_connection_id:connectionId,expected_revision:revision??undefined }, timeoutMs: 60000 }),
   cancelLocalNativeTask: (agent: string, session: string, task: string) => request(`/api/desktop/private/agents/${encodeURIComponent(agent)}/sessions/${encodeURIComponent(session)}/native-tasks/${encodeURIComponent(task)}/cancel`, { method: 'POST', body: {} }),
@@ -1270,7 +1393,7 @@ export const api = {
   startNativeCodexSetup: (kind: 'login' | 'windows_sandbox') => request<{ action: import('@synbeat/types').NativeRuntimeSetupAction }>('/api/desktop/private/native-runtimes/codex/' + (kind === 'login' ? 'login' : 'windows-sandbox'), { method: 'POST', body: {}, timeoutMs: 25000 }),
   cancelNativeCodexLogin: (id: string) => request<{ action: import('@synbeat/types').NativeRuntimeSetupAction }>('/api/desktop/private/native-runtimes/codex/cancel-setup', { method: 'POST', body: { action_id: id }, timeoutMs: 15000 }),
   openNativeCodexLogin: (id: string) => request('/api/desktop/private/native-runtimes/codex/open-login', { method: 'POST', body: { action_id: id } }),
-  nativeAccess:(signal:AbortSignal)=>request<{nodeId?:string;approvals:{id:string;kind:'codex'|'claude-code';projects?:boolean}[];starting:boolean}>('/api/desktop/private/native-runtimes/access',{signal}),
+  nativeAccess:(signal:AbortSignal)=>request<{nodeId?:string;approvals:{id:string;kind:'codex'|'claude-code';remote?:boolean}[];starting:boolean}>('/api/desktop/private/native-runtimes/access',{signal}),
   nativeReadiness: (signal:AbortSignal) => request<{ready:boolean}>('/api/desktop/private/native-runtimes/readiness',{signal}),
   registerNativeCodex: () => request<{ probe: import('@synbeat/types').NativeRuntimeProbe; connection: import('@synbeat/types').NativeRuntimeConnection }>('/api/desktop/private/native-runtimes/codex/register', { method: 'POST', body: {policy:'codex-native-v1'}, timeoutMs: 90000 }),
   nativeRuntimeConnections: (signal?: AbortSignal, after?: string) => request<{ items: import('@synbeat/types').NativeRuntimeConnection[]; next_cursor?: string | null }>('/api/hub/runtime/native-connections', { signal, params: { after } }),
@@ -1457,7 +1580,10 @@ export const api = {
     return { items: result.items.filter(room => room.status !== 'archived').map(room => ({ ...room, avatar_members: room.avatar_members?.map(member => ({ ...member, avatar_data_url: resolveAvatarAsset(member.avatar_asset, member.avatar_data_url) })) })) }
   },
   room: (roomId: string, signal?: AbortSignal) => request<Room>(`/api/hub/rooms/${encodeURIComponent(roomId)}`,{signal,timeoutMs:15000}),
-  hubPrivateActivity: () => request<{unreads?:Array<{agent_id:string;session_id?:string;unread_count:number}>;items: Array<{id:string;agent_id:string;session_id:string;approvals:Array<{id:string;summary:string}>}>}>('/api/agents/activity/private',{params:{group_by:'session'}}),
+  // What runs in the account's private conversations and what is unread in them. `shown` names the
+  // conversation on screen: the Hub answers one unread count per Agent and that conversation's own
+  // count apart. `bySession` asks an older Hub, which has no such count, for every session instead.
+  hubPrivateActivity: (shown?:{agentId:string;sessionId:string}, bySession=false) => request<{unreads?:Array<{agent_id:string;session_id?:string;unread_count:number}>;visible?:{agent_id:string;session_id:string;unread_count:number}|null;items: Array<{id:string;agent_id:string;session_id:string;approvals:Array<{id:string;summary:string}>}>}>('/api/agents/activity/private',{params:{...(bySession?{group_by:'session'}:{}),...(shown?{agent:shown.agentId,session:shown.sessionId}:{})}}),
   privateActivity: () => request<{items: Array<{agent_id:string;session_id:string;run_id:string;approvals:ToolApproval[]}>;unreads:Array<{agent_id:string;session_id?:string;unread_count:number}>}>('/api/desktop/private/activity',{params:{group_by:'session'}}),
   markHubPrivateRead: (agentId:string,sessionId:string,throughId:number) => request(`/api/agents/${encodeURIComponent(agentId)}/sessions/${encodeURIComponent(sessionId)}/read`,{method:'POST',body:{through_id:throughId}}),
   markPrivateRead: (agentId:string,sessionId:string,throughId:number) => request(`/api/desktop/private/agents/${encodeURIComponent(agentId)}/sessions/${encodeURIComponent(sessionId)}/read`,{method:'POST',body:{through_id:throughId}}),
@@ -1493,12 +1619,12 @@ export const api = {
   directMessages: (userId: string, signal?: AbortSignal, before?:number) => request<{ workspace_id: string; items: TaskMessage[];has_more?:boolean }>(`/api/hub/direct/${encodeURIComponent(userId)}/messages`, { signal,params:{before:before===undefined?undefined:String(before)}, timeoutMs: 15000 }).then(result => ({workspace_id: 'direct:' + userId,has_more:result.has_more??false, items: result.items.map(message => directMessageForPeer(message, userId))})),
   markDirectMessageRead: (userId:string,messageId:string) => request(`/api/hub/direct/${encodeURIComponent(userId)}/read`,{method:'POST',body:{message_id:messageId}}),
   postDirectMessage: (userId: string, message: string, files: File[] = [], requestId?:string) => {
-    if (!files.length) return request<TaskMessage & { workspace_id?: string }>(`/api/hub/direct/${encodeURIComponent(userId)}/messages`, { method: 'POST', body: { message, ...(requestId?{request_id:requestId}:{}) } })
+    if (!files.length) return request<TaskMessage & { workspace_id?: string }>(`/api/hub/direct/${encodeURIComponent(userId)}/messages`, { method: 'POST', timeoutMs: 15000, body: { message, ...(requestId?{request_id:requestId}:{}) } })
     const form = new FormData()
     form.append('message', message)
     if(requestId)form.append('request_id',requestId)
     for (const file of files) form.append('files', file, file.name)
-    return request<TaskMessage & { workspace_id?: string }>(`/api/hub/direct/${encodeURIComponent(userId)}/messages`, { method: 'POST', body: form })
+    return request<TaskMessage & { workspace_id?: string }>(`/api/hub/direct/${encodeURIComponent(userId)}/messages`, { method: 'POST', timeoutMs: 120000, body: form })
   },
   createRoom: async (body: { name: string; description?: string; workspace_id?: string; user_ids?: string[]; agent_ids?: string[]; conversation_kind?: 'collaboration' | 'agent_team'; steward_agent_id?: string; authorize_agent_execution?:RoomJoinConsent }, roomOrganization?: string) => {
     const people = (body.user_ids || []).map(directoryEntry)
@@ -1550,7 +1676,7 @@ export const api = {
   decideRoomApproval: (roomId: string, approvalId: string, decision: 'approved' | 'rejected',localDevice=false) => request<{ approval_id: string; decision: 'approved' | 'rejected' }>(`${localDevice?'/api/desktop/group':'/api/hub'}/rooms/${encodeURIComponent(roomId)}/approvals/${encodeURIComponent(approvalId)}`, { method: 'POST', body: { decision } }),
   updateRoomPermissionMode: (roomId: string, permissionMode: PermissionMode) => request<Room>(`/api/hub/rooms/${encodeURIComponent(roomId)}/permission-mode`, { method: 'PATCH', body: { permission_mode: permissionMode } }),
   postRoomMessage: (roomId: string, message: string, files: File[] = [], replyToMessageId?: string | null, workDelegationId?: string | null, requestId:string=crypto.randomUUID(), mentions?:import("@synbeat/types").RoomMentionPick[]) => {
-    if (!files.length) return request<TaskMessage>(`/api/hub/rooms/${encodeURIComponent(roomId)}/messages`, { method: 'POST', body: { request_id:requestId,message, ...(mentions?.length?{mentions}:{}), thread_key: 'general', ...(workDelegationId ? { work_delegation_id: workDelegationId } : {}), ...(replyToMessageId ? { reply_to_message_id: replyToMessageId } : {}) } })
+    if (!files.length) return request<TaskMessage>(`/api/hub/rooms/${encodeURIComponent(roomId)}/messages`, { method: 'POST', timeoutMs: 15000, body: { request_id:requestId,message, ...(mentions?.length?{mentions}:{}), thread_key: 'general', ...(workDelegationId ? { work_delegation_id: workDelegationId } : {}), ...(replyToMessageId ? { reply_to_message_id: replyToMessageId } : {}) } })
     const form = new FormData()
     if(mentions?.length) form.append('mentions',JSON.stringify(mentions))
     form.append('message', message); form.append('thread_key', 'general')
@@ -1558,7 +1684,7 @@ export const api = {
     if (workDelegationId) form.append('work_delegation_id', workDelegationId)
     if (replyToMessageId) form.append('reply_to_message_id', replyToMessageId)
     for (const file of files) form.append('files', file, file.name)
-    return request<TaskMessage>(`/api/hub/rooms/${encodeURIComponent(roomId)}/messages`, { method: 'POST', body: form })
+    return request<TaskMessage>(`/api/hub/rooms/${encodeURIComponent(roomId)}/messages`, { method: 'POST', timeoutMs: 120000, body: form })
   },
   pinRoomMessage: (roomId: string, messageId: string) => request<TaskMessage>(`/api/hub/rooms/${encodeURIComponent(roomId)}/messages/${encodeURIComponent(messageId)}/pin`, { method: 'POST' }),
   unpinRoomMessage: (roomId: string, messageId: string) => request<TaskMessage>(`/api/hub/rooms/${encodeURIComponent(roomId)}/messages/${encodeURIComponent(messageId)}/unpin`, { method: 'POST' }),
@@ -1578,7 +1704,11 @@ export const api = {
   roomAgentMemory: (roomId:string,agentId:string)=>request<{content:string;member_version?:number;grant_id?:string;memory_entries?:string[];portable_skill_ids?:string[];portable_skill_grants?:RoomSkillGrant[];skills?:{item_id:string;name:string;version:string}[]}>(`/api/hub/rooms/${encodeURIComponent(roomId)}/members/agent/${encodeURIComponent(agentId)}/memory`),
   roomCloudSettings:(room:string,agent:string,signal?:AbortSignal)=>request<RoomCloudSettings>(`/api/hub/rooms/${encodeURIComponent(room)}/execution/agents/${encodeURIComponent(agent)}`,{signal}),
   saveRoomCloudSettings:(room:string,agent:string,body:Pick<RoomCloudSettings,'version'|'member_grant_id'|'enabled'|'read_only'|'permission_mode'|'network_enabled'>)=>request<RoomCloudSettings>(`/api/hub/rooms/${encodeURIComponent(room)}/execution/agents/${encodeURIComponent(agent)}`,{method:'PUT',body}),
-  roomCloudTasks:(room:string,signal?:AbortSignal)=>request<{items:RoomCloudTask[];available:boolean}>(`/api/hub/rooms/${encodeURIComponent(room)}/execution/tasks`,{signal}),
+  // A Hub that knows `revision` answers an unchanged list with `unchanged` and no items.
+  roomCloudTasks:(room:string,signal?:AbortSignal,revision?:string)=>request<{items:RoomCloudTask[];available:boolean;revision?:string;unchanged?:boolean}>(`/api/hub/rooms/${encodeURIComponent(room)}/execution/tasks`,{signal,params:{revision}}),
+  // Every task still running in any room of the member, from a Hub that serves it (room_activity),
+  // in place of one request per room. Only running tasks come back, so it is usually empty.
+  roomActivity:(revision?:string,signal?:AbortSignal)=>request<{items:RoomCloudTask[];available:boolean;revision?:string;unchanged?:boolean}>(`/api/hub/room-activity`,{signal,params:{revision}}),
   submitRoomCloudTask:(room:string,body:{request_id:string;agent_id:string;message:string;expected_consent_id:string})=>request<RoomCloudTask>(`/api/hub/rooms/${encodeURIComponent(room)}/execution/tasks`,{method:'POST',body}),
   retryRoomCloudTask:(room:string,task:string,body:{request_id:string;expected_consent_id:string})=>request<RoomCloudTask>(`/api/hub/rooms/${encodeURIComponent(room)}/execution/tasks/${encodeURIComponent(task)}/retry`,{method:'POST',body}),
   controlRoomCloudTask:(room:string,task:string,body:RoomCloudControl)=>request<RoomCloudTask>(`/api/hub/rooms/${encodeURIComponent(room)}/execution/tasks/${encodeURIComponent(task)}/control`,{method:'POST',body}),
@@ -1610,16 +1740,35 @@ export const api = {
   removeWorkspaceFile: (workspaceId: string, path: string, sessionId?: string | null) => request<{ workspace_id: string; deleted: string }>(`/api/workspace/workspaces/${encodeURIComponent(workspaceId)}/files`, { method: 'DELETE', params: { path, ...(sessionId ? { session_id: sessionId } : {}) } }),
   sessions: (agentId: string, signal?: AbortSignal) => request<{ items: AgentSession[] }>(`${privateAgentPath(agentId)}/sessions`, { signal }),
   createHubConversation:(agentId:string,requestId:string)=>request<AgentSession&{system_session_id:string}>(`${privateAgentPath(agentId)}/conversations`,{method:'POST',body:{request_id:requestId}}),
-  conversation: async (agentId: string, sessionId?: string, signal?: AbortSignal) => {
-    const value = await request<{ items: AgentSession[]; current: AgentSession | null; messages: ConversationMessagePage<AgentMessage> }>(`${privateAgentPath(agentId)}/conversation`, { signal, params: { session_id: sessionId } })
-    if (value.current) value.messages = await collectConversationMessages(value.messages, after => request<ConversationMessagePage<AgentMessage>>(`${privateAgentPath(agentId)}/sessions/${encodeURIComponent(value.current!.id)}/messages`, {signal, params:{after,limit:'200'}}))
-    return value
+  // `newest` asks a Hub that advertises newest_private_history for the newest
+  // turns of a long chat; every other Hub still returns its whole history.
+  conversation: async (agentId: string, sessionId?: string, signal?: AbortSignal, newest = false) => {
+    const value = await request<{ items: AgentSession[]; current: AgentSession | null; messages: ConversationMessagePage<AgentMessage> }>(`${privateAgentPath(agentId)}/conversation`, { signal, timeoutMs: 15000, params: { session_id: sessionId } })
+    const path = `${privateAgentPath(agentId)}/sessions/${encodeURIComponent(value.current?.id ?? '')}/messages`
+    const messages: ConversationHistory<AgentMessage> = !value.current ? { items: value.messages.items, revision: value.messages.revision, older: null }
+      : newest ? await newestHistory(value.messages, () => newestPage<AgentMessage>(path, undefined, signal))
+      : await collectConversationMessages(value.messages, after => request<ConversationMessagePage<AgentMessage>>(path, { signal, timeoutMs: 15000, params: { after, limit: '200' } }))
+    return { ...value, messages }
   },
+  sessionHistory: async (agentId: string, sessionId: string, signal?: AbortSignal, newest = false): Promise<ConversationHistory<AgentMessage>> => {
+    const path = `${privateAgentPath(agentId)}/sessions/${encodeURIComponent(sessionId)}/messages`
+    // The oldest page is read once. It tells whether the history is longer than
+    // one page and carries the text an untitled session takes its title from.
+    const first = await request<ConversationMessagePage<AgentMessage>>(path, {signal, timeoutMs: 15000, params: {limit:'200'}})
+    return newest ? newestHistory(first, () => newestPage<AgentMessage>(path, undefined, signal))
+      : collectConversationMessages(first, after => request<ConversationMessagePage<AgentMessage>>(path, { signal, timeoutMs: 15000, params: { after, limit: '200' } }))
+  },
+  // The whole history, oldest page first, for a Hub without newest_private_history.
   sessionMessages: async (agentId: string, sessionId: string, signal?: AbortSignal, revision?: string) => {
     const path = `${privateAgentPath(agentId)}/sessions/${encodeURIComponent(sessionId)}/messages`
-    const first = await request<ConversationMessagePage<AgentMessage>>(path, {signal, params:{revision,limit:'200'}})
-    return collectConversationMessages(first, after => request<ConversationMessagePage<AgentMessage>>(path,{signal,params:{after,limit:'200'}}))
+    const first = await request<ConversationMessagePage<AgentMessage>>(path, {signal, timeoutMs: 15000, params:{revision,limit:'200'}})
+    return collectConversationMessages(first, after => request<ConversationMessagePage<AgentMessage>>(path,{signal,timeoutMs:15000,params:{after,limit:'200'}}))
   },
+  // The newest whole turns: one page when `after` is absent, the turns before it otherwise.
+  sessionNewest: (agentId: string, sessionId: string, signal?: AbortSignal, after?: string) => newestPage<AgentMessage>(`${privateAgentPath(agentId)}/sessions/${encodeURIComponent(sessionId)}/messages`, after, signal),
+  // SQL history is append-only and a completed turn raises the session revision
+  // in the same transaction: one row tells whether the history changed.
+  sessionRevision:(agentId:string, sessionId:string, signal?:AbortSignal, revision?:string) => request<{revision?:string}>(`${privateAgentPath(agentId)}/sessions/${encodeURIComponent(sessionId)}/messages`,{signal,timeoutMs:15000,params:{revision,limit:'1'}}).then(value=>value.revision),
   sessionRuns: (agentId: string, sessionId: string) => request<{ items: AgentRun[] }>(`${privateAgentPath(agentId)}/sessions/${encodeURIComponent(sessionId)}/runs`),
   approvals: (agentId: string, sessionId: string) => request<{ items: ToolApproval[] }>(`${privateAgentPath(agentId)}/sessions/${encodeURIComponent(sessionId)}/approvals`),
   decideApproval: (agentId: string, sessionId: string, approvalId: string, decision: 'approved' | 'rejected', actionDigest?: string) => request<void>(`${privateAgentPath(agentId)}/sessions/${encodeURIComponent(sessionId)}/approvals/${encodeURIComponent(approvalId)}`, { method: 'POST', body: { decision, action_digest: actionDigest } }),

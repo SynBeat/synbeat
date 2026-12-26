@@ -1,5 +1,7 @@
-import { createHash } from 'node:crypto'
-import { mkdtemp, open, rm } from 'node:fs/promises'
+import { createHash, randomUUID } from 'node:crypto'
+import { constants } from 'node:fs'
+import { copyFile, lstat, mkdir, mkdtemp, open, rename, rm } from 'node:fs/promises'
+import { setTimeout as delay } from 'node:timers/promises'
 import { join } from 'node:path'
 
 export const interval = 6 * 3600_000
@@ -24,7 +26,7 @@ export function newer(version: string, current: string) {
 }
 function secure(value: string) {
   const url = new URL(value)
-  if (url.protocol !== 'https:' || url.username || url.password || url.hash) throw Error('Invalid update URL')
+  if (url.protocol !== 'https:' || url.username || url.password || url.hash) throw new InvalidUpdate('Invalid update URL')
   return url
 }
 export function source(base: string, channel: Channel) {
@@ -53,55 +55,136 @@ export function selectUpdate(data: unknown, base: string, channel: Channel, curr
 }
 export type Update = NonNullable<ReturnType<typeof selectUpdate>>
 
-async function* bytes(url: string, limit: number, signal: AbortSignal) {
+class InvalidUpdate extends Error {}
+
+async function responseFor(request: typeof fetch, url: string, offset: number, signal: AbortSignal) {
   for (let i = 0; i <= 5; i++) {
-    const response = await fetch(secure(url), { signal, redirect: 'manual', credentials: 'omit', cache: 'no-store' })
-    if (response.status !== 200 || !response.body) {
-      await response.body?.cancel()
-      const location = response.headers.get('location')
-      if (!location || ![301,302,303,307,308].includes(response.status)) throw Error('Update request failed')
-      url = new URL(location, url).href
-      continue
-    }
-    let count = 0
-    const reader = response.body.getReader()
-    try {
-      while (true) {
-        const { done, value } = await reader.read()
-        if (done) return
-        count += value.length
-        if (count > limit) throw Error('Oversized response')
-        yield value
-      }
-    } finally { await reader.cancel().catch(() => {}) }
+    const response = await request(secure(url), { signal, redirect: 'manual', credentials: 'omit', cache: 'no-store',
+      ...(offset ? { headers: { Range: 'bytes=' + offset + '-' } } : {}) })
+    if (![301,302,303,307,308].includes(response.status)) return response
+    await response.body?.cancel()
+    const location = response.headers.get('location')
+    if (!location) throw new InvalidUpdate('Missing update location')
+    url = new URL(location, url).href
   }
-  throw Error('Too many redirects')
+  throw new InvalidUpdate('Too many redirects')
 }
-export async function readFeed(url: string) {
-  const chunks = []
-  for await (const chunk of bytes(url, 128 * 1024, AbortSignal.timeout(15000))) chunks.push(chunk)
+
+export async function readFeed(url: string, request: typeof fetch = fetch) {
+  const response = await responseFor(request, url, 0, AbortSignal.timeout(30000))
+  if (response.status !== 200 || !response.body) {
+    await response.body?.cancel()
+    throw Error('Update request failed')
+  }
+  const reader = response.body.getReader(), chunks = []
+  let size = 0
+  try {
+    while (true) {
+      const {done, value} = await reader.read()
+      if (done) break
+      if ((size += value.length) > 128 * 1024) throw Error('Oversized response')
+      chunks.push(value)
+    }
+  } finally { await reader.cancel().catch(() => {}) }
   return JSON.parse(Buffer.concat(chunks).toString('utf8')) as unknown
 }
-export async function download(update: Update, downloads: string, signal: AbortSignal, progress: (fraction: number) => void) {
+
+// Only signed asset digests identify cached partials. Never persist temporary
+// GitHub redirect URLs, and never expose a partial file as an installer.
+export async function download(update: Update, downloads: string, signal: AbortSignal, progress: (fraction: number) => void,
+    request: typeof fetch = fetch, cache?: string) {
+  signal.throwIfAborted()
+  if (!/^[a-f0-9]{64}$/.test(update.sha256) || !/^[A-Za-z0-9._-]+\.(?:exe|deb|zip)$/.test(update.name)) throw new InvalidUpdate('Invalid asset')
   const folder = await mkdtemp(join(downloads, 'SynBeat-'))
-  const file = join(folder, update.name)
+  const file = join(folder, update.name), part = file + '.part'
+  const saved = cache && join(cache, update.sha256 + '.part')
+  let size = 0, restored = false
   try {
-    const hash = createHash('sha256')
-    let size = 0
-    const handle = await open(file + '.part', 'wx', 0o600)
-    try {
-      for await (const chunk of bytes(update.url, update.size, signal)) {
-        await handle.writeFile(chunk)
-        hash.update(chunk)
-        size += chunk.length
-        progress(size / update.size)
+    if (saved) {
+      await mkdir(cache!, {recursive:true, mode:0o700})
+      const info = await lstat(saved).catch(error => { if (error.code !== 'ENOENT') throw error })
+      if (info) {
+        if (!info.isFile() || info.nlink !== 1 || info.size > update.size) throw new InvalidUpdate('Invalid cached update')
+        await copyFile(saved, part, constants.COPYFILE_EXCL)
+        restored = true
+        size = info.size
       }
+    }
+    const handle = await open(part, restored ? 'r+' : 'wx+', 0o600)
+    try {
+      if (size) progress(size / update.size)
+      for (let attempt = 0; size < update.size; attempt++) {
+        signal.throwIfAborted()
+        // Limit stalls, not total transfer duration. Abort reaches the Chromium
+        // request even when the network disconnects while waiting for bytes.
+        const stall = new AbortController()
+        const live = AbortSignal.any([signal, stall.signal])
+        let timer: ReturnType<typeof setTimeout>
+        const reset = () => { clearTimeout(timer); timer = setTimeout(() => stall.abort(), 45000) }
+        reset()
+        let reader: ReadableStreamDefaultReader<Uint8Array> | undefined
+        try {
+          const response = await responseFor(request, update.url, size, live)
+          reader = response.body?.getReader()
+          if (response.status === 206) {
+            const expected = 'bytes ' + size + '-' + (update.size - 1) + '/' + update.size
+            if (!size || response.headers.get('content-range') !== expected) throw new InvalidUpdate('Invalid update range')
+          } else if (response.status === 200) {
+            if (size) { await handle.truncate(0); size = 0; progress(0) }
+          } else if (response.status === 416 && size) {
+            await handle.truncate(0); size = 0; progress(0)
+            throw Error('Restart update')
+          } else if (response.status >= 500 || response.status === 408 || response.status === 429) {
+            throw Error('Update temporarily unavailable')
+          } else throw new InvalidUpdate('Update request failed')
+          if (!reader) throw Error('Missing update body')
+          while (true) {
+            const {done, value} = await reader.read()
+            if (done) break
+            live.throwIfAborted()
+            if (size + value.length > update.size) throw new InvalidUpdate('Oversized response')
+            if (!value.length) continue
+            for (let offset = 0; offset < value.length;) {
+              const {bytesWritten} = await handle.write(value, offset, value.length - offset, size)
+              if (!bytesWritten) throw new InvalidUpdate('Could not write update')
+              offset += bytesWritten
+              size += bytesWritten
+            }
+            reset()
+            progress(size / update.size)
+          }
+          if (size < update.size) throw Error('Incomplete download')
+        } catch (error) {
+          if (error instanceof InvalidUpdate || attempt >= 3 || signal.aborted) throw error
+        } finally {
+          clearTimeout(timer!)
+          await reader?.cancel().catch(() => {})
+        }
+        if (size < update.size) await delay(500 * 2 ** attempt, undefined, {signal})
+      }
+      signal.throwIfAborted()
+      const hash = createHash('sha256')
+      for await (const chunk of handle.createReadStream({start:0, autoClose:false})) {
+        signal.throwIfAborted()
+        hash.update(chunk)
+      }
+      if ((await handle.stat()).size !== update.size || hash.digest('hex') !== update.sha256) throw new InvalidUpdate('Integrity check failed')
     } finally { await handle.close() }
-    if (size !== update.size || hash.digest('hex') !== update.sha256) throw Error('Integrity check failed')
-    const { rename } = await import('node:fs/promises')
-    await rename(file + '.part', file)
+    signal.throwIfAborted()
+    await rename(part, file)
+    if (saved) await rm(saved, {force:true}).catch(() => {})
     return file
   } catch (error) {
+    if (saved) {
+      if (error instanceof InvalidUpdate) await rm(saved, {force:true}).catch(() => {})
+      else if (size > 0 && size < update.size) {
+        const temp = saved + '.' + randomUUID()
+        try {
+          await copyFile(part, temp, constants.COPYFILE_EXCL)
+          await rename(temp, saved)
+        } catch { await rm(temp, {force:true}).catch(() => {}) }
+      }
+    }
     await rm(folder, { recursive: true, force: true })
     throw error
   }

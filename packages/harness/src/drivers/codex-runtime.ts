@@ -1,9 +1,11 @@
 import { createHash, randomUUID } from 'node:crypto'
+import { sameNativePath } from './native-path.js'
 import { isAbsolute, resolve } from 'node:path'
 import type {
   ApprovalService, FeatureDeclaration, RuntimeDriver, RuntimeSessionRef, RuntimeSessionRequest,
   RuntimeStreamEvent, RuntimeSubmitHandle, RuntimeSubmitRequest, RuntimeTurnResult, TokenUsage,
 } from '@synbeat/types'
+import { nativeFailureCode, type NativeFailureReason } from '@synbeat/types'
 import { AsyncEventQueue } from '../runtime-event-queue.js'
 import { codexRecord, type CodexClient, type CodexHandlers, type CodexRecord } from './codex-client.js'
 
@@ -27,9 +29,9 @@ export interface CodexRuntimeOptions {
   ownerId: string
   hostId: string
   permissionMode: 'read-only' | 'workspace-write'
-  /** Explicit opt-in for hosts with a verified named profile and pinned beta protocol.
-   * The host materializes and verifies this exact profile; no automatic fallback. */
-  permissionProfile?: { id: string; digest: string }
+  /** The policy ID stays in the signed host scope. A shared Codex thread must
+   * never persist the name of a profile only available in its launching process. */
+  permissionProfile?: { id: string; digest: string; inlineSandbox?: boolean; allowReadOnlyFallback?: boolean; unattended?: 'workspace'|'full' }
   /** Native selection only. Agent.llmProvider / llmModel are never used. */
   model?: string
   /** Bound at thread creation/resume; changing instructions requires a new scope. */
@@ -65,6 +67,7 @@ interface Turn {
   dispatched: boolean
   settled: boolean
   cancelCause?: 'user' | 'deadline'
+  confirmedStop?: boolean
   cancellation?: Promise<void>
   queue: AsyncEventQueue<RuntimeStreamEvent>
   result: Promise<RuntimeTurnResult>
@@ -81,6 +84,8 @@ interface Turn {
 }
 interface Session {
   scope: CodexAuthorityScope
+  // The live process may have less authority than the durable folder grant.
+  nativeReadOnly?: boolean
   digest: string
   ref: RuntimeSessionRef
   client?: CodexClient
@@ -119,6 +124,33 @@ function toolInput(item: CodexRecord) {
   if (item.type === 'mcpToolCall') return { server: item.server, tool: item.tool, arguments: item.arguments }
   return { query: item.query, action: item.action }
 }
+/** What a tool asks for beyond the sandbox of its turn, in words its owner can decide on.
+ * `additionalPermissions` is the protocol's shape; `networkApprovalContext` the form a
+ * command uses to name one host. Lists are capped: the full request is shown with them. */
+function beyondSandbox(params: CodexRecord) {
+  const context = record(params.networkApprovalContext), extra = record(params.additionalPermissions)
+  const network = record(extra.network), fileSystem = record(extra.fileSystem)
+  const list = (value: unknown) => Array.isArray(value) ? value.map(entry => text(record(entry).path ?? entry)).filter(Boolean) : []
+  const shown = (values: string[]) => values.slice(0, 5).map(value => value.slice(0, 180)).join(', ') + (values.length > 5 ? ` and ${values.length - 5} more` : '')
+  const asked: string[] = []
+  const hosts = [...new Set([text(context.host)].filter(Boolean))]
+  // A named host, or network switched on for this run. `enabled: false` with no host asks for nothing.
+  if (params.networkApprovalContext || network.enabled === true)
+    asked.push('network access to ' + (hosts.length ? shown(hosts) : 'any host'))
+  for (const [verb, value] of [['read', fileSystem.read], ['write', fileSystem.write]] as const) {
+    const paths = list(value)
+    if (paths.length) asked.push(verb + ' ' + shown(paths))
+  }
+  return asked.join('; ')
+}
+/** What an owner granted, in the shape the protocol returns. Nothing is kept for later. */
+const nothingGranted = () => ({ permissions: {}, scope: 'turn' as const })
+
+export class CodexStartupError extends Error {
+  constructor(readonly reason: 'busy' | 'sandbox') {
+    super(reason === 'busy' ? 'Codex thread is active; review it before restoring.' : 'Codex did not confirm the requested native sandbox.')
+  }
+}
 
 /** Native app-server adapter. Explicit host authority is mandatory; this driver is
  * deliberately absent from the managed Provider registry and product capability list. */
@@ -146,6 +178,9 @@ export class CodexRuntimeDriver implements RuntimeDriver {
       if (value !== undefined && (!Number.isSafeInteger(value) || value < 1)) throw new Error('Invalid Codex deadline.')
     }
     if (options.permissionProfile && (!/^[a-zA-Z][a-zA-Z0-9_-]{0,63}$/.test(options.permissionProfile.id) || !/^[a-f0-9]{64}$/.test(options.permissionProfile.digest))) throw new Error('Codex requires a verified named permission profile.')
+    const profile=options.permissionProfile
+    if(profile?.unattended!==undefined&&(!profile.inlineSandbox||profile.id!=='synbeat_native'||options.permissionMode!=='workspace-write'
+      ||!['workspace','full'].includes(profile.unattended)))throw new Error('Invalid unattended Codex scope.')
     this.options = Object.freeze({ ...options, ...(options.permissionProfile ? { permissionProfile: Object.freeze({ ...options.permissionProfile }) } : {}) })
   }
   canUse() { return { usable: true } } // A constructed driver already has an explicit host; this is not plan readiness.
@@ -184,7 +219,7 @@ export class CodexRuntimeDriver implements RuntimeDriver {
       opening = this.options.open(scope, {
         notification: (method, params) => this.notification(session, method, params),
         request: (method, params, signal) => this.approval(session, method, params, signal),
-        failure: () => this.lost(session, 'Codex connection lost; tool outcomes may be unknown.'),
+        failure: () => this.lost(session, 'Codex connection lost; tool outcomes may be unknown.', 'disconnected'),
       }, session.lifetime.signal)
       session.client = await bounded(opening, timeLeft(), 'host startup')
       if (session.poisoned) throw new Error('Codex host exited during startup.')
@@ -195,25 +230,45 @@ export class CodexRuntimeDriver implements RuntimeDriver {
       const fork=!previous&&history?.mode==='fork'
       if(history&&source){
         const saved=record(record(await bounded(session.client.request('thread/read',{threadId:source,includeTurns:false}),timeLeft(),'history check')).thread)
-        if(saved.id!==source||typeof saved.cwd!=='string'||resolve(saved.cwd)!==scope.workspace||
-          record(saved.status).type==='active'||saved.ephemeral||Array.isArray(saved.dynamicTools)&&saved.dynamicTools.length)
-          throw Error('The selected Codex conversation is unavailable or active.')
+        if(saved.id!==source||typeof saved.cwd!=='string'||!sameNativePath(saved.cwd,scope.workspace)||
+          saved.ephemeral||Array.isArray(saved.dynamicTools)&&saved.dynamicTools.length)
+          throw Error('The selected Codex conversation is unavailable.')
+        if (record(saved.status).type === 'active') throw new CodexStartupError('busy')
       }
       const result = record(await bounded(session.client.request(fork?'thread/fork':source?'thread/resume':'thread/start', {
         ...(source ? { threadId: source, excludeTurns: true } : {}),
-        cwd: scope.workspace, approvalPolicy: 'on-request', approvalsReviewer: 'user',
-        ...(this.options.permissionProfile ? { permissions: this.options.permissionProfile.id } : { sandbox: scope.permissionMode }),
+        cwd: scope.workspace, approvalPolicy: this.options.permissionProfile?.unattended?'never':'on-request', approvalsReviewer: 'user',
+        // A Desktop thread can retain additional roots (e.g. visualizations)
+        // independently of cwd. Request only this grant, then verify the reply.
+        ...(this.options.permissionProfile?.inlineSandbox ? { runtimeWorkspaceRoots: [scope.workspace] } : {}),
+        ...(this.options.permissionProfile && !this.options.permissionProfile.inlineSandbox ? { permissions: this.options.permissionProfile.id } : { sandbox: this.options.permissionProfile?.unattended==='full'?'danger-full-access':scope.permissionMode }),
         ...(this.options.model ? { model: this.options.model } : {}),
         ...(this.options.instructions ? { developerInstructions: this.options.instructions } : {}),
       }), timeLeft(), 'thread startup'))
       const thread = record(result.thread)
       if (!identifier(thread.id) || (source && (fork ? source===thread.id : source!==thread.id))) throw new Error('Invalid Codex thread identity.')
       if (this.sessions.has(thread.id)) throw new Error('Codex returned an already loaded thread.')
-      if ((typeof result.cwd === 'string' && resolve(result.cwd) !== scope.workspace)
-        || record(thread.status).type === 'active'
-        || (Array.isArray(thread.turns) && thread.turns.some(turn => record(turn).status === 'inProgress'))) throw new Error('Codex thread is active or belongs to another workspace; review it before restoring.')
-      if (typeof result.cwd !== 'string' || result.approvalPolicy !== 'on-request' || result.approvalsReviewer !== 'user') throw new Error('Codex did not confirm the requested workspace and user approval policy.')
-      if (this.options.permissionProfile && record(result.activePermissionProfile).id !== this.options.permissionProfile.id) throw new Error('Codex did not confirm the requested permission profile.')
+      if (typeof result.cwd === 'string' && !sameNativePath(result.cwd,scope.workspace)) throw new Error('Codex thread belongs to another workspace; review it before restoring.')
+      if (record(thread.status).type === 'active'
+        || (Array.isArray(thread.turns) && thread.turns.some(turn => record(turn).status === 'inProgress'))) throw new CodexStartupError('busy')
+      const unattended=this.options.permissionProfile?.unattended
+      if (typeof result.cwd !== 'string' || result.approvalPolicy !== (unattended?'never':'on-request') || result.approvalsReviewer !== 'user') throw new Error('Codex did not confirm the requested workspace and user approval policy.')
+      if (this.options.permissionProfile?.inlineSandbox) {
+        // Confirm the exact local choice on start, resume and fork. A missing
+        // sandbox is never interpreted as permission to run unrestricted.
+        const sandbox=record(result.sandbox)
+        const roots=result.runtimeWorkspaceRoots
+        const readOnly = sandbox.type === 'readOnly'
+        const emptyRoots = Array.isArray(sandbox.writableRoots) && sandbox.writableRoots.length === 0
+        const allowed = unattended==='full' ? sandbox.type==='dangerFullAccess' : readOnly
+          ? (scope.permissionMode === 'read-only' || this.options.permissionProfile.allowReadOnlyFallback === true)
+            && (sandbox.writableRoots === undefined || emptyRoots)
+          : scope.permissionMode === 'workspace-write' && sandbox.type === 'workspaceWrite' && emptyRoots
+        if (!allowed || (unattended!=='full'&&sandbox.networkAccess !== (!readOnly&&unattended==='workspace')) ||
+          (roots!=null && (!Array.isArray(roots)||roots.length!==1||typeof roots[0]!=='string'||!sameNativePath(roots[0],scope.workspace))))
+          throw new CodexStartupError('sandbox')
+        session.nativeReadOnly = readOnly
+      } else if (this.options.permissionProfile && record(result.activePermissionProfile).id !== this.options.permissionProfile.id) throw new Error('Codex did not confirm the requested permission profile.')
       if (session.poisoned || session.lifetime.signal.aborted) throw new Error('Codex host closed during startup.')
       session.ref.id = thread.id
       this.sessions.set(thread.id, session)
@@ -233,6 +288,10 @@ export class CodexRuntimeDriver implements RuntimeDriver {
     const session = this.sessions.get(ref.id)
     if (!session || session.poisoned || ref.type !== 'codex' || ref.metadata?.scopeDigest !== session.digest) throw new Error('Codex session is unavailable; restore its authorized context first.')
     return session
+  }
+  isReadOnlyFallback(ref: RuntimeSessionRef) {
+    const session = this.session(ref)
+    return session.nativeReadOnly === true && session.scope.permissionMode === 'workspace-write'
   }
   submit(ref: RuntimeSessionRef, request: RuntimeSubmitRequest): RuntimeSubmitHandle {
     return this.beginTurn(ref,request,false)
@@ -273,6 +332,15 @@ export class CodexRuntimeDriver implements RuntimeDriver {
       forceTerminate: async () => { this.lost(session, 'Codex execution terminated; tool outcomes may be unknown.'); await this.dispose(session) },
     }
   }
+  /** Keep the policy verified when opening this session, including a read-only fallback. */
+  private sandboxPolicy(session: Session) {
+    if (!this.options.permissionProfile?.inlineSandbox) return undefined
+    const unattended=this.options.permissionProfile.unattended
+    if(unattended==='full')return {type:'dangerFullAccess'}
+    return session.nativeReadOnly
+      ? { type:'readOnly', networkAccess:false }
+      : { type:'workspaceWrite', writableRoots:[], networkAccess:unattended==='workspace' }
+  }
   private async start(session: Session, turn: Turn, request: RuntimeSubmitRequest) {
     try {
       await this.authorize(session, 'turn', turn)
@@ -283,11 +351,16 @@ export class CodexRuntimeDriver implements RuntimeDriver {
         await bounded(session.client!.request('thread/compact/start',{threadId:session.ref.id}),this.controlMs,'compaction start')
         return
       }
+      // Windows sandbox setup may wait for OS consent. Only let Codex start it for
+      // a real tool call. A speculative command on this transport can time out and
+      // abort the active turn, including a pending user approval.
       const read = { type: 'restricted', includePlatformDefaults: true, readableRoots: [session.scope.workspace] }
+      const inline = this.sandboxPolicy(session)
       const result = record(await bounded(session.client!.request('turn/start', {
         threadId: session.ref.id, input: [{ type: 'text', text: request.query }],
-        cwd: session.scope.workspace, approvalPolicy: 'on-request', approvalsReviewer: 'user',
-        ...(this.options.permissionProfile ? { permissions: this.options.permissionProfile.id } : { sandboxPolicy: session.scope.permissionMode === 'read-only'
+        cwd: session.scope.workspace, approvalPolicy: this.options.permissionProfile?.unattended?'never':'on-request', approvalsReviewer: 'user',
+        ...(inline ? { sandboxPolicy: inline }
+          : this.options.permissionProfile ? { permissions: this.options.permissionProfile.id } : { sandboxPolicy: session.scope.permissionMode === 'read-only'
           ? { type: 'readOnly', access: read }
           : { type: 'workspaceWrite', writableRoots: [session.scope.workspace], readOnlyAccess: read, networkAccess: false } }),
         ...(this.options.model ? { model: this.options.model } : {}),
@@ -303,7 +376,7 @@ export class CodexRuntimeDriver implements RuntimeDriver {
     } catch {
       if (!turn.settled) {
         if (!turn.dispatched && turn.cancelCause) this.finish(session, turn, turn.cancelCause === 'user' ? 'cancelled' : 'failed', 'Codex turn stopped before dispatch.')
-        else this.lost(session, turn.dispatched ? 'Codex start was not confirmed; the task must not be replayed automatically.' : 'Codex turn authorization failed.')
+        else this.lost(session, turn.dispatched ? 'Codex start was not confirmed; the task must not be replayed automatically.' : 'Codex turn authorization failed.', turn.dispatched?'unconfirmed':'binding')
       }
     } finally { if(!turn.compact||turn.nativeId||turn.settled)turn.started() }
   }
@@ -313,7 +386,7 @@ export class CodexRuntimeDriver implements RuntimeDriver {
     if (!turn || turn.settled || params.threadId !== session.ref.id) return
     if (!replay) {
       turn.bytes += Buffer.byteLength(JSON.stringify(params)); turn.events++
-      if (turn.bytes > 8 * 1024 * 1024 || turn.events > 20_000) { this.lost(session, 'Codex turn exceeded the event limit.'); return }
+      if (turn.bytes > 8 * 1024 * 1024 || turn.events > 20_000) { this.lost(session, 'Codex turn exceeded the event limit.', 'limit'); return }
     }
     if(turn.compact&&!turn.nativeId&&turn.dispatched&&method==='turn/started'){
       const id=record(params.turn).id
@@ -322,7 +395,7 @@ export class CodexRuntimeDriver implements RuntimeDriver {
     }
     if (!turn.nativeId) {
       if (turn.dispatched) {
-        if (turn.early.length >= 128) { this.lost(session, 'Codex emitted too many events before start acknowledgement.'); return }
+        if (turn.early.length >= 128) { this.lost(session, 'Codex emitted too many events before start acknowledgement.', 'limit'); return }
         turn.early.push({ method, params })
       }
       return
@@ -356,14 +429,14 @@ export class CodexRuntimeDriver implements RuntimeDriver {
     }
     if (method !== 'item/started' && method !== 'item/completed') return
     const native = record(params.item)
-    if (!identifier(native.id) || typeof native.type !== 'string') { this.lost(session, 'Invalid Codex item.'); return }
+    if (!identifier(native.id) || typeof native.type !== 'string') { this.lost(session, 'Invalid Codex item.', 'protocol'); return }
     let item = turn.items.get(native.id)
     if (item?.completed) return
     if (!item) {
       item = { type: native.type, text: '', native, completed: false, lifetime: new AbortController() }
       turn.items.set(native.id, item)
     }
-    if (item.type !== native.type) { this.lost(session, 'Codex item identity changed.'); return }
+    if (item.type !== native.type) { this.lost(session, 'Codex item identity changed.', 'protocol'); return }
     item.native = native
     item.phase = text(native.phase) || item.phase
     if (item.type === 'agentMessage' && typeof native.text === 'string' && native.text.trim() && (method === 'item/completed' || !item.text)) {
@@ -389,42 +462,57 @@ export class CodexRuntimeDriver implements RuntimeDriver {
     }
   }
   private complete(session: Session, turn: Turn, native: CodexRecord) {
+    // Process cleanup can run before the interrupt RPC resolves. The terminal
+    // notification, not the later state of the closing session, confirms the stop.
+    turn.confirmedStop = native.status === 'interrupted' || native.status === 'completed'
     if (native.status === 'completed') this.finish(session, turn, turn.cancelCause === 'deadline' ? 'failed' : 'completed', 'Codex turn deadline exceeded.')
     else if (native.status === 'interrupted') this.finish(session, turn, turn.cancelCause === 'deadline' ? 'failed' : 'cancelled', turn.cancelCause === 'deadline' ? 'Codex turn deadline exceeded.' : 'Codex confirmed interruption.')
     else if (native.status === 'failed') this.finish(session, turn, 'failed', 'Codex turn failed. Check the native account, quota and sandbox status before retrying.')
-    else this.lost(session, 'Invalid Codex terminal status.')
+    else this.lost(session, 'Invalid Codex terminal status.', 'protocol')
   }
-  private finish(session: Session, turn: Turn, status: 'completed' | 'cancelled' | 'failed', message = '') {
+  private finish(session: Session, turn: Turn, status: 'completed' | 'cancelled' | 'failed', message = '', reason: NativeFailureReason = 'turn') {
     if (turn.settled) return
     clearTimeout(turn.timer)
     turn.lifetime.abort()
     turn.early = []
+    // A terminal interrupt confirms the turn stopped. Only unfinished actions can
+    // still have an unknown outcome. Synthetic tool results below are for display.
+    let unconfirmedTools = false
     for (const [id, item] of turn.items) if (item.toolName && !item.completed) {
+      if (item.toolName !== 'codex.webSearch') unconfirmedTools = true
       this.emit(turn, { type: 'tool_result', runId: turn.id, source: 'codex', toolCallId: id, toolName: item.toolName, isError: true, content: 'The turn ended without a confirmed tool result; effects may be unknown.' })
     }
     const outputText = output(turn), usage = turn.usage
     this.emit(turn, status === 'completed'
       ? { type: 'run.completed', runId: turn.id, source: 'codex', finalText: outputText, ...(usage ? { usage } : {}) }
-      : status === 'cancelled' ? { type: 'run.cancelled', runId: turn.id, source: 'codex', reason: message }
-        : { type: 'run.failed', runId: turn.id, source: 'codex', message, code: 'codex_native_failed', retryable: false })
+      : status === 'cancelled' ? { type: 'run.cancelled', runId: turn.id, source: 'codex', reason: message, ...(unconfirmedTools ? { unconfirmedTools } : {}) }
+        : { type: 'run.failed', runId: turn.id, source: 'codex', message, code: nativeFailureCode('codex', reason), retryable: false })
     turn.settled = true; turn.started(); turn.queue.end()
     turn.resolve({ outputText, runtimeSessionId: session.ref.id, ...(usage ? { usage } : {}), ...(status === 'failed' ? { error: message } : {}) })
     if (session.active === turn) session.active = undefined
   }
-  private lost(session: Session, message: string) {
+  private lost(session: Session, message: string, reason: NativeFailureReason = 'turn') {
     if (session.poisoned) return
     session.poisoned = true; session.lifetime.abort()
-    if (session.active) this.finish(session, session.active, 'failed', message)
+    if (session.active) this.finish(session, session.active, 'failed', message, reason)
     if (session.client) void this.dispose(session).catch(() => undefined)
   }
   private async approval(session: Session, method: string, params: CodexRecord, signal: AbortSignal): Promise<unknown> {
     const turn = session.active
+    // 'never' lets Codex run permitted operations. It is not blanket approval
+    // of an unexpected escalation beyond a configured Windows sandbox.
+    if(this.options.permissionProfile?.unattended){
+      if(method==='item/permissions/requestApproval')return nothingGranted()
+      if(method==='item/commandExecution/requestApproval'||method==='item/fileChange/requestApproval')return {decision:'decline'}
+    }
+    if (method === 'item/permissions/requestApproval') return this.permissions(session, turn, params, signal)
     const known = method === 'item/commandExecution/requestApproval' || method === 'item/fileChange/requestApproval'
     if (!known) {
       if (turn) this.lost(session, 'Codex requested an interaction this integration does not support.')
       throw new Error('Unsupported Codex server request.')
     }
-    if (!turn || turn.compact || params.threadId !== session.ref.id) return { decision: 'decline' }
+    // A command approval can run outside the sandbox. Never escalate a read-only turn.
+    if (session.nativeReadOnly || !turn || turn.compact || params.threadId !== session.ref.id) return { decision: 'decline' }
     await bounded(turn.ready, this.controlMs, 'approval scope')
     const current = () => !signal.aborted && !turn.lifetime.signal.aborted && !turn.settled && session.active === turn && params.turnId === turn.nativeId && !turn.items.get(text(params.itemId))?.completed
     if (!current() || !identifier(params.itemId)) return { decision: 'decline' }
@@ -442,12 +530,13 @@ export class CodexRuntimeDriver implements RuntimeDriver {
       await this.authorize(session, 'approval', turn, payload)
       if (!current()) return { decision: 'decline' }
       const input = { ...payload.params, item: structuredClone(item.native) }
-      const network = record(params.networkApprovalContext)
+      // What is asked beyond the sandbox is named, so that the owner decides knowing it.
+      const beyond = beyondSandbox(params)
       const creation = approvals.createRequest({
         sessionId: session.scope.systemSessionId,
-        toolName: params.networkApprovalContext ? 'codex.network' : item.toolName!,
+        toolName: params.networkApprovalContext ? 'codex.network' : params.additionalPermissions ? 'codex.permissions' : item.toolName!,
         toolInput: input, severity: 'high',
-        summary: params.networkApprovalContext ? 'Codex requests network access to ' + text(network.host).slice(0, 180)
+        summary: beyond ? 'Codex requests ' + beyond + '.'
           : method.includes('fileChange') ? 'Approve the proposed Codex file changes once.' : 'Approve this Codex command once.',
         timeoutMs: 120_000,
       }, turn.id)
@@ -461,6 +550,44 @@ export class CodexRuntimeDriver implements RuntimeDriver {
       await this.authorize(session, 'approval', turn, payload)
       return { decision: current() ? 'accept' : 'decline' } // Never persist session-wide grants or exec-policy amendments.
     } catch { return { decision: 'decline' } }
+    finally { awaitingCreation = false; lifetime.removeEventListener('abort', cancel); if (approvalId) await this.cancelApproval(approvals, approvalId).catch(() => undefined) }
+  }
+  /** A tool that is not a command asks for network access or for paths beyond the sandbox.
+   * Its owner decides. What is granted lasts this turn; nothing is kept for a later one. */
+  private async permissions(session: Session, turn: Turn | undefined, params: CodexRecord, signal: AbortSignal): Promise<unknown> {
+    // Never escalate a read-only turn.
+    if (session.nativeReadOnly || !turn || turn.compact || params.threadId !== session.ref.id) return nothingGranted()
+    const asked = beyondSandbox({ additionalPermissions: params.permissions })
+    // A request that names nothing recognizable is granted nothing.
+    if (!asked) return nothingGranted()
+    await bounded(turn.ready, this.controlMs, 'approval scope')
+    const current = () => !signal.aborted && !turn.lifetime.signal.aborted && !turn.settled && session.active === turn && params.turnId === turn.nativeId
+    if (!current()) return nothingGranted()
+    const approvals = this.options.currentApprovals?.() ?? this.options.approvals
+    let approvalId: string | undefined
+    let awaitingCreation = true
+    const cancel = () => { if (approvalId) void this.cancelApproval(approvals, approvalId).catch(() => undefined) }
+    const lifetime = AbortSignal.any([signal, turn.lifetime.signal, session.lifetime.signal])
+    lifetime.addEventListener('abort', cancel, { once: true })
+    try {
+      const payload = { method: 'item/permissions/requestApproval', params: structuredClone(params), item: { type: 'permissions' } }
+      // Host must refuse where it did not define the sandbox or the turn is not writable.
+      await this.authorize(session, 'approval', turn, payload)
+      if (!current()) return nothingGranted()
+      const creation = approvals.createRequest({
+        sessionId: session.scope.systemSessionId, toolName: 'codex.permissions', toolInput: structuredClone(params),
+        severity: 'high', summary: 'Codex requests ' + asked + '.', timeoutMs: 120_000,
+      }, turn.id)
+      void creation.then(value => { if (!awaitingCreation) return this.cancelApproval(approvals, value.id) }).catch(() => undefined)
+      const approval = await bounded(creation, this.controlMs, 'approval creation')
+      approvalId = approval.id
+      if (!current()) return nothingGranted()
+      const decision = await bounded(approvals.waitForDecision(approval.id, 120_000), 120_500, 'approval decision')
+      if (decision !== 'approved' || !current()) return nothingGranted()
+      await this.authorize(session, 'approval', turn, payload)
+      // Only what was asked for, and only for this turn.
+      return current() ? { permissions: structuredClone(record(params.permissions)), scope: 'turn' } : nothingGranted()
+    } catch { return nothingGranted() }
     finally { awaitingCreation = false; lifetime.removeEventListener('abort', cancel); if (approvalId) await this.cancelApproval(approvals, approvalId).catch(() => undefined) }
   }
   private async cancelApproval(approvals: ApprovalService, id: string) {
@@ -479,10 +606,12 @@ export class CodexRuntimeDriver implements RuntimeDriver {
       try {
         await bounded(turn.ready, this.controlMs, 'turn start during cancellation')
         if (turn.settled) return
-        await bounded(session.client!.request('turn/interrupt', { threadId: session.ref.id, turnId: turn.nativeId }), this.options.cancelTimeoutMs ?? 5_000, 'interrupt')
+        const interrupt=session.client!.request('turn/interrupt', { threadId: session.ref.id, turnId: turn.nativeId })
+        await bounded(Promise.race([interrupt,turn.result]), this.options.cancelTimeoutMs ?? 5_000, 'interrupt')
         await bounded(turn.result, this.options.cancelTimeoutMs ?? 5_000, 'interruption confirmation')
-        if (session.poisoned) throw new Error('Codex cancellation was not confirmed.')
+        if (!turn.confirmedStop) throw new Error('Codex cancellation was not confirmed.')
       } catch {
+        if (turn.confirmedStop) return
         this.lost(session, 'Codex cancellation was not confirmed; tool outcomes may be unknown.')
         await this.dispose(session)
         throw new Error('Codex cancellation was not confirmed; the native session cannot be reused.')

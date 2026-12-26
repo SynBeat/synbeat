@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { chmodSync, realpathSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { delimiter, join } from 'node:path'
-import { discoverCodex } from './codexDiscovery.js'
+import { discoverCodex, signatureTrust, signatureVerdict } from './codexDiscovery.js'
 
 const roots: string[] = []
 function fixture() { const root = realpathSync(mkdtempSync(join(tmpdir(), 'synbeat-codex-discovery-'))); roots.push(root); return root }
@@ -10,6 +10,17 @@ function native(path: string) { writeFileSync(path, Buffer.from(process.platform
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }) })
 
 describe('Codex installation discovery', () => {
+  it('trusts a verified publisher signature by file identity, not by a short clock', () => {
+    // A changed binary is a different key and is verified again. For the same bytes the
+    // clock only decides when they are read once more: quietly in the background first.
+    expect(signatureVerdict(0)).toBe('valid')
+    expect(signatureVerdict(signatureTrust.fresh - 1)).toBe('valid')
+    expect(signatureVerdict(signatureTrust.fresh)).toBe('refresh')
+    expect(signatureVerdict(signatureTrust.valid - 1)).toBe('refresh')
+    expect(signatureVerdict(signatureTrust.valid)).toBe('verify')
+    expect(signatureVerdict(Infinity)).toBe('verify')
+    expect(signatureTrust.fresh).toBeGreaterThanOrEqual(5 * 60_000)
+  })
   it('discovers a verified Windows app outside PATH and rechecks after upgrades', async () => {
     const localAppData = fixture()
     const install = (hash: string) => {

@@ -923,6 +923,7 @@ export class PostgresExecutionMaintenance {
         AND has_function_privilege(current_user,'public.synbeat_claim_environment_recovery(text,text,integer)','EXECUTE')
         AND has_function_privilege(current_user,'public.synbeat_environment_transition(text,text,text,text,text)','EXECUTE')
         AND has_function_privilege(current_user,'public.synbeat_recover_tool_calls(integer)','EXECUTE')
+        AND has_function_privilege(current_user,'public.synbeat_sweep_device_presence()','EXECUTE')
         AND has_function_privilege(current_user,'public.synbeat_private_dispatch_scopes(integer)','EXECUTE')
         AND has_function_privilege(current_user,'public.synbeat_cloud_dispatch_scopes(integer)','EXECUTE')
         AND has_function_privilege(current_user,'public.synbeat_schedule_scopes(integer)','EXECUTE')
@@ -934,6 +935,8 @@ export class PostgresExecutionMaintenance {
     return new PostgresExecutionMaintenance(pool)
   }
   async recoverExpired(limit=100):Promise<number> {integer(limit,1,200);return (await this.pool.query('SELECT public.synbeat_recover_execution_leases($1)+public.synbeat_recover_native_tasks($1) AS changed',[limit])).rows[0].changed}
+  /** Compares the computers counted as online with their fresh heartbeats and raises a device.changed event for each that came or went. */
+  async sweepDevicePresence():Promise<number>{return (await this.pool.query('SELECT public.synbeat_sweep_device_presence() AS changed')).rows[0].changed as number}
   async claimFileCleanup(limit=20):Promise<Array<{ref:string;token:string}>>{integer(limit,1,100);return (await this.pool.query('SELECT * FROM public.synbeat_claim_file_cleanup($1)',[limit])).rows}
   async ackFileCleanup(ref:string,token:string):Promise<boolean>{return (await this.pool.query('SELECT public.synbeat_ack_file_cleanup($1,$2::uuid) AS done',[ref,token])).rows[0].done===true}
   async claimExternalEvents(limit=20):Promise<PostgresExternalEvent[]>{

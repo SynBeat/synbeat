@@ -23,7 +23,7 @@ export interface CodexOwnedProcess {
   stop(): Promise<void>
 }
 export class CodexRpcError extends Error {
-  constructor(readonly code: number, method: string) { super('Codex rejected ' + method + ' (' + code + ').') }
+  constructor(readonly code: number, method: string, readonly writerBusy=false) { super('Codex rejected ' + method + ' (' + code + ').') }
 }
 
 /** Stable app-server JSONL transport. No discovery, credentials, shell or retry policy. */
@@ -113,7 +113,9 @@ export class StdioCodexClient implements CodexClient {
     if ('error' in message) {
       if (!codexRecord(message.error) || typeof message.error.code !== 'number') { call.reject(new Error('Invalid Codex error.')); throw new Error() }
       // Never propagate raw native error details, which can contain local auth diagnostics.
-      call.reject(new CodexRpcError(message.error.code, call.method))
+      const writerBusy = (call.method==='thread/resume'||call.method==='thread/fork') &&
+        typeof message.error.message==='string' && /already has an active writer\b/i.test(message.error.message)
+      call.reject(new CodexRpcError(message.error.code, call.method,writerBusy))
     } else call.resolve(message.result)
   }
   request(method: string, params: CodexRecord): Promise<unknown> {

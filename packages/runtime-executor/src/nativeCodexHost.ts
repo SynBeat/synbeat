@@ -3,13 +3,11 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { realpath } from 'node:fs/promises'
 import { isAbsolute, relative, resolve, sep } from 'node:path'
 import type { RuntimeSessionRef, ApprovalService, NativeRuntimeRunGrant, RuntimeStreamEvent, RuntimeSubmitHandle, RuntimeTurnResult, SignedNativeRuntimeRunGrant } from '@synbeat/types'
-import { nativeRuntimeGrantBoundary, nativeRuntimeInstructionsDigest, nativeRuntimeRequestDigest, verifyNativeRuntimeRunGrant } from '@synbeat/security'
-import { CodexRuntimeDriver, StdioCodexClient, type CodexOwnedProcess, type CodexRuntimeOptions } from '@synbeat/harness/native-codex'
-import { NativeCodexJournal, type NativeAttemptOutcome } from './nativeCodexJournal.js'
+import { NATIVE_LEASE_CLOCK_SKEW_MS, nativeLeaseDeadline, nativeLeaseRemaining, nativeRuntimeGrantBoundary, nativeRuntimeInstructionsDigest, nativeRuntimeRequestDigest, verifyNativeRuntimeRunGrant } from '@synbeat/security'
+import { CodexRuntimeDriver, CodexRpcError, CodexStartupError, StdioCodexClient, type CodexOwnedProcess, type CodexRuntimeOptions } from '@synbeat/harness/native-codex'
+import { NativeConversationMismatch, NativeCodexJournal, type NativeAttemptOutcome } from './nativeCodexJournal.js'
 
-export class ClaudeSessionConflict extends Error {
-  constructor(busy:true|null){super(busy?'Claude session in use':'Claude session activity unknown')}
-}
+import { nativeFailureCode, NativeToolError, parseNativeFailure } from '@synbeat/types'
 
 /** Read by trusted device code from current binding, consent and installation state.
  * Neither a renderer payload nor a saved setup probe is an attestation. */
@@ -21,6 +19,8 @@ export interface NativeCodexDeviceBinding {
   agentId: string
   workspaceGrantId?: string
   launchEnvironment?: string
+  /** Local owner decision, never read from Hub input. Bound into permissionProfileDigest. */
+  unattended?: 'workspace'|'full'
   history?: NativeHistoryLink
   workspaceRef: string
   workspace: string
@@ -32,6 +32,9 @@ export interface NativeCodexDeviceBinding {
   nativeModelId: string
   instructions: string
   enabled: boolean
+  /** The executable or configuration on disk no longer matches this binding. A turn
+   * running on it may finish; the process must not serve another turn. */
+  stale?: true
 }
 export interface NativeCodexHostOptions {
   identity: { organizationId: string; ownerUserId: number; nodeId: string; nodeEpoch: string }
@@ -54,6 +57,37 @@ export interface NativeCodexHostOptions {
   checkIntervalMs?: number
   controlTimeoutMs?: number
   startupTimeoutMs?: number
+  /** How long the watchdog keeps a run through checks that fail for a local reason:
+   * resource contention or a slow local read. Such a failure says nothing about
+   * authority, so it cannot be the reason to stop authorized work. An authority
+   * decision or a lost lease still stops the run at once. 0 disables the tolerance. */
+  checkGraceMs?: number
+  /** A tool may ask the owner of the device for network access or for a path beyond the
+   * folder. One approval covers one run and is not remembered. Turn it on only where the
+   * sandbox is SynBeat's own: with a profile defined elsewhere the owner has no way to
+   * see what it allows. Off by default; a read-only turn never escalates either way. */
+  ownerMayExpandSandbox?: boolean
+  /** Categorical watchdog and outcome facts for the device log. Never prompt, model or path text. */
+  onDiagnostic?(event: NativeHostDiagnostic): void
+}
+export type NativeHostDiagnostic =
+  | { type: 'check'; runId: string; harness: NativeRuntimeRunGrant['harness']; outcome: 'transient' | 'stopped' | 'slow'; timeout: boolean; sinceMs: number }
+  | { type: 'launch'; runId: string; harness: NativeRuntimeRunGrant['harness']; stage: string; outcome: 'ready' | 'failed'; code: string; durationMs: number }
+  | { type: 'outcome'; runId: string; harness: NativeRuntimeRunGrant['harness']; outcome: NativeAttemptOutcome; reason: string; durationMs: number; toolErrors: number; reused?:boolean; beforeDispatchMs?:number }
+/** A local check or launch step did not answer within its deadline. The step itself is not cancelled. */
+export class NativeHostTimeout extends Error {
+  constructor() { super('Native host operation timed out.') }
+}
+const contentionCodes = new Set(['EAGAIN', 'EBUSY', 'EINTR', 'EMFILE', 'ENFILE', 'ENOMEM', 'ETIMEDOUT', 'SQLITE_BUSY', 'SQLITE_LOCKED'])
+/** A watchdog check that runs on the device's main process and takes at least this long
+ * is recorded in the device log. Its deadline is ten times as long. */
+const slowCheckMs = 1000
+/** Local resource contention. The same read a moment later may succeed, and the
+ * verdict carries no decision about who may run what. Node reports SQLite's busy
+ * and locked states through `errcode` as well as through `code`. */
+export function isNativeContention(error: unknown): boolean {
+  const cause = error as (NodeJS.ErrnoException & { errcode?: number }) | null
+  return contentionCodes.has(cause?.code ?? '') || cause?.code === 'ERR_SQLITE_ERROR' && (cause.errcode === 5 || cause.errcode === 6)
 }
 type ClaudeInput = Parameters<NonNullable<NativeCodexHostOptions['claude']>>[0]
 interface ClaudeSlot {
@@ -65,11 +99,12 @@ type Resident = {
   key:string; agent:string; workspace:string; created:number; launchScope:string
   codex?:CodexWorker; claude:ClaudeSlot
   timer?:ReturnType<typeof setTimeout>; watch?:ReturnType<typeof setInterval>; retiring?:Promise<void>; dead?:boolean
+  parked?:{remote:boolean;expires:number}
 }
 export interface NativeCodexHostRun {
   runId: string
   result: Promise<RuntimeTurnResult>
-  renew(grant: SignedNativeRuntimeRunGrant): void
+  renew(grant: SignedNativeRuntimeRunGrant, pollStarted?: number): void
   cancel(): Promise<void>
   steer(message: string): Promise<void>
 }
@@ -83,6 +118,7 @@ export class NativeCodexHost {
   private readonly retiring = new Map<Promise<void>,Resident>()
   private detach(r:Resident) {
     clearTimeout(r.timer); clearInterval(r.watch)
+    r.parked=undefined
     if (this.idle.get(r.key)===r) this.idle.delete(r.key)
   }
   private retire(r:Resident) {
@@ -115,9 +151,26 @@ export class NativeCodexHost {
       return false
     }
   }
-  private park(r:Resident,grant:NativeRuntimeRunGrant) {
-    const ttl=Math.min(this.options.idleMs??0, r.created+20*60_000-this.now())
-    if(this.closed||r.dead||ttl<=0)return false
+  // A parked worker is reused, or retired before a replacement can open.
+  // Its own exclusive writer must not prevent the next send.
+  holdsCodexWriter(id:string){
+    for(const worker of this.idle.values())if(worker.codex?.reference.id===id)return true
+    for(const worker of this.retiring.values())if(worker.codex?.reference.id===id)return true
+    return false
+  }
+  private foreground=true
+  setForeground(foreground:boolean) {
+    if(this.foreground===foreground)return
+    this.foreground=foreground
+    // Focus changes must never restart the remote idle timer.
+    if(!foreground)for(const worker of this.idle.values())
+      if(!worker.parked?.remote)void this.retire(worker)
+  }
+  private park(r:Resident,grant:NativeRuntimeRunGrant,remote:boolean) {
+    const now=this.now()
+    const ttl=Math.min(this.options.idleMs??0, r.created+20*60_000-now)
+    if(this.closed||r.dead||ttl<=0||(!this.foreground&&!remote))return false
+    r.parked={remote,expires:now+ttl}
     while(this.idle.size>=2)void this.retire(this.idle.values().next().value!)
     this.idle.set(r.key,r)
     r.timer=setTimeout(()=>void this.retire(r),ttl)
@@ -146,27 +199,44 @@ export class NativeCodexHost {
     for (const timeout of [options.checkIntervalMs ?? 1500, options.controlTimeoutMs ?? 10_000]) if (!Number.isSafeInteger(timeout) || timeout < 1 || timeout > 10_000) throw new Error('Invalid native host deadline.')
     const startup = options.startupTimeoutMs ?? 30_000
     if (!Number.isSafeInteger(startup) || startup < 1 || startup > 60_000) throw new Error('Invalid native startup deadline.')
+    const grace = options.checkGraceMs ?? 10_000
+    if (!Number.isSafeInteger(grace) || grace < 0 || grace > 60_000) throw new Error('Invalid native watchdog grace.')
     this.options = { ...options, identity: Object.freeze({ ...options.identity }) }
   }
   private now() { return this.options.now?.() ?? Date.now() }
+  /** A diagnostic sink is best effort. A failing sink must never decide a run. */
+  private diagnostic(event: NativeHostDiagnostic) { try { this.options.onDiagnostic?.(event) } catch { /* Diagnostics only. */ } }
   private verify(value: unknown): SignedNativeRuntimeRunGrant {
-    if (!verifyNativeRuntimeRunGrant(value, this.options.publicKey, this.now())) throw new Error('Native task signature or lease is invalid.')
+    // The peer accepts the same clock difference; a host that did not would
+    // reject the lease the peer just started the task with.
+    if (!verifyNativeRuntimeRunGrant(value, this.options.publicKey, this.now(), NATIVE_LEASE_CLOCK_SKEW_MS)) throw new Error('Native task signature or lease is invalid.')
     const grant = value.payload, identity = this.options.identity
     if (grant.organizationId !== identity.organizationId || grant.ownerUserId !== identity.ownerUserId || grant.nodeId !== identity.nodeId || grant.nodeEpoch !== identity.nodeEpoch) throw new Error('Native task belongs to another device login.')
     return structuredClone(value)
   }
-  start(input: { grant: SignedNativeRuntimeRunGrant; query: string; approvals?: ApprovalService; emit(event: RuntimeStreamEvent): void }): NativeCodexHostRun {
+  start(input: { grant: SignedNativeRuntimeRunGrant; pollStarted?: number; query: string; approvals?: ApprovalService; remoteSubmitted?():boolean; onReadOnlyFallback?(): void; emit(event: RuntimeStreamEvent): void }): NativeCodexHostRun {
     if (this.closed) throw new Error('Native device login is closed.')
+    const pollStarted = input.pollStarted ?? performance.now()
     let lease = this.verify(input.grant)
+    let deadline = nativeLeaseDeadline(lease.payload, this.now(), pollStarted)
+    const remaining = () => nativeLeaseRemaining(deadline, this.now())
+    const assertTimeLeft = () => {
+      if (remaining() <= 0) throw new Error('Expired native task lease.')
+    }
+    const assertLive = () => {
+      assertTimeLeft()
+      this.verify(lease)
+    }
     const grant = structuredClone(lease.payload), boundary = nativeRuntimeGrantBoundary(grant)
     if (!input.query.trim() || input.query.length > 256_000 || nativeRuntimeRequestDigest(input.query) !== grant.requestDigest) throw new Error('Native task prompt does not match its grant.')
     if (this.active.has(grant.runId)) throw new Error('Native task is already active.')
     const controller = new AbortController()
     const timeoutMs = this.options.controlTimeoutMs ?? 10_000
     const startupMs = this.options.startupTimeoutMs ?? 30_000
+    const graceMs = this.options.checkGraceMs ?? 10_000, startedAt = this.now()
     const bounded = async <T>(operation: Promise<T>, limit = timeoutMs): Promise<T> => {
       let timer: ReturnType<typeof setTimeout> | undefined
-      try { return await Promise.race([operation, new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('Native host operation timed out.')), limit) })]) }
+      try { return await Promise.race([operation, new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new NativeHostTimeout()), limit) })]) }
       finally { clearTimeout(timer) }
     }
     let driver: CodexRuntimeDriver | undefined, handle: RuntimeSubmitHandle | undefined, owned: CodexOwnedProcess | undefined
@@ -174,20 +244,25 @@ export class NativeCodexHost {
     let workspace: string | undefined, baseline: NativeCodexDeviceBinding | undefined
     let expiry: ReturnType<typeof setTimeout> | undefined
     let settled = false, checking = false, authorityLost = false, cancelRequested = false, claimed = false, modelDispatched = false, launchPending = false
-    let resident: Resident|undefined
-    let terminal: RuntimeStreamEvent | undefined, toolEffects = false, toolError = false
+    let reused=false, beforeDispatchMs:number|undefined
+    const markDispatch=()=>{
+      modelDispatched=true
+      beforeDispatchMs??=Math.max(0,this.now()-startedAt)
+    }
+    let resident: Resident|undefined, launchInputsChanged = false
+    let terminal: RuntimeStreamEvent | undefined, toolErrors = 0
     controller.signal.addEventListener('abort', () => { if (owned) void owned.stop().catch(() => undefined) }, { once: true })
     let interruption='session-closed'
     const stop = () => { if(settled)return; authorityLost = true; controller.abort(); if (handle) void handle.forceTerminate?.().catch(() => undefined) }
-    const scheduleExpiry = () => { clearTimeout(expiry); expiry = setTimeout(()=>{interruption="lease-expired";stop()}, Math.max(1, Date.parse(lease.payload.expiresAt) - this.now())) }
+    const scheduleExpiry = () => { clearTimeout(expiry); expiry = setTimeout(()=>{interruption="lease-expired";stop()}, Math.max(1, Math.ceil(remaining()))) }
     let validation='access'
     const check = async (): Promise<NativeCodexDeviceBinding> => {
       controller.signal.throwIfAborted()
-      this.verify(lease)
+      assertLive()
       validation='access'
       const current = structuredClone(await bounded(this.options.binding(structuredClone(lease.payload), controller.signal)))
       controller.signal.throwIfAborted()
-      this.verify(lease)
+      assertLive()
       const fields = ['connectionId', 'bindingRevision', 'credentialGeneration', 'agentId', 'workspaceRef', 'permissionMode', 'runtimeVersion', 'binaryDigest', 'permissionProfileId', 'permissionProfileDigest', 'nativeModelId'] as const
       const changed=fields.find(key=>current[key]!==grant[key])
       if ((current.harness ?? 'codex') !== grant.harness || !current.enabled || changed) {
@@ -202,37 +277,56 @@ export class NativeCodexHost {
       }
       validation='workspace'
       if(!isAbsolute(current.workspace))throw new Error('Invalid native workspace.')
-      if(baseline && (baseline.workspaceGrantId!==current.workspaceGrantId || baseline.launchEnvironment!==current.launchEnvironment)) throw new Error('Native launch scope changed.')
+      if(current.unattended && (grant.permissionMode!=='workspace-write' || (grant.harness==='claude-code'&&current.unattended!=='full')))throw new Error('Invalid unattended native scope.')
+      if(baseline && (baseline.workspaceGrantId!==current.workspaceGrantId || baseline.launchEnvironment!==current.launchEnvironment || baseline.unattended!==current.unattended)) throw new Error('Native launch scope changed.')
       const canonical = await bounded(realpath(current.workspace))
       if (canonical !== resolve(current.workspace) || workspace && workspace !== canonical) throw new Error('Native workspace identity changed.')
       controller.signal.throwIfAborted()
+      assertTimeLeft()
+      // Only a turn already dispatched may finish on the old installation.
+      if (current.stale) {
+        if (!modelDispatched) {
+          validation='runtime'
+          throw new Error('Native installation changed before turn start.')
+        }
+        launchInputsChanged = true
+      }
       workspace = canonical
       return structuredClone(current)
     }
-    // Retry only local resource contention, before a worker or CLI can be started.
-    // Every check goes through the original lease, grant and path validation.
-    const preflight = async () => {
-      try { return await check() }
-      catch(error) {
-        const cause=error as NodeJS.ErrnoException & {errcode?:number}
-        const busy=['EAGAIN','EBUSY','EINTR','SQLITE_BUSY','SQLITE_LOCKED'].includes(cause?.code??'')
-          || cause?.code==='ERR_SQLITE_ERROR' && (cause.errcode===5||cause.errcode===6)
-        if(!busy)throw error
-        await delay(100,undefined,{signal:controller.signal})
-        return check()
+    // A busy moment is not a decision. Before a check decides what may run, it asks
+    // again a bounded number of times. Every attempt goes through the original lease,
+    // grant and path validation, and anything that is not contention is reported at once.
+    const verifiedCheck = async (): Promise<NativeCodexDeviceBinding> => {
+      for (let attempt = 0; ; attempt++) {
+        try { return await check() }
+        catch (error) {
+          if (attempt >= 2 || !isNativeContention(error)) throw error
+          await delay(100, undefined, { signal: controller.signal })
+        }
       }
     }
+    const preflight = () => verifiedCheck()
     let authorizedLaunch: NativeCodexDeviceBinding | undefined
     const authorize: CodexRuntimeOptions['authorize'] = async (scope, action, signal, approval) => {
       signal.throwIfAborted()
-      const verified = await check()
+      // In particular the check that carries an owner's approval: contention here
+      // would otherwise be reported to the CLI as a refusal.
+      const verified = await verifiedCheck()
       if (scope.workspace !== workspace || scope.agentId !== grant.agentId || scope.systemSessionId !== grant.systemSessionId) throw new Error('Native driver scope mismatch.')
       if (action==='create'||action==='resume') authorizedLaunch=verified
-      if (action==='turn') modelDispatched=true
+      if (action==='turn') markDispatch()
       if (action === 'approval') {
-        if (!approval || approval.params.networkApprovalContext || approval.params.additionalPermissions) throw new Error('Native grant cannot expand network or filesystem scope.')
-        if (approval.method === 'item/commandExecution/requestApproval') {
-          const cwd = approval.params.cwd ?? approval.item.cwd
+        if (!approval) throw new Error('Native approval is missing.')
+        const { method, params } = approval
+        // Network access, or a path beyond the folder, is granted by the owner one run at a
+        // time, and only where SynBeat defined the sandbox. A read-only turn never escalates.
+        const beyond = method === 'item/permissions/requestApproval' || Boolean(params.networkApprovalContext || params.additionalPermissions)
+        if (beyond && (!this.options.ownerMayExpandSandbox || grant.permissionMode !== 'workspace-write')) throw new Error('Native grant cannot expand network or filesystem scope.')
+        if (method === 'item/permissions/requestApproval') {
+          if (typeof params.cwd !== 'string' || !isAbsolute(params.cwd) || !inside(workspace!, await bounded(realpath(params.cwd)))) throw new Error('Native command left the workspace.')
+        } else if (method === 'item/commandExecution/requestApproval') {
+          const cwd = params.cwd ?? approval.item.cwd
           if (typeof cwd !== 'string' || !isAbsolute(cwd) || !inside(workspace!, await bounded(realpath(cwd)))) throw new Error('Native command left the workspace.')
         } else {
           const changes = approval.item.changes
@@ -241,11 +335,13 @@ export class NativeCodexHost {
         }
       }
       signal.throwIfAborted()
+      assertTimeLeft()
     }
     const done = Promise.resolve().then(async (): Promise<RuntimeTurnResult> => {
       let result: RuntimeTurnResult = { outputText: '', error: 'Native execution did not complete.' }
       let outcome: NativeAttemptOutcome = 'failed'
       let phase = 'binding validation'
+      let readOnlyFallback = false
       try {
         input.emit({ type: 'run.started', runId: grant.runId, source: grant.harness, payload: { task: input.query } })
         try { baseline = await preflight() }
@@ -254,11 +350,15 @@ export class NativeCodexHost {
           throw error
         }
         // Local consent and proxy changes restart the worker without discarding the saved conversation.
-        const launchScope=JSON.stringify([baseline.workspaceGrantId,baseline.launchEnvironment])
+        const launchScope=JSON.stringify([baseline.workspaceGrantId,baseline.launchEnvironment,
+          grant.runtimeVersion,grant.binaryDigest,grant.permissionProfileDigest,grant.nativeModelId,grant.instructionsDigest])
         const key=this.options.journal.sessionKey(grant,workspace!)
         phase = 'worker-quarantined'
         for(const idle of this.idle.values()){
-          if((idle.key!==key||idle.launchScope!==launchScope) && (idle.workspace===workspace||idle.agent===grant.agentId)) await bounded(this.retire(idle))
+          // After sleep a delivery may run before the idle timer callback.
+          if(idle.workspace!==workspace&&idle.agent!==grant.agentId)continue
+          if(idle.key!==key||idle.launchScope!==launchScope||!idle.parked||idle.parked.expires<=this.now())
+            await bounded(this.retire(idle))
         }
         for(const [stopping,worker] of this.retiring){
           if(worker.agent===grant.agentId||worker.workspace===workspace)await bounded(stopping)
@@ -273,19 +373,27 @@ export class NativeCodexHost {
           this.options.journal.saveSession(grant,session.sessionKey,ref)
           if(history)this.options.historyStarted?.(grant.agentId,grant.systemSessionId,ref.id)
         }
-        // The original client may append turns after every handoff. Reopen disk state on the next send.
-        if(this.options.idleMs&&!history){
+        // Reuse avoids process start, model discovery and MCP initialization.
+        // Imported conversations still release their writer on blur.
+        // A Codex thread has one writer at a time, which Codex itself enforces, and the
+        // hand-off check reads that lock. A Claude Code transcript has none: a terminal
+        // may have reopened an imported chat, so every turn of such a chat starts fresh
+        // and checks that first.
+        if(this.options.idleMs&&(grant.harness==='codex'||!history)){
           resident=this.idle.get(key)
-          if(resident)this.detach(resident)
+          if(resident){
+            reused=!!(resident.codex||resident.claude.worker)
+            this.detach(resident)
+          }
           else resident={key,launchScope,agent:grant.agentId,workspace:workspace!,created:this.now(),claude:{}}
         }
         if (grant.harness === 'claude-code') {
           if (!this.options.claude || !input.approvals || grant.runId.startsWith('native-compact-')) throw new Error('Claude Code task unavailable.')
-          phase = 'Claude Code execution'
+          phase = 'execution'
           const previousWorker=resident?.claude.worker
           const outputText = await this.options.claude({ resident:resident?.claude, previous:session.reference,
             saveSession:saveReference, binding: baseline, grant, query: input.query, signal: controller.signal,
-            approvals: input.approvals, check, emit: input.emit, writing: () => { modelDispatched = true } })
+            approvals: input.approvals, check, emit: input.emit, writing: markDispatch })
           if(resident?.claude.worker&&!previousWorker)this.observe(resident,resident.claude.worker.exited)
           await check()
           terminal = { type: 'run.completed', runId: grant.runId, source: grant.harness, finalText: outputText }
@@ -301,12 +409,16 @@ export class NativeCodexHost {
             if(!session.reference||cached.reference.id!==session.reference.id)throw Error('Native reference changed.')
             driver=cached.driver;owned=cached.owned;reference=cached.reference
           }else{
+          // The journal has already verified ownership. Re-enter the saved ID
+          // with today's launch options, never replay the original fork request.
+          const savedId=session.reference?.id
           driver = new CodexRuntimeDriver({
             connectionId: grant.connectionId, ownerId: String(grant.ownerUserId), hostId: grant.nodeId,
-            permissionMode: grant.permissionMode, permissionProfile: { id: grant.permissionProfileId, digest: grant.permissionProfileDigest },
-            history,model: grant.nativeModelId, instructions: baseline.instructions, approvals: this.options.approvals,
+            permissionMode: grant.permissionMode, permissionProfile: { id: grant.permissionProfileId, digest: grant.permissionProfileDigest, inlineSandbox:grant.permissionProfileId==='synbeat_native', allowReadOnlyFallback:process.platform==='win32', unattended:baseline.unattended },
+            history:savedId?{id:savedId,mode:'resume'}:history,model: grant.nativeModelId, instructions: baseline.instructions, approvals: this.options.approvals,
             currentApprovals:()=>{if(!gate.current)throw Error('Idle Codex session');return gate.current.approvals},
-            controlTimeoutMs: timeoutMs, startupTimeoutMs: startupMs, authorize:async(...args)=>{
+            controlTimeoutMs: timeoutMs, startupTimeoutMs: startupMs,
+            authorize:async(...args)=>{
               if(!gate.current)throw Error('Idle Codex session')
               await gate.current.authorize(...args)
             },
@@ -316,7 +428,7 @@ export class NativeCodexHost {
               const binding = authorizedLaunch
               authorizedLaunch=undefined
               controller.signal.throwIfAborted()
-              this.verify(lease)
+              assertLive()
               if(!binding)throw Error('Missing native launch authorization.')
               launchPending = true
               const starting = this.options.launch(binding, structuredClone(lease.payload), resident ? signal : AbortSignal.any([controller.signal, signal]))
@@ -339,7 +451,6 @@ export class NativeCodexHost {
           reference = await driver.createSession({
             systemSessionId: grant.systemSessionId, workspace,
             agentConfig: { id: grant.agentId, name: 'Native Agent', harnessKind: 'codex', harnessConfig: { kind: 'codex' }, llmProvider: '', llmModel: '', capabilities: [], createdBy: String(grant.ownerUserId), createdAt: grant.issuedAt },
-            ...(session.reference ? { runtimeSession: session.reference } : {}),
           })
           if(resident&&owned){
             resident.codex={driver,owned,reference,gate}
@@ -347,65 +458,87 @@ export class NativeCodexHost {
           }
           saveReference(reference)
           }
+          // Without Windows sandbox setup Codex can only offer a read-only session.
+          // Keep the original grant and thread ID. Re-negotiate on the next user turn.
+          readOnlyFallback = driver.isReadOnlyFallback(reference)
+          if (readOnlyFallback) input.onReadOnlyFallback?.()
           phase = 'turn authorization'
           // submit/compact authorizes this turn immediately before sending it.
           controller.signal.throwIfAborted()
-          this.verify(lease)
+          assertLive()
           if (cancelRequested) throw new Error('Native startup was cancelled.')
           handle = compact ? driver.startCompaction(reference) : driver.submit(reference, { query: input.query })
           phase = 'execution'
           if (controller.signal.aborted) await handle.forceTerminate?.()
           for await (const event of handle.events) {
-            if (event.type === 'tool_started' || event.type === 'tool_call') toolEffects = true
-            if (event.type === 'tool_result' && event.isError) toolError = true
+            if (event.type === 'tool_result' && event.isError) toolErrors++
             if (['run.completed', 'run.failed', 'run.cancelled'].includes(event.type)) { terminal = event; continue }
             if (event.type === 'run.started') continue
             // Expose the Hub task identity, never the driver's private per-turn UUID.
             input.emit({ ...event, runId: grant.runId })
           }
           result = await handle.result
+          if(terminal?.type==='run.failed'){
+            const failure=parseNativeFailure(terminal.code)
+            result={...result,error:nativeFailureCode(grant.harness,failure?.tool===grant.harness?failure.reason:'turn')}
+          }
+          // The turn's own status is the outcome. A tool that failed, was declined or
+          // is still running reports on that item alone; Codex says so for a failed
+          // item, and a command may outlive its turn. Unconfirmed effects remain a
+          // review only when the turn itself did not complete under live authority.
           outcome = !modelDispatched && terminal?.type==='run.failed' ? 'failed'
-            : !authorityLost && terminal?.type === 'run.completed' && !result.error && !toolError ? 'completed'
-            : !authorityLost && terminal?.type === 'run.cancelled' && !toolEffects ? 'cancelled' : 'unknown'
+            : !authorityLost && terminal?.type === 'run.completed' && !result.error ? 'completed'
+            : !authorityLost && terminal?.type === 'run.cancelled' && !terminal.unconfirmedTools ? 'cancelled' : 'unknown'
         }
       } catch (error) {
+        if(phase==='journal claim' && error instanceof NativeConversationMismatch)phase='conversation scope'
         outcome = modelDispatched ? 'unknown' : cancelRequested && !authorityLost ? 'cancelled' : 'failed'
-        result = { outputText: '', error: !modelDispatched&&error instanceof ClaudeSessionConflict?error.message:
-          phase==='binding validation'?'Native preflight failed: '+(error instanceof Error&&error.message==='Native host operation timed out.'?'timeout':validation):
-          phase==='worker-quarantined'?'Native worker quarantined':'Native ' + phase + ' failed; no automatic replay.' }
+        const failure=(reason:Parameters<typeof nativeFailureCode>[1])=>nativeFailureCode(grant.harness,reason)
+        result = { outputText: '', error: error instanceof NativeToolError&&error.tool===grant.harness?error.publicCode:
+          !modelDispatched&&error instanceof CodexStartupError?failure(error.reason==='busy'?'busy':'sandbox'):
+          !modelDispatched&&error instanceof CodexRpcError&&error.writerBusy?failure('busy'):
+          phase==='conversation scope'?'Native preflight failed: conversation':
+          phase==='binding validation'?'Native preflight failed: '+(error instanceof NativeHostTimeout?'timeout':validation):
+          phase==='worker-quarantined'?'Native worker quarantined':failure(phase==='execution'?'turn':phase==='runtime startup'?'start':'binding') }
       } finally {
         settled=true
         clearTimeout(expiry); clearInterval(watcher)
         if(resident?.codex)resident.codex.gate.current=undefined
         const hasWorker=resident&&(resident.codex||resident.claude.worker)
-        const keep=hasWorker&&outcome==='completed'&&!authorityLost&&!cancelRequested&&!controller.signal.aborted&&!resident!.dead
+        const keep=hasWorker&&!readOnlyFallback&&outcome==='completed'&&!authorityLost&&!cancelRequested&&!controller.signal.aborted&&!launchInputsChanged&&!resident!.dead
         if(keep)owned=undefined
         controller.abort()
+        // Whether the process tree was confirmed stopped decides what a result awaiting
+        // review holds: the agent and the folder while it was not, only this chat once it was.
+        let unconfirmedStop = false
         try {
           if(!keep){
             if(resident&&hasWorker)await bounded(this.retire(resident))
             else { if(driver&&reference)await driver.closeSession(reference);if(owned)await bounded(owned.stop()) }
           }
         }
-        catch { outcome = 'unknown'; result = { ...result, error: 'Native process termination was not confirmed.' } }
-        if (launchPending) outcome = 'unknown'
+        catch { outcome = 'unknown'; unconfirmedStop = true; result = { ...result, error: 'Native process termination was not confirmed.' } }
+        // A launcher that answered late may have started a process nobody owns.
+        if (launchPending) { outcome = 'unknown'; unconfirmedStop = true }
         try {
-          if (claimed) this.options.journal.finish(grant.runId, outcome)
-          else if (phase==='binding validation' && !modelDispatched && !launchPending && (outcome==='failed'||outcome==='cancelled'))
+          if (claimed) this.options.journal.finish(grant.runId, outcome, unconfirmedStop)
+          else if ((phase==='binding validation'||phase==='conversation scope') && !modelDispatched && !launchPending && (outcome==='failed'||outcome==='cancelled'))
             this.options.journal.rejectBeforeStart(grant,outcome)
         }
         catch { outcome = 'unknown'; result = { ...result, error: 'Native attempt journal could not confirm completion.' } }
         finally {
-          if(keep&&resident&&(outcome!=='completed'||!this.park(resident,grant)))await this.retire(resident).catch(()=>undefined)
+          if(keep&&resident&&(outcome!=='completed'||!this.park(resident,grant,!baseline?.history&&input.remoteSubmitted?.()===true)))await this.retire(resident).catch(()=>undefined)
           this.active.delete(grant.runId)
         }
       }
-      if (outcome === 'unknown') {
-        // Persist only a bounded diagnostic category. CLI errors may contain user data.
-        const reason = authorityLost ? interruption : cancelRequested ? 'cancelled' : toolError ? 'tool-error'
-          : terminal?.type==='run.failed' ? 'runtime-failed' : 'unconfirmed'
+      // Review is an outcome, not a cause. A tool that reported an error is a known
+      // result and is never the reason. Keep a safe adapter diagnostic when available.
+      const failure=parseNativeFailure(result.error)
+      const reason = authorityLost ? interruption : cancelRequested ? 'cancelled' : terminal?.type==='run.failed' ? 'runtime-failed' : 'unconfirmed'
+      if (outcome === 'unknown' && (authorityLost||cancelRequested||failure?.tool!==grant.harness))
         result = { ...result, error: 'Native review required: '+reason }
-      }
+      this.diagnostic({ type: 'outcome', runId: grant.runId, harness: grant.harness, outcome, reason: outcome === 'unknown' ? reason : outcome,
+        durationMs: this.now() - startedAt, toolErrors, reused, ...(beforeDispatchMs===undefined?{}:{beforeDispatchMs}) })
       if (outcome === 'completed' && terminal?.type === 'run.completed') input.emit({ ...terminal, runId: grant.runId })
       else if (outcome === 'cancelled') { result = { outputText: result.outputText, ...(reference ? { runtimeSessionId: reference.id } : {}) }; input.emit({ type: 'run.cancelled', runId: grant.runId, source: grant.harness, reason: 'Native task cancelled.' }) }
       else input.emit({ type: 'run.failed', runId: grant.runId, source: grant.harness, message: result.error || 'Native execution failed.', code: 'native_host_failed', retryable: false })
@@ -413,26 +546,49 @@ export class NativeCodexHost {
     })
     this.active.set(grant.runId, { abort: stop, done })
     scheduleExpiry()
+    let contentionSince: number | undefined
     const watcher = setInterval(() => {
       // The initial check is already bounded. Avoid a competing check on cold startup.
       if (!baseline || checking || controller.signal.aborted) return
       checking = true
-      void check().catch(error=>{
-        if(!controller.signal.aborted)interruption=error instanceof Error&&error.message==='Native host operation timed out.'?'check-timeout':'check-failed'
+      const began = performance.now()
+      void check().then(() => {
+        contentionSince = undefined
+        // A check that takes this long is the first sign of a disk or a process under
+        // pressure. It is harmless so far; record it, so that its cost is known.
+        const took = performance.now() - began
+        if (took >= slowCheckMs) this.diagnostic({ type: 'check', runId: grant.runId, harness: grant.harness, outcome: 'slow', timeout: false, sinceMs: Math.round(took) })
+      }, error => {
+        if (controller.signal.aborted) return
+        // Contention and a slow local read are not authority decisions. Ride them out
+        // for a bounded time, measured from the first failure of a row, so one busy
+        // moment never ends authorized work. Everything else stops the run at once.
+        const timeout = error instanceof NativeHostTimeout
+        const run = { runId: grant.runId, harness: grant.harness }
+        if (timeout || isNativeContention(error)) {
+          const elapsed = this.now() - (contentionSince ??= this.now())
+          if (elapsed < graceMs) { this.diagnostic({ type: 'check', ...run, outcome: 'transient', timeout, sinceMs: elapsed }); return }
+          this.diagnostic({ type: 'check', ...run, outcome: 'stopped', timeout, sinceMs: elapsed })
+        } else this.diagnostic({ type: 'check', ...run, outcome: 'stopped', timeout: false, sinceMs: 0 })
+        interruption = timeout ? 'check-timeout' : 'check-failed'
         stop()
       }).finally(() => { checking = false })
     }, this.options.checkIntervalMs ?? 1500)
     return {
       runId: grant.runId, result: done,
-      renew: value => {
+      renew: (value, pollStarted = performance.now()) => {
+        // Delivery may overlap process cleanup after a terminal event. There is
+        // no live execution left to renew, and the journal will report the result.
+        if (settled && this.active.has(grant.runId)) return
         if (controller.signal.aborted || !this.active.has(grant.runId)) throw new Error('Native task is no longer renewable.')
-        this.verify(lease) // An expired lease cannot be revived.
+        assertLive() // An expired lease cannot be revived.
         const next = this.verify(value)
         if (nativeRuntimeGrantBoundary(next.payload) !== boundary || Date.parse(next.payload.issuedAt) < Date.parse(lease.payload.issuedAt) || Date.parse(next.payload.expiresAt) <= Date.parse(lease.payload.expiresAt)) throw new Error('Native renewal changed scope or did not extend authority.')
+        deadline = nativeLeaseDeadline(next.payload, this.now(), pollStarted)
         lease = next; scheduleExpiry()
       },
       cancel: async () => { if(settled)return; cancelRequested = true; if (handle) await handle.cancel(); else controller.abort(); await done },
-      steer: async message => { if (settled || !handle || !reference || !driver || cancelRequested) throw new Error('Native task is not ready for steering.'); await driver.sendMessage(reference, handle.runId, message, 'steer') },
+      steer: async message => { if (settled || !handle || !reference || !driver || cancelRequested) throw new Error('Native task is not ready for steering.'); assertLive(); await driver.sendMessage(reference, handle.runId, message, 'steer') },
     }
   }
   async close() {

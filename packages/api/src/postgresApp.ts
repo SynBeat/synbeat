@@ -18,7 +18,9 @@ import {createStoredRoomWorkflowRoutes} from './routes/roomWorkflowsStored.js'
 import {createStoredWorkItemRoutes} from './routes/workItemsStored.js'
 import {createStoredChangeSetRoutes} from './routes/changeSetsStored.js'
 import {createStoredPipelineRoutes} from './routes/pipelineStored.js'
-import {createStoredHubEventRoutes} from './routes/hubEventsStored.js'
+import {createHubEventFeed} from './services/hubEventFeed.js'
+import type {PostgresEventListener} from './services/postgresEventListener.js'
+import type {NodeChannelHub} from './routes/nodeChannelStored.js'
 import {createStoredFollowupRoutes} from './routes/followupsStored.js'
 import { createStoredKnowledgeRoutes } from './routes/knowledgeStored.js'
 import type { BlobBackend } from './storage/blobStore.js'
@@ -62,7 +64,7 @@ import {CatalogArchiveError} from './storage/catalogArchive.js'
 import {createStoredCatalogRoutes,createStoredAgentCatalogRoutes} from './routes/catalogStored.js'
 
 /** Staged PostgreSQL HTTP composition. Not the full Hub entry point or a production switch. */
-export function createPostgresIdentityApp(identity: PostgresIdentityStore, database: PostgresDatabase, blobs: BlobBackend, models?:PostgresModelService,execution?:StoredExecutionAvailability,files?:StoredWorkspaceFilesOptions,tasks?:StoredPrivateTasksOptions,signingEnv:NodeJS.ProcessEnv=process.env) {
+export function createPostgresIdentityApp(identity: PostgresIdentityStore, database: PostgresDatabase, blobs: BlobBackend, models?:PostgresModelService,execution?:StoredExecutionAvailability,files?:StoredWorkspaceFilesOptions,tasks?:StoredPrivateTasksOptions,signingEnv:NodeJS.ProcessEnv=process.env,events?:PostgresEventListener,nodeHub?:NodeChannelHub) {
   const registrationMode = signingEnv.SYNBEAT_REGISTRATION_MODE?.trim() || 'open'
   if (registrationMode !== 'open' && registrationMode !== 'invite-only')
     throw new Error('SYNBEAT_REGISTRATION_MODE must be open or invite-only.')
@@ -111,23 +113,29 @@ export function createPostgresIdentityApp(identity: PostgresIdentityStore, datab
       },
     },
     capabilities: (): ReturnType<typeof defaultHubCapabilities> & Record<string, unknown> => ({ device_file_access:deviceFileAccess, postgres_identity_preview: true, durable_events: true, working_copy_files: true,legacy_context_history:true, agent_home:false, agent_routines:false, runtime_administration:true,
-    unsafe_bypass_allowed:false,shared_private_conversations:true,hub_private_conversations:true,
-    private_execution_control:Boolean(tasks&&models),remote_tool_execution:Boolean(tasks&&models),cloud_permission_modes:Boolean(tasks&&models),
+    unsafe_bypass_allowed:false,shared_private_conversations:true,hub_private_conversations:true,newest_private_history:true,room_activity:Boolean(tasks&&models),
+    private_execution_control:Boolean(tasks&&models),remote_tool_execution:Boolean(tasks&&models),cloud_permission_modes:Boolean(tasks&&models),native_review_scope:Boolean(tasks&&models),
     hub_execution_harnesses:tasks&&models?availableHubHarnesses():[],hub_opencode_conversations:Boolean(tasks&&models),hub_dsh_conversations:Boolean(tasks&&models),hub_device_conversations:deviceAvailable() }),
     // SQL captures avatar invalidations in the same transaction as the account
     // change for every active organization; never broadcast through SQLite wsHub.
     avatarChanged: async () => {} }))
-  app.route('/api/hub/events',createStoredHubEventRoutes(identity,database))
+  // One event feed per app: browsers and phones read it over HTTP and SSE, and the
+  // node channel pushes the same pages to desktop nodes.
+  const hubEvents=createHubEventFeed(database,events)
+  app.route('/api/hub/events',hubEvents.routes(identity))
   app.route('/api/hub/organizations',createStoredExecutionPolicyRoutes(identity,database))
-  app.route('/api/hub/organizations', createPostgresOrganizationRoutes(identity))
+  // A removed member's live phone streams end with the removal, not at their next re-check.
+  app.route('/api/hub/organizations', createPostgresOrganizationRoutes(identity, nodeHub ? member => { nodeHub.relay.revokeOwner(owner => owner.organizationId === member.organizationId && owner.userId === member.userId) } : undefined))
   app.route('/api/hub/direct/contacts',createStoredContactRoutes(identity,database))
   app.route('/api/hub/legacy-conversations',createStoredLegacyContextHistoryRoutes(identity,database,blobs))
   app.route('/api/hub/runtime/notifications',createStoredNotificationRoutes(identity,database))
   const deviceFiles=createStoredDeviceFileRoutes(identity,database,blobs)
   app.route('/api',deviceFiles.nodes)
   app.route('/api/workspace',deviceFiles.workspace)
-  app.route('/api/hub/runtime',createStoredDeviceRoutes(identity,database,signingEnv,()=>Boolean(execution?.cloudAvailable()&&tasks?.available()),deviceFileAccess,models?new PostgresExecutionAuthorizationService(database,models,signingEnv):undefined,blobs,deviceAvailable))
-  app.route('/api',createStoredNativeRuntimeRoutes(identity,database,signingEnv))
+  app.route('/api/hub/runtime',createStoredDeviceRoutes(identity,database,signingEnv,()=>Boolean(execution?.cloudAvailable()&&tasks?.available()),deviceFileAccess,models?new PostgresExecutionAuthorizationService(database,models,signingEnv):undefined,blobs,deviceAvailable,nodeHub?.channels))
+  app.route('/api',createStoredNativeRuntimeRoutes(identity,database,signingEnv,nodeHub))
+  // The node channel uses this app's database and this app's event feed, including when an app is rebuilt around a new pool.
+  if(nodeHub)app.route('/api',nodeHub.routes(identity,database,hubEvents))
   app.route('/api',createStoredAgentDeviceRoutes(identity,database))
   app.route('/api/hub/direct',createStoredDirectRoutes(identity,database,blobs))
   app.route('/api/knowledge', createStoredKnowledgeRoutes(identity, { repository: scope => new PostgresKnowledgeStore(database,scope), blobs }))

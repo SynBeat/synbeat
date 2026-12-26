@@ -40,8 +40,11 @@ export class LocalRuntimeApprovals implements ApprovalService {
     if (input.sessionId !== this.sessionId || this.decisions.size >= 32 || !Number.isSafeInteger(input.timeoutMs) || input.timeoutMs < 1) throw new Error('Invalid native approval scope.')
     const created = this.local.create(this.sessionId, structuredClone(input), this.lifetime.signal, Math.min(input.timeoutMs, 300_000))
     this.decisions.set(created.request.id, created.decision.then(allowed => allowed ? 'approved' : 'rejected'))
-    // Native host validates the filesystem/network boundary before requesting approval.
-    if(this.mode()==='full')this.local.decide(created.request.id,'approved')
+    // "Allow within scope" approves what the sandbox of the turn already permits. Network
+    // access and paths beyond the folder are the owner's own decision each time, so that
+    // the promise of that mode holds: folder and sandbox limits still apply.
+    const beyondSandbox=created.request.toolName==='codex.network'||created.request.toolName==='codex.permissions'
+    if(this.mode()==='full'&&!beyondSandbox)this.local.decide(created.request.id,'approved')
     else this.changed?.()
     void created.decision.then(()=>this.changed?.())
     return structuredClone(created.request)

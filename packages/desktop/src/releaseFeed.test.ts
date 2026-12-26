@@ -58,6 +58,34 @@ it('exposes only complete verified files and removes invalid downloads', async (
   } finally { await rm(root, {recursive:true,force:true}) }
 })
 
+it('re-resolves redirects and resumes an interrupted stream at the verified byte offset', async () => {
+  const root=await mkdtemp(join(tmpdir(),'synbeat-range-'))
+  try{
+    const request=vi.fn().mockResolvedValueOnce(Response.redirect('https://cdn.example.test/old'))
+      .mockResolvedValueOnce(new Response('ab'))
+      .mockResolvedValueOnce(Response.redirect('https://cdn.example.test/fresh'))
+      .mockResolvedValueOnce(new Response('c',{status:206,headers:{'content-range':'bytes 2-2/3'}}))
+    const result=await download(select(feed)!,root,new AbortController().signal,vi.fn(),request)
+    expect(await readFile(result,'utf8')).toBe('abc')
+    expect(String(request.mock.calls[2][0])).toBe(select(feed)!.url)
+    for(const [,init] of request.mock.calls.slice(2))expect(init).toMatchObject({headers:{Range:'bytes=2-'},credentials:'omit',redirect:'manual'})
+  }finally{await rm(root,{recursive:true,force:true})}
+})
+it.each(['restart','resume','wrong offset'])('handles a cached partial download safely on %s', async mode=>{
+  const root=await mkdtemp(join(tmpdir(),'synbeat-cache-')), cache=join(root,'cache')
+  try{
+    const stop=new AbortController(), update=select(feed)!
+    await expect(download(update,root,stop.signal,()=>stop.abort(),vi.fn().mockResolvedValue(new Response('ab')),cache)).rejects.toThrow()
+    expect(await readdir(cache)).toEqual([update.sha256+'.part'])
+    const request=vi.fn().mockResolvedValue(new Response(mode==='restart'?'abc':'c',{status:mode==='restart'?200:206,
+      headers:{'content-range':mode==='wrong offset'?'bytes 1-2/3':'bytes 2-2/3'}}))
+    const pending=download(update,root,new AbortController().signal,vi.fn(),request,cache)
+    if(mode==='wrong offset')await expect(pending).rejects.toThrow('Invalid update range')
+    else expect(await readFile(await pending,'utf8')).toBe('abc')
+    expect(request.mock.calls[0][1].headers).toEqual({Range:'bytes=2-'})
+    expect(await readdir(cache)).toEqual([])
+  }finally{await rm(root,{recursive:true,force:true})}
+})
 it('requires the pinned signer and authenticates every byte', () => {
   const { publicKey, privateKey } = generateKeyPairSync('ed25519')
   const payload = JSON.stringify(feed)

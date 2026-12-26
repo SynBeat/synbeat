@@ -135,7 +135,7 @@ describe('Team native session residency', () => {
   })
 
   it('uses bounded server defaults and rejects invalid environment values', () => {
-    expect(nativeSessionPolicy({})).toEqual({ idleMs: 600_000, maxLifetimeMs: 28_800_000, maxSessions: 32 })
-    expect(nativeSessionPolicy({ SYNBEAT_SESSION_IDLE_SECONDS: '-1', SYNBEAT_SESSION_MAX_LIFETIME_SECONDS: 'NaN', SYNBEAT_SESSION_MAX_RESIDENT: '99999' })).toEqual({ idleMs: 600_000, maxLifetimeMs: 28_800_000, maxSessions: 1024 })
+    expect(nativeSessionPolicy({})).toEqual({ idleMs: 1_800_000, maxLifetimeMs: 28_800_000, maxSessions: 32 })
+    expect(nativeSessionPolicy({ SYNBEAT_SESSION_IDLE_SECONDS: '-1', SYNBEAT_SESSION_MAX_LIFETIME_SECONDS: 'NaN', SYNBEAT_SESSION_MAX_RESIDENT: '99999' })).toEqual({ idleMs: 1_800_000, maxLifetimeMs: 28_800_000, maxSessions: 1024 })
   })
 })

@@ -10,7 +10,6 @@ import type {BlobBackend} from '../storage/blobStore.js'
 export async function readDirectAttachment(repository:PostgresDirectMessageStore,blobs:BlobBackend,messageId:string,index:number,peerId?:string){
   const file=await repository.attachment(messageId,index,peerId),bytes=await blobs.get(file.ref,20*1024*1024)
   if(!bytes||bytes.length!==file.size||createHash('sha256').update(bytes).digest('hex')!==file.sha256)throw new CollaborationStoreError(404,'附件不存在或完整性校验失败。')
-  await repository.attachment(messageId,index,peerId)
   return {file,bytes}
 }
 export function createStoredDirectRoutes(identity:IdentityStore,database:PostgresDatabase,blobs:BlobBackend){
@@ -35,7 +34,9 @@ export function createStoredDirectRoutes(identity:IdentityStore,database:Postgre
   })
   router.post('/:userId/messages',async c=>{
     const repository=store(c.get('user')),peer=c.req.param('userId')
-    await repository.authorize(peer)
+    // send() verifies the peer, membership and request identity inside its own
+    // transaction. Reject only a malformed identifier before reading uploads.
+    if(!peer||peer.length>200)throw new CollaborationStoreError(422,'私聊参数无效。')
     let input:unknown,files:File[]=[]
     if(c.req.header('Content-Type')?.includes('multipart/form-data')){
       const form=await c.req.formData()
@@ -47,14 +48,13 @@ export function createStoredDirectRoutes(identity:IdentityStore,database:Postgre
     }else if(c.req.header('Content-Type')?.includes('application/json'))input=await c.req.json()
     else return c.json({detail:'请求格式无效。'},415)
     const body=parse(z.object({message:z.string().max(20000),request_id:z.string().regex(/^[a-zA-Z0-9_-]{16,80}$/).optional()}).strict(),input)
-    const attachments=[]
-    for(const file of files){
+    const attachments=await Promise.all(files.map(async file=>{
       const name=(file.name.split(/[\\/]/).pop()||'attachment.bin').replace(/[\x00-\x1f]/g,'_').slice(0,255)
       const bytes=Buffer.from(await file.arrayBuffer()),stored=await blobs.put('direct','attachment.bin',bytes)
-      attachments.push({name,size:bytes.length,type:file.type||'application/octet-stream',ref:stored.ref,sha256:stored.sha256})
-    }
-    const result=await repository.send(peer,body.message,body.request_id,attachments)
-    return c.json({...result.message,workspace_id:'direct:'+c.req.param('userId')},result.created?201:200)
+      return {name,size:bytes.length,type:file.type||'application/octet-stream',ref:stored.ref,sha256:stored.sha256}
+    }))
+    const result=await repository.send(peer,body.message,body.request_id,attachments,c.get('user').username)
+    return c.json({...result.message,workspace_id:'direct:'+peer},result.created?201:200)
   })
   router.post('/:userId/read',async c=>{
     const body=parse(z.object({message_id:z.string().min(1).max(200)}).strict(),await c.req.json())

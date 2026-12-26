@@ -89,7 +89,8 @@ describe('Codex native RuntimeDriver', () => {
   it.each(['active','different folder'])('refuses to take over a Codex conversation that is %s',async problem=>{
     const f=fixture({history:{id:'source',mode:'resume'}})
     f.setCall(method=>method==='thread/read'?Promise.resolve({thread:{id:'source',cwd:problem==='active'?workspace:resolve('other'),status:{type:problem==='active'?'active':'idle'}}}):undefined)
-    await expect(f.create()).rejects.toThrow('unavailable or active')
+    if(problem==='active')await expect(f.create()).rejects.toMatchObject({reason:'busy'})
+    else await expect(f.create()).rejects.toThrow('unavailable')
     expect(f.calls.some(call=>call.method==='thread/resume'||call.method==='turn/start')).toBe(false)
   })
   it('waits for the native compaction item and matching terminal turn on the resumed thread',async()=>{
@@ -114,6 +115,101 @@ describe('Codex native RuntimeDriver', () => {
     expect(await decision).toEqual({ decision: 'decline' })
     expect(await f.approvals.getPendingRequests('system')).toEqual([])
     f.complete(); await handle.result
+  })
+  it.each(['workspace','full'] as const)('confirms the locally selected unattended %s profile at thread and turn boundaries',async unattended=>{
+    const permissionProfile={id:'synbeat_native',digest:'a'.repeat(64),inlineSandbox:true,unattended}
+    expect(()=>fixture({permissionMode:'read-only',permissionProfile})).toThrow('unattended')
+    const sandbox=unattended==='full'?{type:'dangerFullAccess'}:{type:'workspaceWrite',networkAccess:true,writableRoots:[]}
+    const f=fixture({permissionProfile})
+    f.setCall(method=>method==='thread/start'?Promise.resolve({thread:{id:'thread'},cwd:workspace,approvalPolicy:'never',approvalsReviewer:'user',sandbox}):undefined)
+    await f.create()
+    expect(f.calls[1].params).toMatchObject({approvalPolicy:'never',sandbox:unattended==='full'?'danger-full-access':'workspace-write'})
+    const handle=await f.submit()
+    expect(f.calls.find(c=>c.method==='turn/start')?.params).toMatchObject({approvalPolicy:'never',sandboxPolicy:sandbox})
+    f.complete();await handle.result
+    const mismatch=fixture({permissionProfile})
+    mismatch.setCall(method=>method==='thread/start'?Promise.resolve({thread:{id:'thread'},cwd:workspace,approvalPolicy:'never',approvalsReviewer:'user',
+      sandbox:unattended==='workspace'?{type:'dangerFullAccess'}:{type:'workspaceWrite',writableRoots:[],networkAccess:true}}):undefined)
+    await expect(mismatch.create()).rejects.toThrow('sandbox')
+  })
+  it.each(['read-only','workspace-write'] as const)('shares %s threads without persisting a host-only profile',async permissionMode=>{
+    const f=fixture({permissionMode,permissionProfile:{id:'synbeat_native',digest:'a'.repeat(64),inlineSandbox:true}})
+    const sandbox=permissionMode==='read-only'?{type:'readOnly',networkAccess:false}:
+      {type:'workspaceWrite',writableRoots:[],networkAccess:false}
+    f.setCall(method=>method==='thread/start'?Promise.resolve({thread:{id:'thread'},cwd:workspace,approvalPolicy:'on-request',approvalsReviewer:'user',sandbox}):undefined)
+    await f.create()
+    expect(f.calls[1].params.sandbox).toEqual(permissionMode)
+    expect(f.calls[1].params.runtimeWorkspaceRoots).toEqual([workspace])
+    const handle=await f.submit()
+    expect(f.calls.find(c=>c.method==='turn/start')?.params.sandboxPolicy).toEqual(sandbox)
+    expect(JSON.stringify(f.calls)).not.toContain('synbeat_native')
+    f.complete();await handle.result
+  })
+  it.each(['resume','fork'] as const)('narrows inherited Desktop roots on %s and checks the effective sandbox',async mode=>{
+    for (const ignored of [false,true]) {
+      const f=fixture({history:{id:'original',mode},permissionProfile:{id:'synbeat_native',digest:'a'.repeat(64),inlineSandbox:true}})
+      const extra=resolve('visualizations')
+      f.setCall((method,params)=>{
+        if(method==='thread/read')return Promise.resolve({thread:{id:'original',cwd:workspace}})
+        if(method!=='thread/'+mode)return
+        expect(params.runtimeWorkspaceRoots).toEqual([workspace])
+        const roots=ignored?[workspace,extra]:params.runtimeWorkspaceRoots
+        return Promise.resolve({thread:{id:mode==='fork'?'branch':'original'},cwd:workspace,runtimeWorkspaceRoots:roots,
+          approvalPolicy:'on-request',approvalsReviewer:'user',sandbox:{type:'workspaceWrite',writableRoots:ignored?[extra]:[],
+          networkAccess:false}})
+      })
+      if(ignored)await expect(f.create()).rejects.toMatchObject({reason:'sandbox'})
+      else expect((await f.create()).id).toBe(mode==='fork'?'branch':'original')
+      expect(f.calls.some(c=>c.method==='turn/start')).toBe(false)
+    }
+  })
+  it('keeps a Windows downgrade read-only across turns and re-negotiates when the same thread is restored',async()=>{
+    const f=fixture({permissionProfile:{id:'synbeat_native',digest:'a'.repeat(64),inlineSandbox:true,allowReadOnlyFallback:true}})
+    const readOnly={type:'readOnly',networkAccess:false}
+    const write={type:'workspaceWrite',writableRoots:[],networkAccess:false}
+    f.setCall(method=>method==='thread/start'||method==='thread/resume'?Promise.resolve({
+      thread:{id:'thread'},cwd:workspace,runtimeWorkspaceRoots:[workspace],approvalPolicy:'on-request',approvalsReviewer:'user',
+      sandbox:method==='thread/start'?readOnly:write
+    }):undefined)
+    const ref=await f.create()
+    expect(f.driver.isReadOnlyFallback(ref)).toBe(true)
+    for(const id of ['a','b']){
+      const turn=await f.submit(id)
+      expect(f.calls.at(-1)?.params.sandboxPolicy).toEqual(readOnly)
+      f.command()
+      expect(await f.requestApproval()).toEqual({decision:'decline'})
+      f.notify('item/started',{item:{id:'file',type:'fileChange',changes:[{path:'file.txt'}]}})
+      expect(await f.requestApproval({itemId:'file'},'item/fileChange/requestApproval')).toEqual({decision:'decline'})
+      expect(f.authorize.mock.calls.some(([,action])=>action==='approval')).toBe(false)
+      f.complete();await turn.result
+    }
+    await f.driver.closeSession(ref)
+    const resumed=await f.create(ref)
+    expect(resumed.id).toBe(ref.id)
+    expect(f.calls.find(c=>c.method==='thread/resume')?.params.runtimeWorkspaceRoots).toEqual([workspace])
+    expect(f.driver.isReadOnlyFallback(resumed)).toBe(false)
+    const turn=await f.submit()
+    expect(f.calls.at(-1)?.params.sandboxPolicy).toEqual(write)
+    f.complete();await turn.result
+  })
+  it.each([
+    {allow:false,sandbox:{type:'readOnly',networkAccess:false}},
+    {allow:true,sandbox:{type:'readOnly',networkAccess:true}},
+    {allow:true,sandbox:{type:'readOnly',networkAccess:false,writableRoots:['other']}},
+    {allow:true,sandbox:{type:'readOnly'}},
+    {allow:true,sandbox:{type:'readOnly',networkAccess:false},roots:[workspace,resolve('extra')]},
+  ])('rejects an unverified read-only fallback %j',async({allow,sandbox,roots})=>{
+    const f=fixture({permissionProfile:{id:'synbeat_native',digest:'a'.repeat(64),inlineSandbox:true,allowReadOnlyFallback:allow}})
+    f.setCall(method=>method==='thread/start'?Promise.resolve({thread:{id:'thread'},cwd:workspace,approvalPolicy:'on-request',approvalsReviewer:'user',sandbox,runtimeWorkspaceRoots:roots}):undefined)
+    await expect(f.create()).rejects.toMatchObject({reason:'sandbox'})
+    expect(f.calls.some(c=>c.method==='turn/start')).toBe(false)
+  })
+  it.each([{networkAccess:true},{writableRoots:['other']},{type:'dangerFullAccess'}])('refuses a broader native sandbox %j',async change=>{
+    const f=fixture({permissionProfile:{id:'synbeat_native',digest:'a'.repeat(64),inlineSandbox:true}})
+    f.setCall(method=>method==='thread/start'?Promise.resolve({thread:{id:'thread'},cwd:workspace,approvalPolicy:'on-request',approvalsReviewer:'user',
+      sandbox:{type:'workspaceWrite',writableRoots:[],networkAccess:false,...change}}):undefined)
+    await expect(f.create()).rejects.toThrow('native sandbox')
+    expect(f.calls.some(c=>c.method==='turn/start')).toBe(false)
   })
   it('uses an explicit named profile without mixing legacy sandbox fields, and binds its digest on restore', async () => {
     const permissionProfile = { id: 'synbeat_project', digest: 'a'.repeat(64) }
@@ -216,6 +312,64 @@ describe('Codex native RuntimeDriver', () => {
     expect(f.authorize.mock.calls.filter(call => call[1] === 'approval')).toHaveLength(2)
     f.complete(); await handle.result
   })
+  // The sandbox of a turn keeps network access off and writes inside the folder and its
+  // temporary directory. A tool that needs more asks its owner. What the owner sees has
+  // to say exactly what is asked for; one approval covers one run and is not remembered.
+  it('names the hosts a command asks to reach', async () => {
+    const f = fixture(); await f.create()
+    const handle = await f.submit(); f.command()
+    const decision = f.requestApproval({ networkApprovalContext: { host: 'registry.npmjs.org', protocol: 'https' } })
+    const approval = await pending(f.approvals)
+    expect(approval).toMatchObject({ toolName: 'codex.network', summary: 'Codex requests network access to registry.npmjs.org.' })
+    await f.approvals.approve(approval.id)
+    expect(await decision).toEqual({ decision: 'accept' })
+    f.complete(); await handle.result
+  })
+  it('tells its owner what a command asks beyond the sandbox, and caps how much text it shows', async () => {
+    const f = fixture(); await f.create()
+    const handle = await f.submit(); f.command()
+    const paths = Array.from({ length: 8 }, (_, index) => 'C:\\cache\\' + index)
+    const decision = f.requestApproval({ additionalPermissions: { network: { enabled: true }, fileSystem: { write: paths, read: ['C:\\Users\\me\\.config'] } } })
+    const approval = await pending(f.approvals)
+    expect(approval.toolName).toBe('codex.permissions')
+    expect(approval.summary).toBe('Codex requests network access to any host; read C:\\Users\\me\\.config; write C:\\cache\\0, C:\\cache\\1, C:\\cache\\2, C:\\cache\\3, C:\\cache\\4 and 3 more.')
+    await f.approvals.approve(approval.id)
+    expect(await decision).toEqual({ decision: 'accept' })
+    f.complete(); await handle.result
+  })
+  it('asks its owner for the permissions a tool needs and grants them for this turn only', async () => {
+    const f = fixture(); await f.create()
+    const handle = await f.submit(); f.command()
+    const permissions = { network: { enabled: true }, fileSystem: { write: ['C:\\cache'] } }
+    const decision = f.requestApproval({ itemId: 'tool', startedAtMs: 0, cwd: workspace, permissions }, 'item/permissions/requestApproval')
+    const approval = await pending(f.approvals)
+    expect(approval).toMatchObject({ toolName: 'codex.permissions', summary: 'Codex requests network access to any host; write C:\\cache.' })
+    expect(f.authorize.mock.calls.filter(call => call[1] === 'approval')).toHaveLength(1)
+    await f.approvals.approve(approval.id)
+    expect(await decision).toEqual({ permissions, scope: 'turn' })
+    expect(f.authorize.mock.calls.filter(call => call[1] === 'approval')).toHaveLength(2)
+    // Asking and answering does not disturb the turn.
+    f.complete(); await handle.result
+  })
+  it('grants nothing when the owner refuses, when the turn is read-only, or when nothing recognizable is asked', async () => {
+    const f = fixture(); await f.create()
+    const handle = await f.submit(); f.command()
+    const ask = (params: Record<string, unknown>) => f.requestApproval({ itemId: 'tool', startedAtMs: 0, cwd: workspace, ...params }, 'item/permissions/requestApproval')
+    const refused = ask({ permissions: { network: { enabled: true } } })
+    await f.approvals.reject((await pending(f.approvals)).id)
+    expect(await refused).toEqual({ permissions: {}, scope: 'turn' })
+    const empty = ask({ permissions: {} })
+    expect(await empty).toEqual({ permissions: {}, scope: 'turn' })
+    expect(await f.approvals.getPendingRequests('system')).toEqual([])
+    f.complete(); await handle.result
+    const ro = fixture({ permissionProfile: { id: 'synbeat_native', digest: 'a'.repeat(64), inlineSandbox: true, allowReadOnlyFallback: true } })
+    ro.setCall(method => method === 'thread/start' ? Promise.resolve({ thread: { id: 'thread' }, cwd: workspace, approvalPolicy: 'on-request', approvalsReviewer: 'user', sandbox: { type: 'readOnly', networkAccess: false } }) : undefined)
+    await ro.create()
+    const turn = await ro.submit(); ro.command()
+    expect(await ro.requestApproval({ itemId: 'tool', startedAtMs: 0, cwd: workspace, permissions: { network: { enabled: true } } }, 'item/permissions/requestApproval')).toEqual({ permissions: {}, scope: 'turn' })
+    expect(await ro.approvals.getPendingRequests('system')).toEqual([])
+    ro.complete(); await turn.result
+  })
   it('revalidates the host after a human decision and denies unsupported persistent choices', async () => {
     const f = fixture(); await f.create()
     const handle = await f.submit(); f.command()
@@ -254,6 +408,16 @@ describe('Codex native RuntimeDriver', () => {
     expect(await decision).toEqual({ decision: 'decline' })
     expect(await f.approvals.getPendingRequests('system')).toHaveLength(0)
   })
+  it.each([true, false])('distinguishes confirmed tools from unfinished actions on interrupt (completed=%s)', async completed => {
+    const f = fixture(); await f.create()
+    const handle = await f.submit(), events = collectRuntimeEvents(handle)
+    f.command()
+    if (completed) f.notify('item/completed', { item: { id: 'command', type: 'commandExecution', status: 'completed', exitCode: 0 } })
+    await handle.cancel()
+    const [end] = terminalRuntimeEvents(await events)
+    expect(end.type).toBe('run.cancelled')
+    expect(end.type === 'run.cancelled' && Boolean(end.unconfirmedTools)).toBe(!completed)
+  })
   it('waits for the actual interrupted terminal event, not the interrupt RPC response', async () => {
     const f = fixture(); await f.create(); f.setInterrupt(false)
     const handle = await f.submit(), events = collectRuntimeEvents(handle)
@@ -266,6 +430,19 @@ describe('Codex native RuntimeDriver', () => {
     f.complete('interrupted'); await cancellation
     expect(terminalRuntimeEvents(await events)).toEqual([expect.objectContaining({ type: 'run.cancelled' })])
     const next = await f.submit(); f.complete(); await next.result
+  })
+  it('keeps the confirmed interrupt when the process closes before the RPC acknowledgement',async()=>{
+    const f=fixture(),ref=await f.create()
+    const handle=await f.submit()
+    let reject!: (reason:Error)=>void
+    f.setCall(method=>method==='turn/interrupt'?new Promise((_,fail)=>{reject=fail}):undefined)
+    const stopping=handle.cancel()
+    await tick()
+    f.complete('interrupted')
+    await f.driver.closeSession(ref)
+    reject(Error('process closed'))
+    await expect(stopping).resolves.toBeUndefined()
+    expect(terminalRuntimeEvents(await collectRuntimeEvents(handle))[0].type).toBe('run.cancelled')
   })
   it('does not fabricate cancellation when the native turn completes first', async () => {
     const f = fixture(); await f.create(); f.setInterrupt(false)
@@ -297,7 +474,7 @@ describe('Codex native RuntimeDriver', () => {
     const handle = await f.submit(); f.command(); f.lose()
     const stream = await collectRuntimeEvents(handle)
     expect(stream).toContainEqual(expect.objectContaining({ type: 'tool_result', isError: true, content: expect.stringContaining('unknown') }))
-    expect(terminalRuntimeEvents(stream)).toHaveLength(1)
+    expect(terminalRuntimeEvents(stream)).toEqual([expect.objectContaining({type:'run.failed',code:'native-tool/codex/disconnected'})])
     expect(JSON.stringify(stream)).not.toContain('native secret')
     expect(f.calls.filter(c => c.method === 'turn/start')).toHaveLength(1)
   })

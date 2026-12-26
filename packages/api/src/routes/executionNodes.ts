@@ -45,11 +45,22 @@ export function createExecutionNodeRoutes(db:Parameters<typeof createDesktopMode
     const cursors=body.commandCursors
     if(!cursors||typeof cursors!=='object'||Array.isArray(cursors)||Object.keys(cursors).length>256||Object.entries(cursors).some(([id,value])=>!id||id.length>256||!Number.isSafeInteger(value)||Number(value)<0))throw new HttpError(422,'Invalid per-run command cursors')
     const result=service.poll(node,cursors)
-    return c.json({...result,...(body.file_access?.version===1?{file_requests:files.poll(requireUser(c),node,body.file_access.busy)}:{}),...(body.private_execution?{private_tasks:privateTasks.poll(requireUser(c),node,body.private_execution)}:{}),...(body.tool_execution?{tool_execution:tools.poll(requireUser(c),node,body.tool_execution)}:{}),...(body.native_execution?{native_tasks:nativeTasks.poll(requireUser(c),node,body.native_execution)}:{})},200,{'Cache-Control':'no-store'})})
+    const remoteOwner=body.native_execution&&c.req.header('X-Synbeat-Native-Remote')==='1'?nativeTasks.remoteOwner(requireUser(c),node):undefined
+    // Leave commands for the device's long poll instead of claiming them here.
+    const remote=remoteOwner&&!nativeTasks.remote.waiting(remoteOwner)?nativeTasks.remote.poll(remoteOwner):undefined
+    return c.json({...result,remote,remoteWait:remoteOwner!==undefined,...(body.file_access?.version===1?{file_requests:files.poll(requireUser(c),node,body.file_access.busy)}:{}),...(body.private_execution?{private_tasks:privateTasks.poll(requireUser(c),node,body.private_execution)}:{}),...(body.tool_execution?{tool_execution:tools.poll(requireUser(c),node,body.tool_execution)}:{}),...(body.native_execution?{native_tasks:nativeTasks.poll(requireUser(c),node,body.native_execution)}:{})},200,{'Cache-Control':'no-store'})})
   router.post('/nodes/:nodeId/files/:requestId/input', c => c.json(files.input(requireUser(c), authenticated(c), c.req.param('requestId')), 200, { 'Cache-Control': 'no-store' }))
   router.post('/nodes/:nodeId/files/:requestId/result', async c => {
     const node = authenticated(c)
     return c.json(files.report(requireUser(c), node, c.req.param('requestId'), await boundedJson(c.req.raw, 29 * 1024 * 1024)), 200, { 'Cache-Control': 'no-store' })
+  })
+  router.post('/nodes/:nodeId/native-tasks/remote-wait',async c=>{
+    const owner=()=>nativeTasks.remoteOwner(requireUser(c),authenticated(c))
+    return c.json({remote:await nativeTasks.remote.wait(owner,c.req.raw.signal)},200,{'Cache-Control':'no-store'})
+  })
+  router.post('/nodes/:nodeId/native-tasks/remote/:id',async c=>{
+    const owner=nativeTasks.remoteOwner(requireUser(c),authenticated(c))
+    return c.json(await nativeTasks.remote.answer(owner,c.req.param('id'),await boundedJson(c.req.raw,12*1024*1024)),200,{'Cache-Control':'no-store'})
   })
   router.post('/nodes/:nodeId/native-tasks/:taskId/report',async c=>c.json(nativeTasks.report(requireUser(c),authenticated(c),c.req.param('taskId'),await boundedJson(c.req.raw,1024)),200,{'Cache-Control':'no-store'}))
   router.post('/nodes/:nodeId/native-configurations',async c=>c.json(nativeTasks.prepare(requireUser(c),authenticated(c),await boundedJson(c.req.raw,8192)),200,{'Cache-Control':'no-store'}))

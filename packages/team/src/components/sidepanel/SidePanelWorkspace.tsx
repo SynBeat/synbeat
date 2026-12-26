@@ -22,6 +22,10 @@ export function SidePanelWorkspace({renderBuiltin}:{renderBuiltin:(kind:Builtin)
  }, [panel.active])
  const activeFile=panel.tabs.find(tab=>tab.id===panel.active&&tab.kind==='file') as Extract<import('./context').PanelTab,{kind:'file'}>|undefined
  useEffect(()=>{if(window.matchMedia('(max-width: 760px)').matches)setTreeOpen(false)},[activeFile?.id])
+ // A project preview can keep the original tree mounted alongside it. Preserve
+ // expanded directories and avoid a second trip to the execution device.
+ const projectTree=treeOpen && activeFile?.props.project && panel.tabs.find(tab=>tab.kind==='files')
+ const treeClass='w-[190px] shrink-0 overflow-y-auto border-l border-border p-2 max-[760px]:absolute max-[760px]:inset-y-0 max-[760px]:right-0 max-[760px]:z-10 max-[760px]:w-[240px] max-[760px]:max-w-full max-[760px]:bg-card max-[760px]:shadow-lg'
  const start=<section className="p-4" data-testid="panel-new-tab">
    <h3 className="mb-3 text-sm font-semibold">{localText("Current chat", "当前会话")}</h3>
    <div className="divide-y divide-border overflow-hidden rounded-xl border border-border bg-card">
@@ -54,13 +58,14 @@ export function SidePanelWorkspace({renderBuiltin}:{renderBuiltin:(kind:Builtin)
    {panel.tabs.length>3&&<details className="relative"><summary aria-label={localText("All tabs", "所有标签页")} className="cursor-pointer list-none rounded p-1.5"><ChevronDown className="size-4"/></summary><div className="absolute right-0 top-8 z-20 w-52 rounded-lg border border-border bg-card p-1 shadow-lg">{panel.tabs.map(tab=><button key={tab.id} className="block w-full truncate rounded p-2 text-left text-xs hover:bg-secondary" onClick={e=>{panel.select(tab.id);e.currentTarget.closest('details')?.removeAttribute('open')}}>{tab.title}</button>)}</div></details>}
   </div>
   <div className="relative flex min-h-0 flex-1">
-  <div className="flex min-w-0 flex-1 flex-col">
+  <div className={cn('flex min-w-0 flex-1',!projectTree && 'flex-col')}>
   {!panel.tabs.length&&start}
-  {panel.tabs.map(tab=><div key={tab.id} role="tabpanel" aria-label={tab.title} className={cn('min-h-0 flex-1 overflow-y-auto',panel.active===tab.id?'flex flex-col':'hidden')}>
-   <PanelVisibility visible={panel.active===tab.id}>{tab.kind==='new'?start:tab.kind==='file'?<div className="p-3.5"><FileTab tab={tab}/></div>:tab.kind==='task'?<TaskDetails tab={tab}/>:renderBuiltin(tab.kind)}</PanelVisibility>
+  {panel.tabs.map(tab=><div key={tab.id} role={tab===projectTree?'complementary':'tabpanel'} aria-label={tab===projectTree?localText('File directory','文件目录'):tab.title}
+    className={tab===projectTree?cn(treeClass,'order-last flex min-h-0 flex-col p-0'):cn('min-h-0 flex-1 overflow-y-auto',panel.active===tab.id?'flex flex-col':'hidden')}>
+   <PanelVisibility visible={panel.active===tab.id||tab===projectTree}>{tab.kind==='new'?start:tab.kind==='file'?<div className="p-3.5"><FileTab tab={tab}/></div>:tab.kind==='task'?<TaskDetails tab={tab}/>:renderBuiltin(tab.kind)}</PanelVisibility>
   </div>)}
   </div>
-  {activeFile && treeOpen && <aside aria-label={localText("File directory", "文件目录")} className="w-[190px] shrink-0 overflow-y-auto border-l border-border p-2 max-[760px]:absolute max-[760px]:inset-y-0 max-[760px]:right-0 max-[760px]:z-10 max-[760px]:w-[240px] max-[760px]:max-w-full max-[760px]:bg-card max-[760px]:shadow-lg"><ConversationFiles key={JSON.stringify([activeFile.props.workspaceId,activeFile.props.sessionId||''])} {...activeFile.props} title={activeFile.props.locationLabel || localText("Files", "文件")} treeOnly /></aside>}
+  {activeFile && treeOpen && !projectTree && <aside aria-label={localText("File directory", "文件目录")} className={treeClass}><ConversationFiles key={JSON.stringify([activeFile.props.workspaceId,activeFile.props.sessionId||''])} {...activeFile.props} title={activeFile.props.locationLabel || localText("Files", "文件")} treeOnly /></aside>}
   </div>
  </div>
 }

@@ -39,7 +39,7 @@ export function useMobileDevicePresence(account: string) {
   }, [account])
 }
 
-export function DevicesSettings({ agents, onAgent }: { agents: Record<string, string>; onAgent: (id: string) => void }) {
+export function DevicesSettings({ agents, onAgent, pushedEvents = false }: { agents: Record<string, string>; onAgent: (id: string) => void; /** The Hub pushes events about the computers of this account. */ pushedEvents?: boolean }) {
   const tr = useMessages()
   const [data, setData] = useState<ExecutionDeviceList>()
   const [error, setError] = useState('')
@@ -89,9 +89,16 @@ export function DevicesSettings({ agents, onAgent }: { agents: Record<string, st
       }).catch(reason => { if (!controller.signal.aborted) setError(message(reason)) }).finally(() => { loading = false })
     }
     load()
-    const timer = setInterval(load, 10_000)
-    return () => { controller.abort(); clearInterval(timer) }
-  }, [revision])
+    // The Hub says when a computer of this account is registered, replaced, revoked, or comes online or goes offline. Where it does, the timer
+    // only covers a missed event; where it does not, the timer is the only way to learn of a change.
+    const timer = setInterval(load, pushedEvents ? 60_000 : 10_000)
+    const wake = (event: Event) => {
+      const data = (event as CustomEvent<{ type?: string }>).detail
+      if (data?.type === 'device.changed' || data?.type === 'hub.reconnected') load()
+    }
+    window.addEventListener('synbeat:hub-event', wake)
+    return () => { controller.abort(); clearInterval(timer); window.removeEventListener('synbeat:hub-event', wake) }
+  }, [revision, pushedEvents])
 
   return (
     <div className="space-y-7">

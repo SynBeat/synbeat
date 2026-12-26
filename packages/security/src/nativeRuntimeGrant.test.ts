@@ -1,7 +1,7 @@
 import { createHash, generateKeyPairSync, sign } from 'node:crypto'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import type { NativeRuntimeRunGrant, SignedRunGrant } from '@synbeat/types'
-import { canonicalJson, runGrantPublicKeyPem, nativeRuntimeGrantBoundary, nativeRuntimeInstructionsDigest, nativeRuntimeRequestDigest, signNativeRuntimeRunGrant, verifyNativeRuntimeRunGrant, verifySignedRunGrant } from './index.js'
+import { canonicalJson, runGrantPublicKeyPem, NATIVE_LEASE_CLOCK_SKEW_MS, nativeLeaseDeadline, nativeLeaseRemaining, nativeRuntimeGrantBoundary, nativeRuntimeInstructionsDigest, nativeRuntimeRequestDigest, signNativeRuntimeRunGrant, verifyNativeRuntimeRunGrant, verifySignedRunGrant } from './index.js'
 
 const pair = generateKeyPairSync('ed25519')
 const privateKey = pair.privateKey.export({ type: 'pkcs8', format: 'pem' }).toString()
@@ -39,6 +39,36 @@ describe('native task grants', () => {
     expect(verifyNativeRuntimeRunGrant(signed, '', now)).toBe(false)
     expect(verifyNativeRuntimeRunGrant({ ...signed, extra: 'ignored?' }, publicKey, now)).toBe(false)
     expect(verifyNativeRuntimeRunGrant({ ...signed, payload: { ...signed.payload, nodeEpoch: 'other' } }, publicKey, now)).toBe(false)
+  })
+  it('lets a slow computer accept a lease the Hub has already started, without extending it', () => {
+    // The Hub signed this lease now. The verifying computer's clock reads 9.5 s earlier.
+    const signed = signNativeRuntimeRunGrant({ ...payload(), issuedAt: new Date(now + 9_500).toISOString(), expiresAt: new Date(now + 54_500).toISOString() }, { SYNBEAT_RUN_GRANT_PRIVATE_KEY: privateKey })
+    const skew = NATIVE_LEASE_CLOCK_SKEW_MS
+    expect(verifyNativeRuntimeRunGrant(signed, publicKey, now)).toBe(false)
+    expect(verifyNativeRuntimeRunGrant(signed, publicKey, now, skew)).toBe(true)
+    // Within the tolerance the start does not wait for anything.
+    expect(verifyNativeRuntimeRunGrant(signed, publicKey, now, 9_500)).toBe(true)
+    // A lease from further ahead is not a small clock difference.
+    const farAhead = signNativeRuntimeRunGrant({ ...payload(), issuedAt: new Date(now + skew + 1).toISOString(), expiresAt: new Date(now + skew + 30_000).toISOString() }, { SYNBEAT_RUN_GRANT_PRIVATE_KEY: privateKey })
+    expect(verifyNativeRuntimeRunGrant(farAhead, publicKey, now, skew)).toBe(false)
+    // The signed timestamp remains a hard upper bound even on a fast clock.
+    expect(verifyNativeRuntimeRunGrant(signed, publicKey, now + 54_500, skew)).toBe(false)
+    const deadline = nativeLeaseDeadline(signed.payload, now, performance.now())
+    expect(nativeLeaseRemaining(deadline, now + 45_000)).toBeLessThanOrEqual(0)
+    expect(verifyNativeRuntimeRunGrant(signed, publicKey, now, -1)).toBe(false)
+    expect(verifyNativeRuntimeRunGrant(signed, publicKey, now, Number.NaN)).toBe(false)
+  })
+  it('charges the poll round trip and bounds a rollback by monotonic elapsed time', () => {
+    const clock = vi.spyOn(performance, 'now').mockReturnValue(12_000)
+    try {
+      const grant = { ...payload(), issuedAt: new Date(now + 59_000).toISOString(), expiresAt: new Date(now + 104_000).toISOString() }
+      const deadline = nativeLeaseDeadline(grant, now, 10_000)
+      expect(nativeLeaseRemaining(deadline, now)).toBe(43_000)
+      expect(nativeLeaseRemaining(nativeLeaseDeadline(payload(), now + 29_000, 10_000), now + 29_000)).toBe(1000)
+      clock.mockReturnValue(55_000)
+      expect(nativeLeaseRemaining(deadline, now - 60_000)).toBe(0)
+      expect(() => nativeLeaseDeadline(grant, now, 10_000)).toThrow('lease')
+    } finally { clock.mockRestore() }
   })
   it.each([
     { expiresAt: new Date(now + 60_001).toISOString() }, { expiresAt: new Date(now).toISOString() },

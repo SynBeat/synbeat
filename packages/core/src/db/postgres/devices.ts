@@ -15,6 +15,8 @@ const uuid=(value:unknown):value is string=>typeof value==='string'&&/^[0-9a-f]{
 const label=(value:unknown,max:number):value is string=>typeof value==='string'&&Boolean(value.trim())&&value.length<=max&&!/[\x00-\x1f]/.test(value)
 type Row=Record<string,any>
 export interface DeviceCredential {nodeId:string;epoch:string;token:string}
+/** A device that has been authenticated inside the caller's transaction. */
+export type AuthenticatedDevice={id:string;epoch:string;capabilities:Record<string,unknown>}
 
 /** This registry authenticates device requests; registration alone grants no execution. */
 export class PostgresDeviceStore {
@@ -63,14 +65,16 @@ export class PostgresDeviceStore {
     })
   }
   /** Use this transaction for future claims/reports so revoke cannot race publication. */
-  withDevice<T>(credential:DeviceCredential,work:(c:PoolClient,node:{id:string;epoch:string;capabilities:Record<string,unknown>})=>Promise<T>){
+  withDevice<T>(credential:DeviceCredential,work:(c:PoolClient,node:AuthenticatedDevice)=>Promise<T>){
     credential={...credential}
     return this.transaction(async c=>{const row=await this.authenticate(c,credential);return work(c,{id:row.id,epoch:row.epoch,capabilities:row.capabilities})})
   }
-  heartbeat(credential:DeviceCredential){return this.withDevice(credential,async(c,node)=>{
+  heartbeat(credential:DeviceCredential){return this.withDevice(credential,(c,node)=>this.touch(c,node))}
+  /** Renews the heartbeat inside a transaction that has already authenticated the device. */
+  async touch(c:PoolClient,node:AuthenticatedDevice){
     const row=(await c.query('UPDATE public.execution_devices SET heartbeat_at=clock_timestamp() WHERE id=$1 RETURNING heartbeat_at',[node.id])).rows[0]
     return {heartbeat_at:row.heartbeat_at.toISOString() as string,leaseMs:45000}
-  })}
+  }
   revokeAuthenticated(credential:DeviceCredential){return this.withDevice(credential,async(c,node)=>{
     await c.query('UPDATE public.execution_devices SET revoked_at=clock_timestamp() WHERE id=$1',[node.id])
     return {ok:true as const}

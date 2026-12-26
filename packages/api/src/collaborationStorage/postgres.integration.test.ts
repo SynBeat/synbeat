@@ -477,11 +477,23 @@ describe('PostgreSQL direct text conversations',()=>{
     expect(history.headers.get('cache-control')).toBe('no-store');expect((await history.json()).items).toEqual([expect.objectContaining({id:message.id})])
     expect(await unreads()).toEqual([{sender_user_id:alice.publicId,count:1}])
     const summary=await(await request('/hub/direct/conversations',undefined,'GET',bobToken)).json()
-    expect(summary.items).toEqual([expect.objectContaining({peer_user_id:alice.publicId,latest_message:expect.objectContaining({id:message.id})})])
+    expect(summary.items).toEqual([expect.objectContaining({peer_user_id:alice.publicId,unread:1,latest_message:expect.objectContaining({id:message.id})})])
     expect((await sendText()).status).toBe(200)
     expect((await sendText('changed')).status).toBe(409)
     expect((await owner.query('SELECT 1 FROM public.direct_messages')).rowCount).toBe(1)
     expect((await owner.query("SELECT 1 FROM public.hub_event_outbox WHERE kind='team.direct.message'")).rowCount).toBe(2)
+  })
+  it('rejects unknown peers and self-addressed messages inside the send transaction only',async()=>{
+    const threads=async()=>(await owner.query('SELECT count(*)::int AS n FROM public.direct_threads')).rows[0].n as number
+    const messages=async()=>(await owner.query('SELECT count(*)::int AS n FROM public.direct_messages')).rows[0].n as number
+    const [t,m]=[await threads(),await messages()]
+    expect((await sendText('hi','request-0000000002',aliceToken,'missing-person')).status).toBe(404)
+    expect((await sendText('hi','request-0000000003',aliceToken,alice.publicId)).status).toBe(422)
+    expect((await sendText('hi','request-0000000004',aliceToken,'x'.repeat(201))).status).toBe(422)
+    expect([await threads(),await messages()]).toEqual([t,m])
+    // A malformed identifier fails before any attachment would be stored.
+    const form=new FormData();form.append('message','');form.append('request_id','request-0000000005');form.append('files',new Blob(['x'],{type:'text/plain'}),'x.txt')
+    expect((await fetch(origin+'/api/hub/direct/'+encodeURIComponent('x'.repeat(201))+'/messages',{method:'POST',headers:{Authorization:'Bearer '+aliceToken},body:form})).status).toBe(422)
   })
   it('serializes concurrent writers and deduplicates concurrent retries',async()=>{
     const responses=await Promise.all(Array.from({length:6},()=>sendText()))

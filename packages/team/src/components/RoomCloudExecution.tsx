@@ -5,6 +5,7 @@ import {useEffect,useRef,useState,type ReactNode} from 'react'
 import {ChevronRight} from 'lucide-react'
 import {api,ApiError,type Room,type RoomCloudTask,type RoomCloudControl} from '../api'
 import {isActiveRoomCloudTask as live,workbenchRoomTasks} from '../roomExecutionAuthority'
+import { sameContent } from '../pollGuards'
 import {Button} from './ui/button'
 
 const labels:Record<string,string>={get queued() { return localText("Queued", "排队中") },get preparing() { return localText("Preparing", "准备中") },get running() { return localText("Running", "执行中") },get 'waiting-approval'() { return localText("Awaiting approval", "等待授权") },get cancelling() { return localText("Stopping", "停止中") },get completed() { return localText("Completed", "已完成") },get failed() { return localText("Run failed", "执行失败") },get cancelled() { return localText("Stopped", "已停止") },get interrupted() { return localText("Interrupted", "已中断") },get retrying() { return localText("Waiting to retry", "等待重试") }}
@@ -16,20 +17,26 @@ export function useRoomCloudTasks(roomId:string|undefined,onMessagesChanged:()=>
   const [loadedRoom,setLoadedRoom]=useState<string>()
   const changed=useRef(onMessagesChanged);changed.current=onMessagesChanged
   const previous=useRef(new Map<string,string>())
-  useEffect(()=>{previous.current=new Map();setTasks([]);setAvailable(false);setError('')},[roomId])
+  // The revision of the list last shown for a room. The Hub sends the list again only after it changed.
+  const revision=useRef<{room?:string;value?:string}>({})
+  useEffect(()=>{previous.current=new Map();revision.current={};setTasks([]);setAvailable(false);setError('')},[roomId])
   useEffect(()=>{
     if(!roomId)return
-    const abort=new AbortController();let timer:ReturnType<typeof setTimeout>
+    const abort=new AbortController();let timer:ReturnType<typeof setTimeout>,active=false
     const poll=async()=>{
-      let active=false
       try{
-        const result=await api.roomCloudTasks(roomId,abort.signal)
+        const result=await api.roomCloudTasks(roomId,abort.signal,revision.current.room===roomId?revision.current.value:undefined)
         if(abort.signal.aborted)return
-        // A fast task may finish before the first poll, or while an action
-        // restarts polling. Both cases must refresh the final chat message.
-        if(result.items.some(t=>previous.current.get(t.id)!==t.state&&!live(t)&&t.published_room_message_id))changed.current()
-        previous.current=new Map(result.items.map(t=>[t.id,t.state]));active=result.items.some(live)
-        setLoadedRoom(roomId);setTasks(result.items);setAvailable(result.available);setError('')
+        if(result.revision)revision.current={room:roomId,value:result.revision}
+        // An unchanged answer carries no items: the list and the cadence in use stay as they are.
+        if(!result.unchanged){
+          // A fast task may finish before the first poll, or while an action
+          // restarts polling. Both cases must refresh the final chat message.
+          if(result.items.some(t=>previous.current.get(t.id)!==t.state&&!live(t)&&t.published_room_message_id))changed.current()
+          previous.current=new Map(result.items.map(t=>[t.id,t.state]));active=result.items.some(live)
+          setLoadedRoom(roomId);setTasks(value=>sameContent(value,result.items)?value:result.items);setAvailable(result.available)
+        }
+        setError('')
       }catch(reason){if(!abort.signal.aborted){setAvailable(false);setError(message(reason))}}
       finally{if(!abort.signal.aborted)timer=setTimeout(()=>void poll(),active?1000:5000)}
     }

@@ -7,7 +7,8 @@ export interface IdentityStore {
   register(input: { username: string; email: string; passwordHash: string }): Promise<AuthUserRow>
   resolveIdentity(payload: TokenPayload, requestedOrganization?: string): Promise<{ user: AuthUserRow; membership: AuthMembershipRow }>
   identity(userId: number, organizationId?: string): Promise<IdentityDict>
-  listMembers(userId: number, organizationId: string): Promise<Array<{ user: AuthUserRow; membership: AuthMembershipRow }>>
+  /** Without `status` every membership is returned; a status keeps only those. */
+  listMembers(userId: number, organizationId: string, status?: string): Promise<Array<{ user: AuthUserRow; membership: AuthMembershipRow }>>
   updatePassword(userId: number, expectedHash: string, passwordHash: string): Promise<void>
   updateAvatar(userId: number, avatarDataUrl: string | null): Promise<void>
   adoptLocalAccount(userId: number, email: string, passwordHash: string): Promise<void>

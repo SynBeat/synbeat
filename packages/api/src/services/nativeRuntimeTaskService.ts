@@ -1,7 +1,9 @@
+import {NativeRemoteRelay,type RemoteTarget} from './nativeRemote.js'
 import { randomUUID } from 'node:crypto'
 import { ensureSessionTitle } from './sessionTitle.js'
 import { getRawDatabase, HttpError, type AuthUserRow } from '@synbeat/core'
 import { assertNativeRuntimeRunGrant, canonicalJson, nativeRuntimeRequestDigest, signNativeRuntimeRunGrant } from '@synbeat/security'
+import { NATIVE_DRAFT_SESSION_ID } from '@synbeat/types'
 import type { NativeRuntimeConfiguration, NativeRuntimeRunGrant, NativeRuntimeTask, NativeRuntimeTaskDelivery, NativeRuntimeTaskState, SignedNativeRuntimeRunGrant } from '@synbeat/types'
 import { organizationIdForUser } from '../middleware/auth.js'
 import type { ExecutionNode } from './executionNodeService.js'
@@ -39,6 +41,23 @@ interface TaskRow {
 
 /** Hub control plane for a personal native runtime. No Provider, native login or local path. */
 export class NativeRuntimeTaskService {
+  readonly remote=new NativeRemoteRelay()
+  remoteTarget(user:AuthUserRow,agent:string,session:string):RemoteTarget{
+    const org=this.account(user)
+    if(session!==NATIVE_DRAFT_SESSION_ID)this.session(user,agent,session)
+    const row=this.db.prepare(`SELECT b.connection_id,b.revision,n.id,n.epoch,r.harness_kind,n.heartbeat_at
+      FROM agent_runtime_bindings b JOIN native_runtime_connections r ON r.id=b.connection_id
+      AND r.owner_user_id=b.owner_user_id AND r.organization_id=b.organization_id AND r.revoked_at IS NULL
+      JOIN desktop_execution_nodes n ON n.id=r.node_id AND n.user_id=r.owner_user_id AND n.organization_id=r.organization_id
+      WHERE b.organization_id=? AND b.owner_user_id=? AND b.agent_id=? AND n.revoked=0`).get(org,user.id,agent) as
+      {connection_id:string;revision:number;id:string;epoch:string;harness_kind:RemoteTarget['harness'];heartbeat_at:string}|undefined
+    if(!row||!(Date.parse(row.heartbeat_at)>this.now()-LEASE_MS))throw new HttpError(409,'请确认已连接的电脑在线，且智能体仍使用该连接。')
+    return {organizationId:org,userId:user.id,nodeId:row.id,epoch:row.epoch,connectionId:row.connection_id,bindingRevision:row.revision,harness:row.harness_kind}
+  }
+  remoteOwner(user:AuthUserRow,supplied:ExecutionNode){
+    const node=this.node(user,supplied)
+    return {organizationId:node.organization_id,userId:user.id,nodeId:node.id,epoch:node.epoch}
+  }
   private readonly prepared = new Map<string, { configuration: NativeRuntimeConfiguration; expires: number }>()
   constructor(private readonly options: NativeRuntimeTaskServiceOptions = {}) {}
   private get db() { return getRawDatabase() }

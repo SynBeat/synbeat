@@ -9,11 +9,20 @@ import { dirname, isAbsolute, join, resolve } from 'node:path'
 
 export type CodexInstallation = { kind: 'found'; executable: string; source?: 'desktop' | 'manual' | 'npm' | 'cli' } | { issue?:'timeout'; kind: 'not_found' | 'launcher_only' | 'unverified' | 'configured_missing' }
 
-/** Check native file headers: never execute a PATH shell script to discover its target. */
-export async function nativeExecutable(path: string, platform: NodeJS.Platform): Promise<string | undefined> {
+async function candidateFile(path:string){
   try {
     const canonical = await realpath(path)
-    if (!(await stat(canonical)).isFile()) return
+    if ((await stat(canonical)).isFile()) return canonical
+  } catch { /* Most PATH entries do not contain this tool. */ }
+}
+
+/** Check native file headers: never execute a PATH shell script to discover its target. */
+export async function nativeExecutable(path: string, platform: NodeJS.Platform): Promise<string | undefined> {
+  const file=await candidateFile(path)
+  return file&&readNativeHeader(file,platform)
+}
+async function readNativeHeader(canonical:string,platform:NodeJS.Platform){
+  try {
     await access(canonical, process.platform === 'win32' ? constants.F_OK : constants.X_OK)
     const file = await open(canonical, 'r')
     try {
@@ -51,18 +60,30 @@ async function npmExecutable(manifest: string, platform: NodeJS.Platform, arch: 
 
 const run = promisify(execFile)
 const verification = { windowsHide: true, maxBuffer: 16384 }
+/** How long a positive publisher verification is trusted for an unchanged file. The key
+ * already holds the file's size and change times, so an edited binary is a different key
+ * and is verified again. The clock only decides when the same bytes are read once more:
+ * a message sent after a few idle minutes must not wait for that read, which on Windows
+ * is a signature check of the whole executable. */
+export const signatureTrust = { fresh: 10 * 60_000, valid: 60 * 60_000 } as const
+export function signatureVerdict(age: number): 'valid' | 'refresh' | 'verify' {
+  if (age < signatureTrust.fresh) return 'valid'
+  return age < signatureTrust.valid ? 'refresh' : 'verify'
+}
+// A changed file or a failed refresh blocks immediately, and an expired result must
+// never authorize a launch.
 const verified = new Map<string, number>()
+const signatureKey=(file:string,vendor:string,platform:string,info:import('node:fs').BigIntStats)=>
+  JSON.stringify([file,vendor,platform,...[info.dev,info.ino,info.size,info.ctimeNs,info.mtimeNs].map(String)])
 const verifying = new Map<string, SharedCheck<boolean>>()
 export async function trusted(file: string, platform: NodeJS.Platform, vendor: 'openai' | 'anthropic' = 'openai', signal?:AbortSignal) {
   signal?.throwIfAborted()
   try {
     const info = await stat(file, { bigint: true })
-    const key = JSON.stringify([file, vendor, platform, String(info.ino), String(info.size), String(info.ctimeNs), String(info.mtimeNs)])
+    const key = signatureKey(file,vendor,platform,info)
     const at = verified.get(key)
-    const age = at === undefined ? Infinity : performance.now() - at
-    // Refresh while the current signature is still valid. Never accept a changed
-    // binary, an expired result or a known verification failure.
-    if (age < 30_000) return true
+    const verdict = signatureVerdict(at === undefined ? Infinity : performance.now() - at)
+    if (verdict === 'valid') return true
     let check = verifying.get(key)
     signal?.throwIfAborted()
     if (!check||check.cancelled) {
@@ -72,7 +93,8 @@ export async function trusted(file: string, platform: NodeJS.Platform, vendor: '
       void job.result.then(cleanup,cleanup)
       check=job
     }
-    if(age<60_000){void check.join().catch(()=>undefined);return true}
+    // Refresh while the current signature is still valid.
+    if(verdict==='refresh'){void check.join().catch(()=>undefined);return true}
     return await check.join(signal)
   } catch(error) {
     signal?.throwIfAborted()
@@ -102,9 +124,9 @@ async function verifyPublisher(file:string,platform:NodeJS.Platform,vendor:'open
         ...verification, signal, env: { ...process.env, PSModulePath: join(dirname(ps), "Modules"), SYNBEAT_VERIFY_FILE: file },
       })
     }
-    if (verified.size >= 8) verified.clear()
+    if (!verified.has(key)&&verified.size>=8) verified.delete(verified.keys().next().value!)
     const after = await stat(file, { bigint: true })
-    if (key !== JSON.stringify([file, vendor, platform, String(after.ino), String(after.size), String(after.ctimeNs), String(after.mtimeNs)])) throw Error('Executable changed during verification')
+    if (key !== signatureKey(file,vendor,platform,after)) throw Error('Executable changed during verification')
     signal.throwIfAborted()
     verified.set(key, performance.now())
     return true
@@ -166,15 +188,16 @@ export async function discoverCodex(input: {
     if (!isAbsolute(directory) || resolve(directory) === cwd) continue
     const names = platform === 'win32' ? ['codex.exe', 'codex.cmd', 'codex.ps1'] : ['codex']
     for (const name of names) {
-      const candidate = join(directory, name)
-      const executable = await nativeExecutable(candidate, platform)
+      // Resolve a missing entry once. Keep the exact PATH order and verify
+      // every real candidate, even when an earlier launch used another file.
+      const canonical = await candidateFile(join(directory,name))
+      if(!canonical)continue
+      const executable = await readNativeHeader(canonical, platform)
       if (executable) {
         const result = await accept(executable, desktop.includes(directory) ? 'desktop' : 'cli')
         if (result) return result
         continue
       }
-      let canonical: string
-      try { canonical = await realpath(candidate); if (!(await stat(canonical)).isFile()) continue } catch { continue }
       launcher = true
       const manifest = platform === 'win32' ? join(directory, 'node_modules', '@openai', 'codex', 'package.json') : join(dirname(canonical), '..', 'package.json')
       const payload = await npmExecutable(manifest, platform, arch)

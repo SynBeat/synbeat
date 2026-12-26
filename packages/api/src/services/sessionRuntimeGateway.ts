@@ -162,7 +162,10 @@ export function nativeSessionPolicy(env: NodeJS.ProcessEnv = process.env) {
     return Number.isSafeInteger(parsed) && parsed > 0 ? Math.min(parsed, ceiling) : fallback
   }
   return {
-    idleMs: positive(env.SYNBEAT_SESSION_IDLE_SECONDS, 600, 86_400) * 1000,
+    // An idle conversation keeps its runtime for half an hour. Coming back after a short pause
+    // should not pay for starting one again, which took 4.5 to 8.3 seconds for an Agent that runs
+    // as a process of its own. Every turn is authorized again, so an idle runtime holds nothing.
+    idleMs: positive(env.SYNBEAT_SESSION_IDLE_SECONDS, 1_800, 86_400) * 1000,
     maxLifetimeMs: positive(env.SYNBEAT_SESSION_MAX_LIFETIME_SECONDS, 28_800, 86_400) * 1000,
     maxSessions: positive(env.SYNBEAT_SESSION_MAX_RESIDENT, 32, 1024),
   }
