@@ -1,3 +1,4 @@
+import {execFileSync} from 'node:child_process'
 import {mkdtempSync,realpathSync,rmSync} from 'node:fs'
 import {createServer} from 'node:http'
 import type {AddressInfo} from 'node:net'
@@ -27,7 +28,30 @@ const token=randomBytes(32).toString('base64url')
 const toolPoll={version:1,active:[] as string[],busyAgents:[] as string[],stopped:[] as string[]}
 
 it('opens the node channel from the desktop node to the Hub, polls every queue in one frame, is woken for new work, carries a phone stream and pushes the app event feed',async()=>{
-  const root=realpathSync(mkdtempSync(join(tmpdir(),'ax-node-wiring-')))
+  const root=realpathSync.native(mkdtempSync(join(tmpdir(),'ax-node-wiring-')))
+  // Elevated Windows runners can assign new directories to Administrators.
+  // Create only these fresh fixtures with the runner's SID as owner. The real
+  // storage helper still applies and verifies the private ACL on both paths.
+  if(process.platform==='win32'){
+    try{
+      execFileSync('powershell.exe',['-NoProfile','-NonInteractive','-Command',`
+        $ErrorActionPreference = 'Stop'
+        $security = [System.Security.AccessControl.DirectorySecurity]::new()
+        $owner = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+        $security.SetOwner($owner)
+        $security.SetAccessRuleProtection($true, $false)
+        $security.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new(
+          $owner, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow'))
+        foreach ($name in 'state','files') {
+          $path = [IO.Path]::Combine($env:SYNBEAT_TEST_ROOT, $name)
+          [void][IO.Directory]::CreateDirectory($path, $security)
+        }
+      `],{env:{...process.env,SYNBEAT_TEST_ROOT:root},windowsHide:true,timeout:10000})
+    }catch(error){
+      rmSync(root,{recursive:true,force:true})
+      throw error
+    }
+  }
   // The Hub takes a database when an app mounts its routes. This one answers the
   // statements a poll runs for a node with no work. Anything else is a mistake.
   const device={id:nodeId,epoch,token_hash:createHash('sha256').update(token).digest('hex'),revoked_at:null,membership_version:1,user_token_version:0,
