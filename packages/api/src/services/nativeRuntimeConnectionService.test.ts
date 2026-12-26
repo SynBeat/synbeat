@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Hono } from 'hono'
 import { closeDatabase, getDatabase, getRawDatabase, HttpError, initDatabase, type AuthUserRow } from '@synbeat/core'
+import { NATIVE_RUNTIME_UNSUPPORTED } from '@synbeat/types'
 import { NativeRuntimeConnectionService } from './nativeRuntimeConnectionService.js'
 import { assertAgentUsesManagedRuntime } from './runtimeBindingGuard.js'
 import { HubDatabaseAdapter } from '../db/adapter.js'
@@ -45,7 +46,7 @@ describe('durable native runtime ownership and binding', () => {
     closeDatabase(); initDatabase(path)
     expect(service.binding(alice, 'agent')).toMatchObject({ revision: 1, access: { connectionId: connection.id } })
     expect(service.list(alice)).toHaveLength(1)
-    expect(() => assertAgentUsesManagedRuntime('org', 'agent')).toThrow('原生连接')
+    expect(() => assertAgentUsesManagedRuntime('org', 'agent')).toThrow(NATIVE_RUNTIME_UNSUPPORTED)
     expect(() => assertAgentUsesManagedRuntime('other', 'agent')).not.toThrow()
   })
   it('does not allow another account, organization, admin or worker to use a personal connection', () => {
@@ -134,8 +135,8 @@ describe('durable native runtime ownership and binding', () => {
     const connection = register(); bind(connection.id)
     expect(adapter.getAgent('agent').nativeRuntimeConnectionId).toBe(connection.id)
     expect(adapter.listAgents()[0].nativeRuntimeConnectionId).toBe(connection.id)
-    expect(() => buildAgentConfig(adapter.getAgent('agent'), { getLlmProvider: () => { throw new Error('must not resolve Provider') } })).toThrow('原生连接')
-    expect(() => workerConfig(adapter.getAgent('agent'))).toThrow('原生连接')
+    expect(() => buildAgentConfig(adapter.getAgent('agent'), { getLlmProvider: () => { throw new Error('must not resolve Provider') } })).toThrow(NATIVE_RUNTIME_UNSUPPORTED)
+    expect(() => workerConfig(adapter.getAgent('agent'))).toThrow(NATIVE_RUNTIME_UNSUPPORTED)
     expect(() => insert('runs', { id: 'stale', organization_id: 'org', session_id: 'session', state: 'running', started_at: 'now' })).toThrow('原生连接')
     insert('runs', { id: 'history', organization_id: 'org', session_id: 'session', state: 'completed', started_at: 'now' })
     expect(() => getRawDatabase().prepare("UPDATE runs SET state='running' WHERE id='history'").run()).toThrow('原生连接')
@@ -144,8 +145,8 @@ describe('durable native runtime ownership and binding', () => {
   })
   it('rejects cloud and device submissions before resolving any Provider', () => {
     bind(register().id)
-    expect(() => new PrivateExecutionControlService().submit(alice, 'agent', 'session', { request_id: 'request', message: 'work' })).toThrow('原生连接')
-    expect(() => new CloudLoopTaskService().submit(alice, 'agent', 'session', { request_id: 'request', message: 'work' })).toThrow('原生连接')
+    expect(() => new PrivateExecutionControlService().submit(alice, 'agent', 'session', { request_id: 'request', message: 'work' })).toThrow(NATIVE_RUNTIME_UNSUPPORTED)
+    expect(() => new CloudLoopTaskService().submit(alice, 'agent', 'session', { request_id: 'request', message: 'work' })).toThrow(NATIVE_RUNTIME_UNSUPPORTED)
   })
   it.each([
     { table: 'private_execution_tasks', column: 'state', state: 'queued', fields: { id: 'task', user_id: 1, session_id: 'session', node_id: 'node', consent_id: 'consent', workspace_ref: 'workspace', request_id: 'request', message: 'work' } },

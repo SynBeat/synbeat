@@ -5,13 +5,14 @@ import { bindingWorkspaceGrantId, type LocalExecutionEnvironment, type PrivateEx
 import { api, ApiError, watchPrivateTask, type AgentSession } from '../api'
 import { Button } from './ui/button'
 import { ChatMarkdown } from './chat/ChatMarkdown'
-import { environmentStatus } from '../executionEnvironment'
+import { environmentStatus, savedFolderIssue } from '../executionEnvironment'
 import { cloudTaskPhases, reconcilePrivateTask } from '../privateTaskState'
+import { sameContent } from '../pollGuards'
 
 // Request identifiers must also work on explicitly trusted HTTP Hub origins.
 export const privateRequestId=()=>Array.from(crypto.getRandomValues(new Uint8Array(16)),byte=>byte.toString(16).padStart(2,'0')).join('')
 export const isPrivateTaskActive=(task:PrivateTask|null|undefined)=>Boolean(task&&['queued','running','cancelling'].includes(task.state))
-export function usePrivateExecutionControl(agentId:string|undefined,session:AgentSession|null,supported:boolean,onHistory:()=>void,agentModelKey?:string){
+export function usePrivateExecutionControl(agentId:string|undefined,session:AgentSession|null,supported:boolean,onHistory:()=>void,agentModelKey?:string,pushedEvents=false){
   const scope=(agentId||'')+':'+(session?.id||'')
   const legacyHubDevice=session?.execution_kind==='hub-device'
   const hubManaged=session?.execution_kind==='hub-loop'||legacyHubDevice
@@ -81,7 +82,14 @@ export function usePrivateExecutionControl(agentId:string|undefined,session:Agen
     if(!eligible||!agentId||!session)return null
     const revision=viewRevision.current
     const value=await api.privateExecutionView(agentId,session.id)
-    if(current.current===scope&&revision===viewRevision.current){setData(previous=>({scope,view:{...value,task:reconcilePrivateTask(previous?.scope===scope?previous.view.task:null,value.task)}}));setUnavailable(false)}
+    if(current.current===scope&&revision===viewRevision.current){
+      setData(previous=>{
+        const next={scope,view:{...value,task:reconcilePrivateTask(previous?.scope===scope?previous.view.task:null,value.task)}}
+        // An unchanged poll keeps the previous view: its readers re-render on any new object.
+        return previous?.scope===scope&&sameContent(previous.view,next.view)?previous:next
+      })
+      setUnavailable(false)
+    }
     if(window.synbeatDesktop&&localRef.current?.scope!==scope)await refreshLocal().catch(()=>null)
     const boundGrantId=bindingWorkspaceGrantId(value.binding)
     if(window.synbeatDesktop&&value.binding&&(boundGrantId||value.binding.execution_mode==='cloud_loop'&&value.binding.execution_target!=='cloud_sandbox')){
@@ -90,9 +98,12 @@ export function usePrivateExecutionControl(agentId:string|undefined,session:Agen
     }else if(current.current===scope)setLocalTools(null)
     return value
   }
+  const refreshedModelKey=useRef('')
   useEffect(()=>{
     let live=true,polling=false,dirty=false,timer:ReturnType<typeof setTimeout>|undefined
     setError('');setUnavailable(false);setEnvironmentOpen(false)
+    // The first read of a session belongs to this poll. The model-key effect
+    // below only answers a later change of the Agent's model binding.
     const poll=async()=>{
       if(!live)return
       if(polling){dirty=true;return}
@@ -102,7 +113,10 @@ export function usePrivateExecutionControl(agentId:string|undefined,session:Agen
         const value=await refresh()
         if(!live||!value)return
         if(isPrivateTaskActive(value.task))delay=value.task?.execution_mode==='cloud_loop'||legacyHubDevice||value.device_execution_modes?.includes('device_loop')?6000:1200
-        else if(value.binding?.enabled)delay=15000
+        // A computer goes offline when its heartbeat runs out, which writes nothing
+        // on the device. Without pushed events this poll is what notices it. With
+        // them the Hub raises the event itself, and this is only the fallback for one that was missed.
+        else if(value.binding?.enabled)delay=pushedEvents?60000:15000
         if(value.task)refreshHistory(value.task)
       }catch(error){if(live)setUnavailable(true);if(live&&error instanceof ApiError&&[401,403,404].includes(error.status)){setData(null);history.current()}}
       finally{polling=false}
@@ -111,16 +125,21 @@ export function usePrivateExecutionControl(agentId:string|undefined,session:Agen
     const resume=()=>{if(document.visibilityState==='visible'){clearTimeout(timer);void poll()}}
     const invalidate=(event:Event)=>{
       const data=(event as CustomEvent<{type?:string;agent_id?:string;session_id?:string;room_id?:string}>).detail
-      if(data?.type==='hub.reconnected'||data?.type==='workspace.changed'||(['execution.changed','approval.changed'].includes(data?.type||'')&&!data.room_id&&data.agent_id===agentId&&data.session_id===session?.id))resume()
+      // The Hub also tells this account when the settings of this session changed on
+      // another device, or when one of its computers was registered, replaced or
+      // revoked. Both change what this control shows.
+      if(data?.type==='hub.reconnected'||data?.type==='workspace.changed'||data?.type==='device.changed'||
+        (['execution.changed','approval.changed','binding.changed'].includes(data?.type||'')&&!data.room_id&&data.agent_id===agentId&&data.session_id===session?.id))resume()
     }
     if(eligible)window.addEventListener('synbeat:hub-event',invalidate)
-    if(eligible){void poll();document.addEventListener('visibilitychange',resume);window.addEventListener('synbeat:resume',resume);window.addEventListener('online',resume);window.addEventListener('pageshow',resume)}
+    if(eligible){refreshedModelKey.current=agentModelKey??'';void poll();document.addEventListener('visibilitychange',resume);window.addEventListener('synbeat:resume',resume);window.addEventListener('online',resume);window.addEventListener('pageshow',resume)}
     return()=>{live=false;clearTimeout(timer);window.removeEventListener('synbeat:hub-event',invalidate);document.removeEventListener('visibilitychange',resume);window.removeEventListener('synbeat:resume',resume);window.removeEventListener('online',resume);window.removeEventListener('pageshow',resume)}
-  },[scope,eligible])
+  },[scope,eligible,pushedEvents])
   useEffect(()=>{
-    if(!eligible||!agentModelKey)return
+    if(!eligible||!agentModelKey||refreshedModelKey.current===agentModelKey)return
+    refreshedModelKey.current=agentModelKey
     void refresh().catch(()=>undefined)
-  },[agentModelKey])
+  },[agentModelKey,eligible])
   const act=async(operation:()=>Promise<unknown>,refreshAfter=true,kind:OperationKind='configuration')=>{
     const key=operationKey(kind)
     setOperations(previous=>({...previous,[key]:(previous[key]??0)+1}));setError('')
@@ -149,10 +168,11 @@ export function usePrivateExecutionControl(agentId:string|undefined,session:Agen
   const executionWorkspace=binding?.enabled&&binding.workspace_ref&&(binding.execution_target==='cloud_sandbox'||ownsDeviceWorkspace)
     ? {id:binding.workspace_ref,name:binding.workspace_name}
     : undefined
+  const folderIssue=savedFolderIssue(view,session)
   const requiresSetup=eligible&&!fixedWorkspace&&Boolean(view)&&(view?.device_workspaces ? !binding?.enabled
     : binding?.execution_target!=='cloud_sandbox'&&(!binding?.enabled||(localEnvironment?.setup_required??session?.execution_setup_required??false)))
-  useEffect(()=>{if(requiresSetup&&opened.current!==scope){opened.current=scope;setEnvironmentOpen(true)}},[requiresSetup,scope])
-  return {scope,eligible,hubManaged,hubDevice,fixedWorkspace,ownsDeviceWorkspace,view,error,busy,permissionBusy,unavailable,localEnvironment,environmentOpen:!fixedWorkspace&&Boolean(environmentDialog),setEnvironmentOpen,reauthorizeWorkspace:()=>setEnvironmentDialog('reauthorize'),reauthorizingWorkspace:environmentDialog==='reauthorize',refreshEnvironment:async()=>{const candidate=await refreshLocal().catch(()=>null);return [await refresh(),candidate] as const},requiresSetup,
+  useEffect(()=>{if(requiresSetup&&!folderIssue&&opened.current!==scope){opened.current=scope;setEnvironmentOpen(true)}},[requiresSetup,scope,folderIssue])
+  return {scope,eligible,hubManaged,hubDevice,fixedWorkspace,ownsDeviceWorkspace,view,folderIssue,error,busy,permissionBusy,unavailable,localEnvironment,environmentOpen:!fixedWorkspace&&Boolean(environmentDialog),setEnvironmentOpen,reauthorizeWorkspace:()=>setEnvironmentDialog('reauthorize'),reauthorizingWorkspace:environmentDialog==='reauthorize',refreshEnvironment:async()=>{const candidate=await refreshLocal().catch(()=>null);return [await refresh(),candidate] as const},requiresSetup,
     pickWorkspace:async()=>{let selected:string|undefined;await act(async()=>{const value=await api.pickExecutionWorkspace(agentId!,session!.id);selected=value.selected_id;if(current.current===scope)setLocal({scope,value})});return selected},
     selectAgentWorkspace:(id:string,mode:PrivateExecutionMode,config?:{provider_id:string;model:string}|null,selected?:import('@synbeat/types').AgentDeviceWorkspaceGrant)=>act(async()=>{
       const grant=view?.device_workspaces?.find(item=>item.id===id)??(selected?.agent_id===agentId&&selected?.id===id?selected:undefined)
@@ -248,15 +268,28 @@ export type Control=ReturnType<typeof usePrivateExecutionControl>
 export function PrivateEnvironmentTrigger({control,loading=false,onOpen,native}:{native?:{name?:string;title?:string;restoring?:boolean};control:Control;loading?:boolean;onOpen?:()=>void}){
   const {view,localEnvironment,unavailable}=control
   const current=!loading&&control.eligible
-  const status=current?environmentStatus(view,localEnvironment,unavailable):null
+  const status=current?environmentStatus(view,localEnvironment,unavailable,control.folderIssue):null
   const binding=current?view?.binding:null
   const sandbox=binding?.execution_target==='cloud_sandbox'
   const offlineSandbox=sandbox&&(!view?.cloud_sandbox?.public_network||binding?.read_only)
   const location=sandbox?localText("Cloud sandbox", "云端沙箱"):binding?.device_name
   const activeModel=view?.cloud_config?.model
   const modelDiffers=Boolean(view?.cloud_config_overridden&&view.agent_model&&(view.cloud_config?.provider_id!==view.agent_model.provider_id||view.cloud_config?.model!==view.agent_model.model))
-  const open=native?(window.synbeatDesktop?onOpen:undefined):control.fixedWorkspace?undefined:onOpen||(current?()=>control.setEnvironmentOpen(true):undefined)
-  return <Button type="button" variant="ghost" size="sm" aria-label={localText("Execution environment", "执行环境")} title={native?.title??(loading?localText("Loading execution environment", "正在加载执行环境"):open?[location,binding?.workspace_name,activeModel?(currentLanguage() === 'en' ? `Model ${activeModel}${view?.cloud_config_overridden?localText(" (chat override)", "（本会话指定）"):''}` : `模型 ${activeModel}${view?.cloud_config_overridden?'（本会话指定）':''}`):undefined,status?.label].filter(Boolean).join(' · '):localText("This chat does not support environment changes", "当前会话不支持更改执行环境"))} data-testid="execution-environment-trigger" data-ready={native?Boolean(native.name):status?.ready??false} disabled={loading||control.busy||!open} onClick={open}><SlidersHorizontal/><span className="truncate">{native?.restoring?localText("Restoring folder…","正在恢复目录…"):(native?native.name:binding?.workspace_name)||localText("Execution environment", "执行环境")}</span>{modelDiffers&&<span className="shrink-0 rounded bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-400">{localText("Model pinned", "已固定模型")}</span>}{!modelDiffers&&status&&(!status.ready||offlineSandbox)&&<span className="shrink-0 text-[10px] text-muted-foreground">{status.ready?localText("Tools offline", "工具无网络"):status.label}</span>}</Button>
+  const open=native?onOpen:control.fixedWorkspace?undefined:onOpen||(current?()=>control.setEnvironmentOpen(true):undefined)
+  const issue=current&&!native?control.folderIssue:undefined
+  const name=native?native.name:issue?.name||binding?.workspace_name
+  const modelLabel=activeModel?(currentLanguage()==='en'?`Model ${activeModel}${view?.cloud_config_overridden?' (chat override)':''}`:`模型 ${activeModel}${view?.cloud_config_overridden?'（本会话指定）':''}`):undefined
+  const title=native?.title??(loading?localText("Loading execution environment", "正在加载执行环境"):open
+    ?[issue?.device||location,name,modelLabel,status?.label,issue?.hint].filter(Boolean).join(' · ')
+    :localText("This chat does not support environment changes", "当前会话不支持更改执行环境"))
+  return <Button type="button" variant="ghost" size="sm" className="min-w-0" aria-label={localText("Execution environment", "执行环境")} title={title}
+    data-testid="execution-environment-trigger" data-ready={native?Boolean(native.name):status?.ready??false} disabled={loading||control.busy||!open} onClick={open}>
+    <SlidersHorizontal/>
+    <span className="truncate">{native?.restoring?localText("Restoring folder…","正在恢复目录…"):name||(!native&&status?status.label:localText("Execution environment", "执行环境"))}</span>
+    {issue?<span className="shrink-0 text-xs text-muted-foreground">· {status?.label}</span>:modelDiffers
+      ?<span className="shrink-0 rounded bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-400">{localText("Model pinned", "已固定模型")}</span>
+      :!native&&name&&status&&(!status.ready||offlineSandbox)&&<span className="shrink-0 text-[10px] text-muted-foreground">{status.ready?localText("Tools offline", "工具无网络"):status.label}</span>}
+  </Button>
 }
 
 export function PrivateExecutionControl({control,inHistory,inlineReply=false}:{control:Control;inHistory:boolean;inlineReply?:boolean}){
@@ -269,7 +302,7 @@ export function PrivateExecutionControl({control,inHistory,inlineReply=false}:{c
     {showTask&&task&&<div data-testid="private-task-progress" className="space-y-2">
       {!inlineReply&&<><strong role="status" className="text-muted-foreground">{['queued','running','cancelling'].includes(task.state)&&task.execution_mode==='cloud_loop'&&cloudTaskPhases[task.snapshot.phase]|| (task.state==='queued'&&!binding?.online?(task.execution_mode==='cloud_loop'?localText("Waiting for cloud execution service", "等待云端执行服务恢复"):localText("Waiting for device to reconnect", "等待设备上线")):labels[task.state])}</strong>
       {!inHistory&&<p className="whitespace-pre-wrap text-muted-foreground">{task.message}</p>}
-      {!inHistory&&task.snapshot.output&&<div className="break-words text-sm"><ChatMarkdown compact>{task.snapshot.output}</ChatMarkdown></div>}
+      {!inHistory&&task.snapshot.output&&<div className="break-words text-sm"><ChatMarkdown compact streaming={isPrivateTaskActive(task)}>{task.snapshot.output}</ChatMarkdown></div>}
       {isPrivateTaskActive(task)&&task.snapshot.model_requests?.retrying&&<p role="status" className="text-muted-foreground">{localText("Attempts: ", "已尝试")} {task.snapshot.model_requests.attempts} {localText(", retrying", "次，正在重试")}{task.snapshot.model_requests.last_error?`：${task.snapshot.model_requests.last_error}`:''}</p>}
       {task.error&&<p className={task.state==='cancelled'?'text-muted-foreground':'text-destructive'}>{task.error}</p>}</>}
       {task.snapshot.phase==='waiting-local-approval'&&<p>{localText("View and handle the full approval request in the app.", "此操作的完整授权信息需在 App 中查看和处理。")}</p>}

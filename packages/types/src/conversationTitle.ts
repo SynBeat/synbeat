@@ -1,3 +1,8 @@
+/** The automatic title stored for a native task, also used to recognize legacy chat labels. */
+export function nativeSubmissionTitle(message: string): string {
+  return Array.from(message.trim().replace(/\s+/g, ' ')).slice(0, 80).join('')
+}
+
 /** A fast, deterministic label from the first question; no model request or hidden context. */
 export function conversationTitle(message: string): string | null {
   const lines = message.slice(0, 4096)

@@ -3,7 +3,7 @@ import {join} from 'node:path'
 import {mkdtempSync, mkdirSync, rmSync, realpathSync, writeFileSync, linkSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {DatabaseSync} from 'node:sqlite'
-import {claudeHistory,claudeProjects,codexProject,codexSnapshot,NativeHistoryReader} from './nativeHistory.js'
+import {claudeHistory,claudeProjects,codexProject,codexSnapshot,NativeHistoryReader,codexWriterBusy} from './nativeHistory.js'
 import {ClaudeInstallation} from './claudeNative.js'
 import {NativeTaskReceipts} from './nativeTaskReceipts.js'
 
@@ -35,6 +35,52 @@ it('lists only Claude transcripts that actually belong to the approved directory
   await expect(claudeHistory(cwd,signal,'../other',root)).rejects.toThrow()
   linkSync(join(dir,id+'.jsonl'),join(root,'linked'))
   expect((await claudeHistory(cwd,signal,id,root)).items).toEqual([])
+})
+
+it('uses Claude titles in lists and selected chats, preferring explicit names to generated ones',async()=>{
+  const root=realpathSync(mkdtempSync(join(tmpdir(),'history-test-')));roots.push(root)
+  const cwd=join(root,'Example'),signal=new AbortController().signal
+  const dir=join(root,'projects',cwd.replace(/[^a-zA-Z0-9]/g,'-'))
+  mkdirSync(dir,{recursive:true})
+  const rows=[
+    {type:'user',cwd,sessionId:id,message:{content:'initial question'}},
+    {type:'assistant',cwd,sessionId:id,message:{content:'x'.repeat(120000)}},
+    {type:'ai-title',sessionId:id,aiTitle:'Generated title'},
+  ]
+  const check=async(label:string,extra:object[])=>{
+    writeFileSync(join(dir,id+'.jsonl'),[...rows,...extra].map(row=>JSON.stringify(row)).join('\n'))
+    for(const selected of [undefined,id])expect((await claudeHistory(cwd,signal,selected,root)).items[0].title).toBe(label)
+  }
+  await check('Generated title',[])
+  await check('Manual title',[{type:'custom-title',sessionId:id,customTitle:'Manual title'},
+    {type:'ai-title',aiTitle:'Auto title'},{type:'custom-title',sessionId:'different',customTitle:'Wrong chat'}])
+})
+it('recovers Claude chats behind a long first record and validates the directory identity',async()=>{
+  const root=realpathSync(mkdtempSync(join(tmpdir(),'history-test-')));roots.push(root)
+  const cwd=join(root,'TestProject'),signal=new AbortController().signal
+  const dir=join(root,'projects',cwd.replace(/[^a-zA-Z0-9]/g,'-'))
+  mkdirSync(cwd);mkdirSync(dir,{recursive:true})
+  const original=process.platform==='win32'?cwd.toLowerCase():cwd
+  for(const prefix of [true,false]){
+    const header=prefix?JSON.stringify({type:'file-history-snapshot',data:'x'.repeat(120000)})+'\n':''
+    writeFileSync(join(dir,id+'.jsonl'),header+JSON.stringify({type:'user',cwd:original,sessionId:id,message:{content:'z'.repeat(prefix?20:120000)}}))
+    expect((await claudeHistory(cwd,signal,undefined,root)).items[0].id).toBe(id)
+    expect((await claudeHistory(cwd,signal,id,root)).messages?.[0].text).toMatch(/^z/)
+    expect((await claudeProjects(signal,root)).map(row=>row.folder)).toEqual([original])
+  }
+})
+
+it('does not confuse an unloaded thread or leftover lock file with a live writer',async()=>{
+  const home=realpathSync(mkdtempSync(join(tmpdir(),'history-test-')));roots.push(home)
+  const signal=new AbortController().signal
+  expect(codexSnapshot({id,cwd:home,status:{type:'notLoaded'}},home)?.entry.busy).toBeNull()
+  expect(await codexWriterBusy(home,id,signal)).toBe(false)
+  expect(await codexWriterBusy(home,'../x',signal)).toBeNull()
+  if(process.platform==='win32'){
+    mkdirSync(join(home,'thread-writer-locks'))
+    writeFileSync(join(home,'thread-writer-locks',id+'.lock'),'')
+    expect(await codexWriterBusy(home,id,signal)).toBe(false)
+  }
 })
 
 it('defers Claude activity until preview and selection and skips it on transcript restore',async()=>{
@@ -133,6 +179,32 @@ it('reads Codex metadata before turns, reuses the same verified transport, and e
   }finally{reader.close();vi.useRealTimers()}
 })
 
+it('retries a disconnected idle Codex reader once without starting or resuming any thread',async()=>{
+  const cwd=tmpdir(),signal=new AbortController().signal,thread={id,cwd,preview:'hello'}
+  const methods:string[]=[]
+  let die=false
+  const connect=vi.fn(()=>{
+    const client={initialized:vi.fn(),reusable:true,close:vi.fn(async()=>{}),request:async(method:string)=>{
+      methods.push(method)
+      if(method==='initialize')return {}
+      if(die){client.reusable=false;throw Error('reader exited')}
+      return {thread}
+    }}
+    return client
+  })
+  const reader=new NativeHistoryReader(connect)
+  vi.spyOn(reader,'inspect').mockResolvedValue({executable:'verified',credentialGeneration:7} as Awaited<ReturnType<typeof reader.inspect>>)
+  try{
+    const read=()=>reader.read('codex',cwd,signal,id,{preview:false})
+    await read()
+    die=true
+    await expect(read()).rejects.toThrow('reader exited')
+    expect(connect).toHaveBeenCalledTimes(2)
+    expect(methods).toEqual(['initialize','thread/read','thread/read','initialize','thread/read'])
+    expect(connect.mock.results[0].value.close).toHaveBeenCalledTimes(1)
+  }finally{reader.close()}
+})
+
 it('falls back to a scoped Codex query for an empty index without accepting other folders',async()=>{
   const cwd=tmpdir()
   const request=vi.fn(async(method:string,params:unknown)=>{
@@ -162,19 +234,37 @@ it('limits Codex previews to human and assistant text and keeps active conversat
     {type:'userMessage',content:[{type:'text',text:'original'}]},
     {type:'reasoning',text:'internal'},{type:'commandExecution',aggregatedOutput:'secret'},
     {type:'agentMessage',text:'done'}]}]}
+  expect(codexSnapshot({...thread,name:'Existing Codex chat',preview:'first prompt'},cwd)?.entry.title).toBe('Existing Codex chat')
   expect(codexSnapshot(thread,cwd)).toMatchObject({entry:{busy:true},messages:[{role:'user',text:'original'},{role:'assistant',text:'done'}]})
   expect(codexSnapshot(thread,join(cwd,'other'))).toBeUndefined()
   expect(codexSnapshot({...thread,ephemeral:true},cwd)).toBeUndefined()
   expect(codexSnapshot({...thread,id:'../x'},cwd)).toBeUndefined()
 })
 
+it('fills in a legacy resumed title only for the matching source and keeps it out of runtime identity',()=>{
+  const db=new DatabaseSync(':memory:')
+  try{
+    const selection={agentId:'a',sessionId:'s',workspaceGrantId:'g',connectionId:'c',bindingRevision:1}
+    const store=new NativeTaskReceipts(db),link={id,mode:'resume' as const,credentialGeneration:2}
+    store.linkHistory(selection,'node','project','codex',link)
+    store.refreshHistoryTitle('a','s','wrong-id','Unrelated chat')
+    expect(store.titledFolderHistory('a')[0]).not.toHaveProperty('sourceTitle')
+    store.refreshHistoryTitle('a','s',id,'Original title')
+    store.historyStarted('a','s',id)
+    const reopened=new NativeTaskReceipts(db)
+    expect(reopened.titledFolderHistory('a')[0]).toMatchObject({sourceTitle:'Original title'})
+    expect(reopened.historyLink(selection,'node','project','codex')).toEqual({...link,activeId:id})
+    expect(reopened.folderHistory('a')[0]).not.toHaveProperty('sourceTitle')
+  }finally{db.close()}
+})
 it('persists the selected source, refuses rebinding and keeps the fork ID distinct from the original',()=>{
   const db=new DatabaseSync(':memory:')
   try{
     const selection={agentId:'a',sessionId:'s',workspaceGrantId:'g',connectionId:'c',bindingRevision:1}
     const store=new NativeTaskReceipts(db)
     const link={id,mode:'fork' as const,credentialGeneration:2}
-    store.linkHistory(selection,'node','project','codex',link)
+    store.linkHistory(selection,'node','project','codex',link,'Original name')
+    expect(store.titledFolderHistory('a')[0]).not.toHaveProperty('sourceTitle')
     expect(()=>store.linkHistory(selection,'node','project','codex',link)).toThrow()
     expect(()=>store.historyLink(selection,'node','other','codex')).toThrow()
     expect(()=>store.historyLink({...selection,bindingRevision:2},'node','project','codex')).toThrow()

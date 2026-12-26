@@ -1,10 +1,11 @@
 import {randomUUID} from 'node:crypto'
 import {homedir,tmpdir} from 'node:os'
-import {basename,isAbsolute,parse,relative,resolve,sep} from 'node:path'
+import {basename,isAbsolute,parse,relative,sep} from 'node:path'
 import {realpathSync} from 'node:fs'
 import type {DatabaseSync} from 'node:sqlite'
 import type {NativeProjectList} from '@synbeat/types'
 import type {DiscoveredProject} from './nativeHistory.js'
+import {sameNativePath} from '../../harness/src/drivers/native-path.js'
 import {workspaceIdentity} from './workspaceResume.js'
 
 type Kind='codex'|'claude-code'
@@ -52,18 +53,23 @@ export class NativeProjects{
   catalog(scope:ProjectScope,rows:DiscoveredProject[],validate:(path:string)=>string,agent?:string){
     this.assert(scope)
     const list:NativeProjectList={enabled:true,projects:[]}
-    const seen=new Set<string>()
+    const seen=new Set<string>(),checked=new Set<string>()
+    const temporary=realpathSync(tmpdir())
     for(const {folder,updatedAt,directoryOnly} of rows){
       if(list.projects.length===100)break
-      if(seen.has(folder))continue
-      seen.add(folder)
+      // A CLI lists conversations, often dozens from the very same directory.
+      // Validate a distinct input once, then deduplicate canonical paths below.
+      if(checked.has(folder))continue
+      checked.add(folder)
       try{
         if(!isAbsolute(folder)||folder.startsWith('\\\\')||folder.startsWith('//'))continue
         const path=validate(folder)
-        if(resolve(folder)!==path||contains(path,homedir())||parse(path).root===path||
-           contains(realpathSync(tmpdir()),path)||path.split(sep).some(p=>p.startsWith('.')&&p!=='.')||
+        if(!sameNativePath(folder,path)||contains(path,homedir())||parse(path).root===path||
+           contains(temporary,path)||path.split(sep).some(p=>p.startsWith('.')&&p!=='.')||
            (process.platform==='win32'?[process.env.SystemRoot,process.env.ProgramFiles,process.env.ProgramData].some(p=>p&&contains(p,path)):
              ['/etc','/usr','/bin','/sbin','/System','/Library','/var','/private'].some(p=>contains(p,path))))continue
+        if(seen.has(path))continue
+        seen.add(path)
         const identity=workspaceIdentity(path)
         const saved=this.db.prepare('SELECT id,agent FROM native_project_grants WHERE connection=? AND node=? AND kind=? AND generation=? AND path=? AND identity=? ORDER BY agent=? DESC LIMIT 1')
           .get(scope.connection,scope.node,scope.kind,scope.generation,path,identity,agent??null)
@@ -90,6 +96,32 @@ export class NativeProjects{
     if(workspaceIdentity(item.path)!==item.identity)throw Error('Project changed')
     this.db.prepare(`INSERT INTO native_project_grants VALUES(?,?,?,?,?,?,?,?,?,?)
       ON CONFLICT(agent,connection,id) DO UPDATE SET grant_id=excluded.grant_id`).run(grant,agent,item.connection,item.kind,item.node,item.generation,item.id,projectRef(item.connection,item.id),item.path,item.identity)
+  }
+  authorized(agent:string,connection:string,node:string){
+    const scope=this.scope(connection)
+    if(!scope||scope.node!==node)return []
+    return this.db.prepare('SELECT * FROM native_project_grants WHERE agent=? AND connection=? AND node=? AND generation=? AND kind=?')
+      .all(agent,connection,node,scope.generation,scope.kind) as Saved[]
+  }
+  // A CLI login owns the execution context. A directory can independently be
+  // selected again by this profile. Only that *current* grant can serve files.
+  // Never rewrite a receipt or return the old grant, path, title or transcript.
+  fileProject(agent:string,previous:Pick<import('@synbeat/types').NativeChatScope,'connectionId'|'nodeId'|'workspaceRef'>){
+    const {connectionId:connection,nodeId:node,workspaceRef}=previous
+    if(!workspaceRef.startsWith('native-project:'))return
+    const scope=this.scope(connection)
+    if(!scope||scope.node!==node)return
+    const rows=this.db.prepare(`SELECT g.grant_id,g.workspace_id,g.path,g.identity
+      FROM native_project_grants old JOIN native_project_grants g
+        ON g.agent=old.agent AND g.connection=old.connection AND g.node=old.node AND g.kind=old.kind
+        AND g.path=old.path AND g.identity=old.identity AND g.generation<>old.generation
+      WHERE old.agent=? AND old.connection=? AND old.node=? AND old.workspace_id=?
+        AND g.kind=? AND g.generation=? LIMIT 2`).all(agent,connection,node,workspaceRef,scope.kind,scope.generation)
+    if(rows.length!==1)return
+    const {path,identity,grant_id:id,workspace_id}=rows[0] as Pick<Saved,'path'|'identity'|'grant_id'|'workspace_id'>
+    if(this.restricted(path))return
+    try{if(workspaceIdentity(path)!==identity)return}catch{return}
+    return {id,agent_id:agent,device_id:node,workspace_id,workspace_name:basename(path)}
   }
   grant(agent:string,id:string){
     this.check()

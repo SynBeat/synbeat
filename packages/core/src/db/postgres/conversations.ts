@@ -60,14 +60,26 @@ export interface PrivateConversationStore {
   renameSession(agentId: string, id: string, version: number, title: string): Promise<PrivateSessionRecord>
   closeSession(agentId: string, id: string, version: number): Promise<PrivateSessionRecord>
   removeSession(agentId: string, id: string, version: number): Promise<void>
-  history(agentId: string, sessionId: string, limit?: number, after?: HistoryCursor): Promise<PrivateHistoryPage>
+  /** `latest` serves the newest rows of a session, completed to the turn they
+   * start in and oldest first. `after` then names the first turn already shown. */
+  history(agentId: string, sessionId: string, limit?: number, after?: HistoryCursor, latest?: boolean): Promise<PrivateHistoryPage>
 }
 
 const iso = (value: Date) => value.toISOString()
+const historyRows = `SELECT m.id,coalesce(r.execution_job_id,r.id) AS run_id,r.state AS run_state,r.failure_code,r.failure_message,m.role,m.content,m.tool_name,m.tool_call_id,m.is_error,m.created_at,
+  r.started_at AS run_started_at,r.ended_at AS run_ended_at,r.sequence AS turn_sequence,m.sequence AS message_sequence,r.legacy_source AS legacy_run
+  FROM public.runs r JOIN public.messages m ON m.run_id=r.id AND m.organization_id=r.organization_id AND m.user_id=r.user_id`
+type HistoryRow = QueryResultRow & { id: number | string; legacy_run?: unknown; failure_code?: string | null; failure_message?: string | null
+  created_at: Date; run_started_at: Date; run_ended_at: Date; turn_sequence: number; message_sequence: number }
+// The public run identity must match the live task. The transcript row ID
+// remains internal; imported turns without an execution retain their ID.
+const historyRecord = ({ legacy_run, failure_code, failure_message, ...row }: HistoryRow, workspaceId: string): PrivateHistoryRecord =>
+  ({ ...row, ...(legacy_run ? { legacy_run } : {}), ...(failure_code ? { failure_code } : {}), ...(failure_message ? { failure_message } : {}),
+    id: Number(row.id), created_at: iso(row.created_at), run_started_at: iso(row.run_started_at), run_ended_at: iso(row.run_ended_at), workspace_id: workspaceId }) as PrivateHistoryRecord
 type AgentRow = QueryResultRow & { id:string; organization_id:string; user_id:number; workspace_id:string; name:string; harness_kind:string;
   harness_config:Record<string,unknown>; capabilities:string[]; llm_model:string|null; avatar_data_url:string|null; version:number; created_at:Date; updated_at:Date }
 type WorkspaceRow = QueryResultRow & { id:string; organization_id:string; user_id:number; slug:string; name:string; kind:'project'; visibility:'personal'; status:'active'|'archived'; version:number; created_at:Date; updated_at:Date }
-type SessionRow = QueryResultRow & { id:string; organization_id:string; user_id:number; agent_id:string; workspace_id:string; title:string|null; scope:'private'; version:number; last_sequence:number; created_at:Date; closed_at:Date|null; deleted_at:Date|null }
+type SessionRow = { id:string; organization_id:string; user_id:number; agent_id:string; workspace_id:string; title:string|null; scope:'private'; version:number; last_sequence:number; created_at:Date; closed_at:Date|null; deleted_at:Date|null }
 const agentRecord = (r:AgentRow): PrivateAgentRecord => ({ id:r.id,organizationId:r.organization_id,userId:r.user_id,workspaceId:r.workspace_id,name:r.name,harnessKind:r.harness_kind,
   harnessConfigJson:JSON.stringify(r.harness_config),capabilitiesJson:JSON.stringify(r.capabilities),llmModel:r.llm_model,avatarDataUrl:r.avatar_data_url,version:r.version,createdAt:iso(r.created_at),updatedAt:iso(r.updated_at) })
 const workspaceRecord = (r:WorkspaceRow): PrivateWorkspaceRecord => ({ id:r.id,organizationId:r.organization_id,userId:r.user_id,slug:r.slug,name:r.name,kind:r.kind,visibility:r.visibility,status:r.status,version:r.version,createdAt:iso(r.created_at),updatedAt:iso(r.updated_at) })
@@ -328,6 +340,26 @@ export class PostgresConversationStore implements PrivateConversationStore {
         AND m.role='assistant' AND m.id>s.last_read_message_id
       GROUP BY s.agent_id${bySession?',s.id':''}`,[this.scope.organizationId,this.scope.userId])).rows)
   }
+  /** The client subtracts the visible count from the Agent total. Both must use the same
+   * statement snapshot, including when another device marks a reply read concurrently. */
+  async unreadActivity(shown?:{agentId:string;sessionId:string}):Promise<{unreads:Array<{agent_id:string;unread_count:number}>,visible:{agent_id:string;session_id:string;unread_count:number}|null}> {
+    if(!shown)return {unreads:await this.unreads(),visible:null}
+    return this.execute(async c=>{
+      const {rows}=await c.query<{agent_id:string;unread_count:number;visible_count:number}>(`
+        SELECT s.agent_id,count(DISTINCT r.id)::int AS unread_count,
+          (count(DISTINCT r.id) FILTER (WHERE s.agent_id=$3 AND s.id=$4))::int AS visible_count
+        FROM public.sessions s
+        JOIN public.runs r ON r.session_id=s.id JOIN public.messages m ON m.run_id=r.id
+        WHERE s.organization_id=$1 AND s.user_id=$2 AND s.deleted_at IS NULL
+          AND m.role='assistant' AND m.id>s.last_read_message_id GROUP BY s.agent_id`,
+        [this.scope.organizationId,this.scope.userId,shown.agentId,shown.sessionId])
+      const count=rows.find(row=>row.agent_id===shown.agentId)?.visible_count
+      return {
+        unreads:rows.map(({agent_id,unread_count})=>({agent_id,unread_count})),
+        visible:count?{agent_id:shown.agentId,session_id:shown.sessionId,unread_count:count}:null,
+      }
+    })
+  }
   async markRead(agentId:string,sessionId:string,throughId:number):Promise<void> {
     if(!Number.isSafeInteger(throughId)||throughId<0)throw invalid()
     return this.execute(async c=>{
@@ -340,22 +372,34 @@ export class PostgresConversationStore implements PrivateConversationStore {
     })
   }
 
-  async history(agentId:string,sessionId:string,limit=100,after:HistoryCursor={turn:0,message:0}):Promise<PrivateHistoryPage> {
+  async history(agentId:string,sessionId:string,limit=100,after:HistoryCursor={turn:0,message:0},latest=false):Promise<PrivateHistoryPage> {
     page(limit)
     if (![after.turn,after.message].every(n => Number.isInteger(n) && n >= 0 && n <= 2147483647)) throw invalid()
     return this.execute(async c => {
       await this.requireAgent(c,agentId)
       const session = await this.requireSession(c,agentId,sessionId)
-      // The public run identity must match the live task. The transcript row ID
-      // remains internal; imported turns without an execution retain their ID.
-      const result = await c.query(`SELECT m.id,coalesce(r.execution_job_id,r.id) AS run_id,r.state AS run_state,r.failure_code,r.failure_message,m.role,m.content,m.tool_name,m.tool_call_id,m.is_error,m.created_at,
-        r.started_at AS run_started_at,r.ended_at AS run_ended_at,r.sequence AS turn_sequence,m.sequence AS message_sequence,r.legacy_source AS legacy_run
-        FROM public.runs r JOIN public.messages m ON m.run_id=r.id AND m.organization_id=r.organization_id AND m.user_id=r.user_id
+      if (latest) return this.newest(c,sessionId,limit,after.turn,session.workspace_id,String(session.last_sequence))
+      const result = await c.query(`${historyRows}
         WHERE r.session_id=$1 AND r.organization_id=$2 AND r.user_id=$3 AND (r.sequence,m.sequence)>($4,$5)
         ORDER BY r.sequence,m.sequence LIMIT $6`,[sessionId,this.scope.organizationId,this.scope.userId,after.turn,after.message,limit+1])
-      const items = result.rows.slice(0,limit).map(({legacy_run,failure_code,failure_message,...row}) => ({...row,...(legacy_run?{legacy_run}:{}),...(failure_code?{failure_code}:{}),...(failure_message?{failure_message}:{}),id:Number(row.id),created_at:iso(row.created_at),run_started_at:iso(row.run_started_at),run_ended_at:iso(row.run_ended_at),workspace_id:session.workspace_id})) as PrivateHistoryRecord[]
+      const items = result.rows.slice(0,limit).map(row => historyRecord(row,session.workspace_id))
       const last = items.at(-1)
       return {items,revision:String(session.last_sequence),next:result.rows.length > limit && last ? {turn:last.turn_sequence,message:last.message_sequence} : null}
     })
+  }
+  /** Newest rows of one session, never split from the turn they start in. The
+   * cursor of the page names that turn, so the next page ends before it. */
+  private async newest(c:PoolClient,sessionId:string,limit:number,beforeTurn:number,workspaceId:string,revision:string):Promise<PrivateHistoryPage> {
+    const scope=[sessionId,this.scope.organizationId,this.scope.userId]
+    // One row more than asked names the turn the window starts in.
+    const recent=(await c.query(`${historyRows} WHERE r.session_id=$1 AND r.organization_id=$2 AND r.user_id=$3 AND ($4::integer=0 OR r.sequence<$4)
+      ORDER BY r.sequence DESC,m.sequence DESC LIMIT $5`,[...scope,beforeTurn,limit+1])).rows
+    if (!recent.length)return {items:[],revision,next:null}
+    if (recent.length<=limit)return {items:[...recent].reverse().map(row => historyRecord(row,workspaceId)),revision,next:null}
+    const first=recent[recent.length-1].turn_sequence as number
+    const whole=(await c.query(`${historyRows} WHERE r.session_id=$1 AND r.organization_id=$2 AND r.user_id=$3 AND r.sequence=$4 ORDER BY m.sequence`,[...scope,first])).rows
+    const earlier=(await c.query('SELECT 1 FROM public.runs WHERE session_id=$1 AND organization_id=$2 AND user_id=$3 AND sequence<$4 LIMIT 1',[...scope,first])).rowCount
+    return {items:[...whole,...recent.slice(0,-1).filter(row => row.turn_sequence!==first).reverse()].map(row => historyRecord(row,workspaceId)),revision,
+      next:earlier?{turn:first,message:0}:null}
   }
 }

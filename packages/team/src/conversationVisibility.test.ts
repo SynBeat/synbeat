@@ -35,3 +35,24 @@ it('keeps stale unread polls for the visible session out of badges while countin
   expect(privateUnreadCounts(rows,visible)['agent:a']).toBe(5)
   expect(privateUnreadCounts(rows)['agent:a']).toBe(6)
 })
+
+it('takes the conversation on screen out of its Agent badge from the one count the Hub sends for it',()=>{
+  const perAgent={hub:[{agent_id:'a',unread_count:6},{agent_id:'b',unread_count:2}],local:[],shown:{agent_id:'a',session_id:'open',unread_count:1}}
+  const visible={agentId:'a',sessionId:'open',storage:'hub' as const}
+  expect(privateUnreadCounts(perAgent,visible)).toEqual({'agent:a':5,'agent:b':2})
+  // Until the Hub has answered about a conversation just opened, nothing is taken out and the count stays whole.
+  expect(privateUnreadCounts(perAgent,{...visible,sessionId:'other'})).toEqual({'agent:a':6,'agent:b':2})
+  expect(privateUnreadCounts(perAgent)).toEqual({'agent:a':6,'agent:b':2})
+  // A conversation kept on this device, not on the Hub, leaves what the Hub answered alone.
+  expect(privateUnreadCounts(perAgent,{...visible,storage:'local'})).toEqual({'agent:a':6,'agent:b':2})
+  // Never below nothing, whatever an older answer said.
+  expect(privateUnreadCounts({hub:[{agent_id:'a',unread_count:0}],local:[],shown:{agent_id:'a',session_id:'open',unread_count:2}},visible)).toEqual({'agent:a':0})
+})
+
+it('counts the sessions kept on this device one by one beside the counts per Agent from the Hub',()=>{
+  const rows={hub:[{agent_id:'a',unread_count:4}],local:[{agent_id:'a',session_id:'open',unread_count:3},{agent_id:'a',session_id:'other',unread_count:1}]}
+  expect(privateUnreadCounts(rows,{agentId:'a',sessionId:'open',storage:'local'})).toEqual({'agent:a':5})
+  // An older Hub answers one row per session and sends no count of the conversation on screen.
+  const older={hub:[{agent_id:'a',session_id:'open',unread_count:2},{agent_id:'a',session_id:'other',unread_count:2}],local:[]}
+  expect(privateUnreadCounts(older,{agentId:'a',sessionId:'open',storage:'hub'})).toEqual({'agent:a':2})
+})

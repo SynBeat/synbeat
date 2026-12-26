@@ -48,6 +48,8 @@ export interface PrivateTaskPoll { version: 1; active: Array<{ id: string; curso
 export interface PrivateExecutionView {
   available: boolean
   unavailable_reason?: string
+  /** Saved selection from the SQL Hub. It can outlive the active binding. */
+  settings?: { device_grant_id: string | null; device_grant_version: number | null } | null
   /** Present on SQL-backed Hubs. Mutations must use the version that was read. */
   settings_version?: number
   reviews?: Array<{ agent_id: string; session_id: string; job_id: string; attempt: number }>

@@ -1,8 +1,9 @@
 import {createHash,randomUUID} from 'node:crypto'
 import {z} from 'zod'
 import {HttpError} from '@synbeat/core'
-import {DeviceStoreError,PostgresDeviceStore,type DeviceCredential,type PostgresDatabase,type TenantScope} from '@synbeat/core/postgres'
+import {DeviceStoreError,PostgresDeviceStore,type AuthenticatedDevice,type DeviceCredential,type PostgresDatabase,type TenantScope} from '@synbeat/core/postgres'
 import {assertNativeRuntimeRunGrant,canonicalJson,nativeRuntimeRequestDigest,signNativeRuntimeRunGrant} from '@synbeat/security'
+import {NATIVE_DRAFT_SESSION_ID,nativeSubmissionTitle} from '@synbeat/types'
 import type {NativeRuntimeConfiguration,NativeRuntimeRunGrant,NativeRuntimeTask,NativeRuntimeTaskDelivery,NativeRuntimeTaskState,SignedNativeRuntimeRunGrant} from '@synbeat/types'
 
 const identifier=z.string().regex(/^[A-Za-z0-9_.:-]{1,160}$/)
@@ -33,6 +34,28 @@ export class PostgresNativeTaskService {
     await c.query('SELECT public.synbeat_lock_execution_users($1::integer[])',[[this.scope.userId]])
     return work(c)
   })}
+  async remoteTarget(agentId:string,sessionId:string):Promise<import('./nativeRemote.js').RemoteTarget>{
+    return this.database.withScope(this.scope,async c=>{
+      const row=(await c.query(`SELECT b.connection_id,b.revision,n.id,n.epoch,r.harness_kind
+        FROM public.agents a
+        JOIN public.agent_runtime_bindings b ON b.agent_id=a.id AND b.user_id=a.user_id AND b.organization_id=a.organization_id
+        JOIN public.native_runtime_connections r ON r.id=b.connection_id AND r.user_id=a.user_id AND r.organization_id=a.organization_id AND r.revoked_at IS NULL
+        JOIN public.execution_devices n ON n.id=r.node_id AND n.user_id=a.user_id AND n.revoked_at IS NULL
+        JOIN public.memberships m ON m.organization_id=n.organization_id AND m.user_id=n.user_id
+        JOIN public.users u ON u.id=n.user_id
+        WHERE a.organization_id=$1 AND a.user_id=$2 AND a.id=$3 AND a.deleted_at IS NULL AND n.organization_id=a.organization_id
+        AND ($4::text=$5::text OR EXISTS (SELECT 1 FROM public.sessions s
+          WHERE s.organization_id=a.organization_id AND s.user_id=a.user_id AND s.agent_id=a.id AND s.id=$4
+          AND s.scope='private' AND s.closed_at IS NULL AND s.deleted_at IS NULL))
+        AND n.membership_version=m.access_version AND n.user_token_version=u.token_version
+        AND n.heartbeat_at>clock_timestamp()-interval '45 seconds'`,[this.scope.organizationId,this.scope.userId,agentId,sessionId,NATIVE_DRAFT_SESSION_ID])).rows[0]
+      if(!row)throw new HttpError(409,'请确认已连接的电脑在线，且智能体仍使用该连接。')
+      return {...this.scope,nodeId:row.id,epoch:row.epoch,connectionId:row.connection_id,bindingRevision:row.revision,harness:row.harness_kind}
+    })
+  }
+  remoteOwner(credential:DeviceCredential){
+    return this.devices.withDevice(credential,async(_c,node)=>({...this.scope,nodeId:node.id,epoch:node.epoch}))
+  }
   private async target(c:PoolClient,input:Selection,nodeId?:string):Promise<Target>{
     await c.query('SELECT pg_advisory_xact_lock_shared(hashtextextended($1,1937337964))',[this.scope.organizationId+':'+input.agentId])
     const binding=(await c.query('SELECT connection_id,revision FROM public.agent_runtime_bindings WHERE agent_id=$1',[input.agentId])).rows[0]
@@ -88,17 +111,21 @@ export class PostgresNativeTaskService {
   prepare(credential:DeviceCredential,input:unknown){
     const body=parse(preparation,input)
     return this.devices.withDevice(credential,async(c,node)=>{
-      const {version,configuration:config,...selected}=body,target=await this.target(c,selected,node.id),now=(await c.query('SELECT clock_timestamp() AS now')).rows[0].now as Date
-      try{assertNativeRuntimeRunGrant(this.payload('configuration-check','configuration-check',new Date(now.getTime()+45000),target,config,now))}catch{throw new HttpError(422,'原生启动配置无效。')}
-      await c.query('SELECT pg_advisory_xact_lock(hashtextextended($1,1937337966))',[this.scope.organizationId+':'+this.scope.userId])
-      await c.query('DELETE FROM public.native_runtime_configurations WHERE expires_at<=clock_timestamp()')
-      const key=hash(target),count=(await c.query('SELECT count(*)::integer AS count FROM public.native_runtime_configurations WHERE target_hash<>$1',[key])).rows[0].count
-      if(count>=4096)throw new HttpError(503,'原生启动配置数量已达上限。')
-      const row=(await c.query(`INSERT INTO public.native_runtime_configurations(organization_id,user_id,target_hash,configuration,expires_at)
-        VALUES($1,$2,$3,$4,clock_timestamp()+interval '45 seconds') ON CONFLICT(organization_id,user_id,target_hash)
-        DO UPDATE SET configuration=excluded.configuration,expires_at=excluded.expires_at RETURNING expires_at`,[this.scope.organizationId,this.scope.userId,key,JSON.stringify(config)])).rows[0]
-      return {expiresAt:row.expires_at.toISOString()}
+      const {version,configuration:config,...selected}=body,target=await this.target(c,selected,node.id)
+      return this.publish(c,target,config)
     })
+  }
+  private async publish(c:PoolClient,target:Target,config:NativeRuntimeConfiguration){
+    const now=(await c.query('SELECT clock_timestamp() AS now')).rows[0].now as Date
+    try{assertNativeRuntimeRunGrant(this.payload('configuration-check','configuration-check',new Date(now.getTime()+45000),target,config,now))}catch{throw new HttpError(422,'原生启动配置无效。')}
+    await c.query('SELECT pg_advisory_xact_lock(hashtextextended($1,1937337966))',[this.scope.organizationId+':'+this.scope.userId])
+    await c.query('DELETE FROM public.native_runtime_configurations WHERE expires_at<=clock_timestamp()')
+    const key=hash(target),count=(await c.query('SELECT count(*)::integer AS count FROM public.native_runtime_configurations WHERE target_hash<>$1',[key])).rows[0].count
+    if(count>=4096)throw new HttpError(503,'原生启动配置数量已达上限。')
+    const row=(await c.query(`INSERT INTO public.native_runtime_configurations(organization_id,user_id,target_hash,configuration,expires_at)
+      VALUES($1,$2,$3,$4,clock_timestamp()+interval '45 seconds') ON CONFLICT(organization_id,user_id,target_hash)
+      DO UPDATE SET configuration=excluded.configuration,expires_at=excluded.expires_at RETURNING expires_at`,[this.scope.organizationId,this.scope.userId,key,JSON.stringify(config)])).rows[0]
+    return {expiresAt:row.expires_at.toISOString()}
   }
   private async row(c:PoolClient,id:string){const row=(await c.query('SELECT * FROM public.native_runtime_tasks WHERE id=$1',[id])).rows[0];if(!row)throw missing();return row}
   private async policy(c:PoolClient,agent:string,session:string,claim=false){
@@ -140,18 +167,31 @@ export class PostgresNativeTaskService {
     return selection?this.submit(agentId,sessionId,{...selection,request_id:requestId,message:'/compact'}):null
   }
   submit(agentId:string,sessionId:string,input:unknown){
-    const body=parse(submission,input),selected=parse(selection,{agentId,sessionId,connectionId:body.connection_id,bindingRevision:body.binding_revision,workspaceGrantId:body.workspace_grant_id})
+    return this.enqueue(agentId,sessionId,parse(submission,input))
+  }
+  // Only a node-authenticated request can supply a launch configuration.
+  // Authenticate, bind the exact target, publish and admit in one transaction.
+  submitPrepared(credential:DeviceCredential,input:unknown){
+    const body=parse(preparation.extend({request_id:identifier,message:submission.shape.message}).strict(),input)
+    return this.enqueue(body.agentId,body.sessionId,{request_id:body.request_id,message:body.message,
+      connection_id:body.connectionId,binding_revision:body.bindingRevision,workspace_grant_id:body.workspaceGrantId},
+      {credential,configuration:body.configuration})
+  }
+  private enqueue(agentId:string,sessionId:string,body:z.infer<typeof submission>,device?:{credential:DeviceCredential;configuration:NativeRuntimeConfiguration}){
+    const selected=parse(selection,{agentId,sessionId,connectionId:body.connection_id,bindingRevision:body.binding_revision,workspaceGrantId:body.workspace_grant_id})
     if(!body.message.trim())throw new HttpError(422,'任务消息不能为空。')
     return this.transaction(async c=>{
       await c.query('SELECT pg_advisory_xact_lock(hashtextextended($1,1937337956))',[this.scope.organizationId+':'+this.scope.userId+':'+body.request_id])
       await c.query('SELECT pg_advisory_xact_lock(hashtextextended($1,1937337965))',[this.scope.organizationId+':'+this.scope.userId])
+      const node=device?await this.devices.authenticate(c,device.credential):undefined
       const previous=(await c.query('SELECT * FROM public.native_runtime_tasks WHERE request_id=$1',[body.request_id])).rows[0]
       if(previous){
+        if(node&&(previous.node_id!==node.id||previous.node_epoch!==node.epoch))throw conflict()
         if(previous.agent_id!==agentId||previous.session_id!==sessionId||previous.message!==body.message||previous.connection_id!==body.connection_id||previous.target.bindingRevision!==body.binding_revision||previous.workspace_grant_id!==body.workspace_grant_id)throw conflict()
         return taskView(await this.live(c,previous))
       }
       if((await c.query('SELECT 1 FROM public.execution_jobs WHERE request_id=$1',[body.request_id])).rowCount)throw conflict()
-      const target=await this.target(c,selected)
+      const target=await this.target(c,selected,node?.id)
       // Preserve idempotent retries above. A new turn must use the original chat's runtime.
       const origin=(await c.query(`SELECT last_sequence,(SELECT connection_id FROM public.native_runtime_tasks
         WHERE session_id=$1 ORDER BY created_at DESC,id DESC LIMIT 1) AS connection_id FROM public.sessions WHERE id=$1`,[sessionId])).rows[0]
@@ -159,18 +199,26 @@ export class PostgresNativeTaskService {
         throw new HttpError(409,'此会话使用其他运行方式。请切回原运行方式，或新建会话。')
       const policy=await this.policy(c,agentId,sessionId)
       if(policy.reason)throw new HttpError(409,'运行策略不允许此原生任务。')
-      const config=await this.configuration(c,target)
+      const config=device?.configuration??await this.configuration(c,target)
       const pending=(await c.query(`SELECT * FROM public.native_runtime_tasks WHERE (agent_id=$1 OR node_id=$2 AND target->>'workspaceRef'=$3)
         AND state IN ('queued','running','cancelling') ORDER BY id`,[agentId,target.nodeId,target.workspaceRef])).rows
       for(const row of pending)await this.live(c,row)
+      // What holds a folder: work in flight on it, or a result awaiting review whose
+      // process tree was not confirmed stopped, because that work may still be running.
+      // A result whose process did stop holds only its own conversation.
       if((await c.query('SELECT public.synbeat_agent_source_busy($1) AS busy',[agentId])).rows[0].busy||
-        (await c.query("SELECT 1 FROM public.native_runtime_tasks WHERE node_id=$1 AND target->>'workspaceRef'=$2 AND state IN ('queued','running','cancelling','unknown') LIMIT 1",[target.nodeId,target.workspaceRef])).rowCount)throw new HttpError(409,'智能体或工作空间有在途任务或待检查结果。')
+        (await c.query(`SELECT 1 FROM public.native_runtime_tasks
+          WHERE (agent_id=$3 AND session_id=$4 AND state='unknown')
+             OR (node_id=$1 AND target->>'workspaceRef'=$2 AND
+               (state IN ('queued','running','cancelling') OR (state='unknown' AND report_json->>'stopped' IS DISTINCT FROM 'true')))
+          LIMIT 1`,[target.nodeId,target.workspaceRef,agentId,sessionId])).rowCount)throw new HttpError(409,'智能体或工作空间有在途任务或待检查结果。')
+      if(device)await this.publish(c,target,config)
       const now=(await c.query('SELECT clock_timestamp() AS now')).rows[0].now as Date,deadline=new Date(now.getTime()+1800000),id=(body.message==='/compact'?'native-compact-':'native-')+randomUUID()
       if(!this.signingEnv.SYNBEAT_RUN_GRANT_PRIVATE_KEY)throw new HttpError(503,'Hub 尚未配置原生执行签名密钥。')
       signNativeRuntimeRunGrant(this.payload(id,body.message,deadline,target,config,now),this.signingEnv)
       const row=(await c.query(`INSERT INTO public.native_runtime_tasks(id,organization_id,user_id,agent_id,session_id,node_id,node_epoch,connection_id,workspace_grant_id,request_id,message,target,configuration,deadline_at,policy_workspace_id)
         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) RETURNING *`,[id,this.scope.organizationId,this.scope.userId,agentId,sessionId,target.nodeId,target.nodeEpoch,body.connection_id,body.workspace_grant_id,body.request_id,body.message,JSON.stringify(target),JSON.stringify(config),deadline,policy.workspaceId])).rows[0]
-      await c.query('UPDATE public.sessions SET title=$2,version=version+1 WHERE id=$1 AND title IS NULL',[sessionId,Array.from(body.message.trim().replace(/\s+/g,' ')).slice(0,80).join('')])
+      await c.query('UPDATE public.sessions SET title=$2,version=version+1 WHERE id=$1 AND title IS NULL',[sessionId,nativeSubmissionTitle(body.message)])
       return taskView(row)
     })
   }
@@ -194,43 +242,51 @@ export class PostgresNativeTaskService {
       return taskView((await c.query("UPDATE public.native_runtime_tasks SET state='cancelled',reviewed_at=clock_timestamp() WHERE id=$1 RETURNING *",[id])).rows[0])
     })
   }
-  poll(credential:DeviceCredential,input:unknown,compactSupported=false){
+  /** The poll a node asks for. Checked before any transaction is opened. */
+  static pollBody(input:unknown){
     const body=parse(z.object({version:z.literal(1),active:z.array(identifier).max(16)}).strict(),input)
     if(new Set(body.active).size!==body.active.length)throw new HttpError(422,'重复的原生任务。')
-    return this.devices.withDevice(credential,async(c,node)=>{
-      const rows=new Map<string,Row>()
-      for(const id of body.active){const row=await this.row(c,id);if(row.node_id!==node.id||row.node_epoch!==node.epoch)throw missing();rows.set(id,row)}
-      const pending=(await c.query("SELECT * FROM public.native_runtime_tasks WHERE node_id=$1 AND node_epoch=$2 AND state IN ('queued','running','cancelling') ORDER BY created_at,id LIMIT 64",[node.id,node.epoch])).rows
-      for(const row of pending)rows.set(row.id,row)
-      const result:NativeRuntimeTaskDelivery[]=[];let claimed=false
-      for(const original of rows.values()){
-        let row=await this.live(c,original),delivery:NativeRuntimeTaskDelivery={task:taskView(row)}
-        if(row.id.startsWith('native-compact-')&&!compactSupported&&row.state==='queued'){
-          await c.query("UPDATE public.native_runtime_tasks SET state='failed',ended_at=clock_timestamp() WHERE id=$1",[row.id])
-          continue
-        }
-        if(row.state==='queued'&&!claimed&&body.active.length<16||row.state==='running'&&body.active.includes(row.id)){
-          const queued=row.state==='queued',policy=queued?await this.policy(c,row.agent_id,row.session_id,true):null
-          if(policy?.reason){result.push(delivery);continue}
-          const now=(await c.query('SELECT clock_timestamp() AS now')).rows[0].now as Date
-          const deadline=policy?.seconds?new Date(Math.min(row.deadline_at.getTime(),now.getTime()+policy.seconds*1000)):row.deadline_at
-          const grant=signNativeRuntimeRunGrant(this.payload(row.id,row.message,deadline,row.target,row.configuration,now),this.signingEnv)
-          const old=row.grant_json as SignedNativeRuntimeRunGrant|null
-          if(row.state==='queued'||!old||grant.payload.expiresAt>old.payload.expiresAt){
-            row=(await c.query(`UPDATE public.native_runtime_tasks SET state='running',grant_json=$2,lease_until=$3,deadline_at=$4,
-              policy_started_at=coalesce(policy_started_at,$5) WHERE id=$1 RETURNING *`,
-            [row.id,JSON.stringify(grant),grant.payload.expiresAt,deadline,now])).rows[0]
-            delivery.task=taskView(row)
-            if(queued){delivery.start={query:row.message,grant};claimed=true}else delivery.renewal=grant
-          }
-        }
-        result.push(delivery)
+    return body
+  }
+  poll(credential:DeviceCredential,input:unknown,compactSupported=false):Promise<NativeRuntimeTaskDelivery[]>{
+    const body=PostgresNativeTaskService.pollBody(input)
+    return this.devices.withDevice(credential,(c,node)=>this.pollAuthenticated(c,node,body,compactSupported))
+  }
+  /** The same poll for a device already authenticated on `c`, in this transaction.
+   * It lets one node frame read several queues behind a single authentication. */
+  async pollAuthenticated(c:PoolClient,node:AuthenticatedDevice,body:{version:1;active:string[]},compactSupported=false):Promise<NativeRuntimeTaskDelivery[]>{
+    const rows=new Map<string,Row>()
+    for(const id of body.active){const row=await this.row(c,id);if(row.node_id!==node.id||row.node_epoch!==node.epoch)throw missing();rows.set(id,row)}
+    const pending=(await c.query("SELECT * FROM public.native_runtime_tasks WHERE node_id=$1 AND node_epoch=$2 AND state IN ('queued','running','cancelling') ORDER BY created_at,id LIMIT 64",[node.id,node.epoch])).rows
+    for(const row of pending)rows.set(row.id,row)
+    const result:NativeRuntimeTaskDelivery[]=[];let claimed=false
+    for(const original of rows.values()){
+      let row=await this.live(c,original),delivery:NativeRuntimeTaskDelivery={task:taskView(row)}
+      if(row.id.startsWith('native-compact-')&&!compactSupported&&row.state==='queued'){
+        await c.query("UPDATE public.native_runtime_tasks SET state='failed',ended_at=clock_timestamp() WHERE id=$1",[row.id])
+        continue
       }
-      return result
-    })
+      if(row.state==='queued'&&!claimed&&body.active.length<16||row.state==='running'&&body.active.includes(row.id)){
+        const queued=row.state==='queued',policy=queued?await this.policy(c,row.agent_id,row.session_id,true):null
+        if(policy?.reason){result.push(delivery);continue}
+        const now=(await c.query('SELECT clock_timestamp() AS now')).rows[0].now as Date
+        const deadline=policy?.seconds?new Date(Math.min(row.deadline_at.getTime(),now.getTime()+policy.seconds*1000)):row.deadline_at
+        const grant=signNativeRuntimeRunGrant(this.payload(row.id,row.message,deadline,row.target,row.configuration,now),this.signingEnv)
+        const old=row.grant_json as SignedNativeRuntimeRunGrant|null
+        if(row.state==='queued'||!old||grant.payload.expiresAt>old.payload.expiresAt){
+          row=(await c.query(`UPDATE public.native_runtime_tasks SET state='running',grant_json=$2,lease_until=$3,deadline_at=$4,
+            policy_started_at=coalesce(policy_started_at,$5) WHERE id=$1 RETURNING *`,
+          [row.id,JSON.stringify(grant),grant.payload.expiresAt,deadline,now])).rows[0]
+          delivery.task=taskView(row)
+          if(queued){delivery.start={query:row.message,grant};claimed=true}else delivery.renewal=grant
+        }
+      }
+      result.push(delivery)
+    }
+    return result
   }
   report(credential:DeviceCredential,id:string,input:unknown){
-    const body=parse(z.object({version:z.literal(1),outcome:z.enum(['completed','failed','cancelled','unknown'])}).strict(),input)
+    const body=parse(z.object({version:z.literal(1),outcome:z.enum(['completed','failed','cancelled','unknown']),stopped:z.literal(true).optional()}).strict(),input)
     return this.devices.withDevice(credential,async(c,node)=>{
       const original=await this.row(c,id)
       if(original.node_id!==node.id||original.node_epoch!==node.epoch||!original.grant_json)throw missing()

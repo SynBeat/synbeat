@@ -14,6 +14,7 @@ import { NativeCodexHost, NativeCodexJournal, ExecutorApprovalBridge } from '../
 import { createAgentRuntimeBindingRoutes } from '../routes/nativeRuntimeConnections.js'
 import { createExecutionNodeRoutes } from '../routes/executionNodes.js'
 import { HubDatabaseAdapter } from '../db/adapter.js'
+import { NativeRemoteRelay } from './nativeRemote.js'
 import { NativeRuntimeConnectionService } from './nativeRuntimeConnectionService.js'
 import { ExecutionNodeService, type ExecutionNode } from './executionNodeService.js'
 import { NativeRuntimeTaskService, type NativeRuntimeConfiguration } from './nativeRuntimeTaskService.js'
@@ -246,6 +247,160 @@ describe('native task HTTP and device host integration', { timeout: 15_000 }, ()
     router.route('/api/hub/runtime', createExecutionNodeRoutes(new HubDatabaseAdapter(getDatabase(), 'org'), fetch, tasks))
     return router
   }
+  it('reports only bounded durations from one relay, without disclosing the command or response',async()=>{
+    const log=vi.spyOn(console,'info').mockImplementation(()=>{})
+    try{
+      const relay=new NativeRemoteRelay(true)
+      const target={organizationId:'hidden-org',userId:2,nodeId:'hidden-device',epoch:'epoch',connectionId:'cli',bindingRevision:1,harness:'codex' as const}
+      const control=new AbortController()
+      relay.poll(target)
+      const wait=relay.wait(()=>target,control.signal)
+      const reply=relay.exchange('agent','session',{connectionId:'cli',bindingRevision:1,action:{kind:'submit',message:'hidden-query',requestId:'req',workspaceGrantId:'grant'}},control.signal,()=>target)
+      const [cmd]=await wait
+      expect(cmd.measure).toBe(true)
+      const body={output:'hidden-result'}
+      await expect(relay.answer(target,cmd.id,{status:201,body,timings:{path:'private'}})).rejects.toThrow('格式')
+      await relay.answer(target,cmd.id,{status:201,body,timings:{desktopMs:13,prepareMs:7}})
+      expect(await reply).toEqual({status:201,body})
+      expect(log).toHaveBeenLastCalledWith('native-relay',expect.objectContaining({action:'submit',status:201,desktopMs:13,prepareMs:7,
+        queueMs:expect.any(Number),firstReplyMs:expect.any(Number),totalMs:expect.any(Number)}))
+      expect(JSON.stringify(log.mock.calls)).not.toMatch(/hidden|private|grant|epoch/)
+    }finally{log.mockRestore()}
+  })
+  it('leaves a phone command for the listening long poll instead of claiming it on the short poll',async()=>{
+    const router=app(service),base='/api/agents/agent/sessions/session/native-tasks/remote'
+    const headers={'Content-Type':'application/json','x-synbeat-node-epoch':'epoch','x-synbeat-node-token':'node-token','x-synbeat-native-remote':'1'}
+    const pollRemote=async()=>await (await router.request('/api/hub/runtime/nodes/node/poll',{method:'POST',headers,
+      body:JSON.stringify({commandCursors:{},native_execution:{version:1,active:[]}})})).json()
+    expect(await pollRemote()).toMatchObject({remote:[],remoteWait:true})
+    const listening=router.request('/api/hub/runtime/nodes/node/native-tasks/remote-wait',{method:'POST',headers,body:'{}'})
+    const device={organizationId:'org',userId:alice.id,nodeId:'node',epoch:'epoch'}
+    await vi.waitFor(()=>expect(service.remote.waiting(device)).toBe(true))
+    const phone=router.request(base,{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({connectionId,bindingRevision:1,action:{kind:'view'}})})
+    // The short poll saw the device and advertised the long poll, but took nothing.
+    const polled=await pollRemote()
+    expect(polled.remoteWait).toBe(true);expect(polled.remote??[]).toEqual([])
+    const batch=await (await listening).json()
+    expect(batch.remote).toHaveLength(1)
+    expect(batch.remote[0].action).toEqual({kind:'view'})
+    expect((await router.request('/api/hub/runtime/nodes/node/native-tasks/remote/'+batch.remote[0].id,{method:'POST',headers,
+      body:JSON.stringify({status:200,body:{items:[]}})})).status).toBe(200)
+    expect((await phone).status).toBe(200)
+    expect(service.remote.waiting(device)).toBe(false)
+    // Without a listener the short poll claims again immediately.
+    const next=router.request(base,{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({connectionId,bindingRevision:1,action:{kind:'folders'}})})
+    const claimed=await vi.waitFor(async()=>{const polled=await pollRemote();expect(polled.remote).toHaveLength(1);return polled.remote![0]})
+    expect(claimed.action).toEqual({kind:'folders'})
+    expect((await router.request('/api/hub/runtime/nodes/node/native-tasks/remote/'+claimed.id,{method:'POST',headers,
+      body:JSON.stringify({status:200,body:{items:[]}})})).status).toBe(200)
+    expect((await next).status).toBe(200)
+  })
+  it('relays a private request only once to the bound authenticated desktop and rechecks its owner',async()=>{
+    const router=app(service),base='/api/agents/agent/sessions/session/native-tasks/remote'
+    const headers={'Content-Type':'application/json','x-synbeat-node-epoch':'epoch','x-synbeat-node-token':'node-token','x-synbeat-native-remote':'1'}
+    const pollRemote=async()=>await (await router.request('/api/hub/runtime/nodes/node/poll',{method:'POST',headers,
+      body:JSON.stringify({commandCursors:{},native_execution:{version:1,active:[]}})})).json()
+    const send=(action:object={kind:'folders'},revision=1)=>router.request(base,{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({connectionId,bindingRevision:revision,action})})
+    const answer=(id:string,token='node-token')=>router.request('/api/hub/runtime/nodes/node/native-tasks/remote/'+id,{
+      method:'POST',headers:{...headers,'x-synbeat-node-token':token},body:JSON.stringify({status:200,body:{items:['folder']}})})
+    expect((await send()).status).toBe(503)
+    expect(await pollRemote()).toMatchObject({remote:[],remoteWait:true})
+    const waitPath='/api/hub/runtime/nodes/node/native-tasks/remote-wait'
+    const wait=(signal?:AbortSignal)=>router.request(waitPath,{method:'POST',headers,body:'{}',signal})
+    const aborted=new AbortController()
+    const cancelled=wait(aborted.signal)
+    aborted.abort()
+    expect(await (await cancelled).json()).toEqual({remote:[]})
+    const listening=wait()
+    const phone=send({kind:'view'})
+    const firstBatch=await (await listening).json()
+    expect(firstBatch.remote).toHaveLength(1)
+    expect(firstBatch.remote[0].action).toEqual({kind:'view'})
+    expect((await pollRemote()).remote).toEqual([])
+    expect((await answer(firstBatch.remote[0].id)).status).toBe(200)
+    expect((await phone).status).toBe(200)
+    expect((await send({kind:'view',path:'local file'})).status).toBe(422)
+    expect((await send({kind:'warm',workspaceGrantId:'grant',message:'draft'})).status).toBe(422)
+    expect((await send({kind:'permission',mode:'bypass'})).status).toBe(422)
+    expect((await send({kind:'projects',path:'local file'})).status).toBe(422)
+    const projectFiles={kind:'projectFiles',workspaceGrantId:'grant',operation:'directory',path:''}
+    for(const invalid of [{operation:'edit',path:'note.txt'},{operation:'read'},{path:'.git'},{path:'../outside'},{path:'C:/tool'},{root:'outside'}])
+      expect((await send({...projectFiles,...invalid})).status).toBe(422)
+    expect((await send({kind:'history',workspaceGrantId:'grant',operation:'preview',path:'file'})).status).toBe(422)
+    expect((await send({kind:'history',workspaceGrantId:'grant',operation:'resume'})).status).toBe(422)
+    expect((await router.request(base.replace('/session/','/native-draft/'),{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({connectionId,bindingRevision:1,action:{kind:'submit',workspaceGrantId:'grant',requestId:'draft',message:'hello'}})})).status).toBe(422)
+    expect((await send({kind:'projects',projectId:'../other'})).status).toBe(422)
+    expect((await send({kind:'codexFork',workspaceGrantId:'grant',threadId:'foreign'})).status).toBe(422)
+    expect((await send({kind:'codexWriter',workspaceGrantId:'grant',path:'project'})).status).toBe(422)
+    expect((await send({kind:'review',taskId:'other'})).status).toBe(422)
+    expect((await send({kind:'submit',message:'hi',requestId:'once',workspaceGrantId:'grant',permission:'full'})).status).toBe(422)
+    expect((await send({kind:'folders'},2)).status).toBe(409)
+    for(const user of [bob,{...alice,token_use:'worker'},{...alice,__jwtPayload:{org_id:'another'}}])
+      expect(()=>service.remoteTarget(user,'agent','session')).toThrow()
+    const next=async(action:object={kind:'folders'},sessionId='session',long=false)=>{
+      let id=''
+      await vi.waitFor(async()=>{
+        const {remote}=await pollRemote()
+        expect(remote).toHaveLength(1)
+        expect(remote[0]).toMatchObject({harness:'codex',agentId:'agent',connectionId,sessionId,bindingRevision:1,action})
+        expect(remote[0].longStream).toBe(long?true:undefined)
+        id=remote[0].id
+      })
+      return id
+    }
+    const draftFiles=router.request(base.replace('/session/','/native-draft/'),{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({connectionId,bindingRevision:1,action:projectFiles})})
+    expect((await answer(await next(projectFiles,'native-draft'))).status).toBe(200)
+    expect((await draftFiles).headers.get('cache-control')).toBe('no-store')
+    const pending=send(),id=await next()
+    expect((await pollRemote()).remote).toEqual([])
+    expect((await answer(id,'wrong')).status).toBe(403)
+    expect((await answer(id)).status).toBe(200)
+    const response=await pending
+    expect(response.headers.get('cache-control')).toBe('no-store')
+    expect(await response.json()).toEqual({items:['folder']})
+    expect((await answer(id)).status).toBe(404)
+    for(const action of [
+      {kind:'warm',workspaceGrantId:'grant'},
+      {kind:'history',workspaceGrantId:'grant',operation:'list'},
+      {kind:'projects'},
+      {kind:'projects',projectId:'d7616dbe-e874-450f-928b-106d40dfede9'},
+      {kind:'codexWriter',workspaceGrantId:'grant'},
+      {kind:'codexFork',workspaceGrantId:'grant',sourceSessionId:'previous-session'},
+    ]){
+      const request=send(action),requestId=await next(action)
+      expect((await answer(requestId)).status).toBe(200)
+      expect((await request).status).toBe(200)
+    }
+    const follow={kind:'view',follow:'task',cursor:0}
+    const live=await router.request(base+'?stream=2',{method:'POST',headers:{'Content-Type':'application/json',Accept:'text/event-stream'},
+      body:JSON.stringify({connectionId,bindingRevision:1,action:follow})})
+    const streamId=await next(follow,'session',true)
+    const frame=(more:boolean)=>router.request('/api/hub/runtime/nodes/node/native-tasks/remote/'+streamId,{
+      method:'POST',headers,body:JSON.stringify({status:200,body:{delta:{id:'task',output:more?'a':'b'}},...(more?{more:true}:{})})})
+    expect((await frame(true)).status).toBe(200)
+    expect((await frame(false)).status).toBe(200)
+    const frames=await live.text()
+    expect(frames).toMatch(/native.progress.*"output":"a".*native.end.*"output":"b"/s)
+    const revoked=await router.request(base,{method:'POST',headers:{'Content-Type':'application/json',Accept:'text/event-stream'},
+      body:JSON.stringify({connectionId,bindingRevision:1,action:follow})})
+    const revokedId=await next(follow)
+    const stale=send(),staleId=await next()
+    getRawDatabase().prepare("UPDATE sessions SET user_id=2 WHERE id='session'").run()
+    const denied=await router.request('/api/hub/runtime/nodes/node/native-tasks/remote/'+revokedId,{
+      method:'POST',headers,body:JSON.stringify({status:200,body:{delta:{output:'sensitive'}},more:true})})
+    expect(denied.status).toBeGreaterThanOrEqual(400)
+    const ended=await revoked.text()
+    expect(ended).toContain('native.end')
+    expect(ended).not.toMatch(/native.progress|sensitive/)
+    expect((await answer(revokedId)).status).toBe(404)
+    await answer(staleId)
+    expect((await stale).status).toBeGreaterThanOrEqual(400)
+  })
   it('uses authenticated node polling and bounded owner-only HTTP endpoints', async () => {
     const router = app(service), base = '/api/agents/agent/sessions/session/native-tasks'
     const post = { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(request()) }

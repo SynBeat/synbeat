@@ -49,7 +49,7 @@ export class PostgresDirectMessageStore {
         WHERE m.thread_id=$1 ORDER BY m.sequence DESC,a.ordinal LIMIT 5001`,[thread.id])).rows
     })
   }
-  async send(peerId:string,text:string,key?:string,attachments:DirectAttachment[]=[]){
+  async send(peerId:string,text:string,key?:string,attachments:DirectAttachment[]=[],senderUsername?:string){
     if(typeof text!=='string'||(!text.trim()&&!attachments.length)||text.trim().length>20000||text.includes('\0')||key!==undefined&&!/^[a-zA-Z0-9_-]{16,80}$/.test(key))throw invalid()
     if(attachments.length>10||attachments.some(a=>!a.name||a.name.length>255||/[\\/\x00-\x1f]/.test(a.name)||!Number.isInteger(a.size)||a.size<0||a.size>20*1024*1024||!/^direct\/[a-f0-9]{24}\.bin$/.test(a.ref)||!/^[a-f0-9]{64}$/.test(a.sha256)||!a.type||a.type.length>200||/[\r\n]/.test(a.type)))throw invalid()
     const body=text.trim(),request=key??randomUUID()
@@ -63,8 +63,9 @@ export class PostgresDirectMessageStore {
       const sequence=(await c.query('UPDATE public.direct_threads SET last_sequence=last_sequence+1 WHERE id=$1 RETURNING last_sequence',[t.id])).rows[0].last_sequence
       const row=(await c.query('INSERT INTO public.direct_messages(id,organization_id,thread_id,sequence,sender_user_id,request_id,body,attachments) VALUES($1,$2,$3,$4,$5,$6,$7,$8::jsonb) RETURNING *',
         [randomUUID(),this.scope.organizationId,t.id,sequence,this.scope.userId,request,body,JSON.stringify(attachments)])).rows[0]
-      const user=(await c.query('SELECT username FROM public.users WHERE id=$1',[this.scope.userId])).rows[0]
-      return {message:view({...row,username:user.username}),created:true}
+      // The authenticated request already carries the verified sender name.
+      const username=senderUsername??(await c.query('SELECT username FROM public.users WHERE id=$1',[this.scope.userId])).rows[0].username
+      return {message:view({...row,username}),created:true}
     })
   }
   async messages(peerId:string,limit=200,before?:number){
@@ -99,8 +100,9 @@ export class PostgresDirectMessageStore {
         LEFT JOIN public.direct_read_cursors r ON r.thread_id=t.id AND r.user_id=$1
         WHERE ($2::text IS NULL OR t.id>$2) ORDER BY t.id LIMIT 201`,[this.scope.userId,after??null])).rows
       const page=rows.slice(0,200)
+      // One directory read serves both the sidebar rows and their unread badges.
       return {items:kind==='unreads'?page.filter(r=>r.unread>0).map(r=>({sender_user_id:r.public_id,count:r.unread})):
-        page.map(r=>({peer_user_id:r.public_id,username:r.username,latest_message:view({...r,username:r.sender_name})})),next_cursor:rows.length>200?page.at(-1)!.thread_id as string:null}
+        page.map(r=>({peer_user_id:r.public_id,username:r.username,unread:r.unread as number,latest_message:view({...r,username:r.sender_name})})),next_cursor:rows.length>200?page.at(-1)!.thread_id as string:null}
     })
   }
 }

@@ -1,8 +1,8 @@
 import type { DesktopDeviceFilePeer } from './deviceFilePeer.js'
 import type { PrivateTaskPeer } from './privateTaskPeer.js'
-import { waitForNativeDelivery, type NativeTaskPeer } from './nativeTaskPeer.js'
+import { checkNativeBatch, type NativeTaskPeer } from './nativeTaskPeer.js'
 import type { DesktopRemoteToolPeer } from './remoteToolPeer.js'
-import { compactExecutorEvent } from '@synbeat/types'
+import { NATIVE_STREAM, NATIVE_STREAM_INTERRUPTED, NATIVE_STREAM_TOO_LARGE, compactExecutorEvent, isNativeRemoteRead } from '@synbeat/types'
 import { localModelBase } from '@synbeat/types'
 import { AGENT_MEMORY_INSTRUCTIONS } from '@synbeat/types'
 import { groupMemoryTool, approvedGroupMemoryPrompt } from './groupMemory.js'
@@ -19,9 +19,17 @@ import { skillEntries } from './privateSkills.js'
 import type { LocalExecutionFactory, LocalExecutionProcess } from './nativeExecution.js'
 import type { DesktopIdentity } from './hubClient.js'
 import { LocalToolApprovals } from './localToolApprovals.js'
+import { nativeViewFrames } from './nativeView.js'
+import { CHANNEL_DRAIN_BYTES, NodeChannelClient, type NodePollReply, type NodeSocket } from './nodeChannelClient.js'
+import type { DesktopHubEventsPeer } from './hubEventsRide.js'
 
 const digest=(bytes:Uint8Array)=>createHash('sha256').update(bytes).digest('hex')
 const resource=(room:string,agent:string)=>`${room}:${agent}`
+// The Hub refreshes its heartbeat from the socket's poll frames. The HTTP
+// heartbeat stays as a backstop, well inside the 15s cloud-tool threshold.
+// Every node request lives under this prefix on the Hub.
+const NODE_RUNTIME_PATH='/api/hub/runtime'
+const CHANNEL_HEARTBEAT_MS=15_000
 interface Active {envelope:NodeRunEnvelope;controller:AbortController;child?:LocalExecutionProcess;done:Promise<void>;cancelled:boolean;leaseUntil:number;commandCursor:number;nativeApprovals:LocalToolApprovals;send(command:ExecutorCommand):void}
 
 /** Outbound-only device client. No private profile, memory, skill binding or history access. */
@@ -36,25 +44,39 @@ export class DesktopGroupNode {
   private loop?:Promise<void>
   private wakePoll?:()=>void
   private nativeSubmitted=false
+  private channel?:NodeChannelClient
+  private auxiliaryReady=false
+  private nextHeartbeat=0
   notifyNativeSubmission() {
     if(this.closing)return
+    // The socket claims at once; no timer is left waiting for the next poll.
+    if(this.channel?.connected){this.channel.wake();return}
     if(this.wakePoll)this.wakePoll()
     else this.nativeSubmitted=true
   }
   private readonly abortRequests=new AbortController()
   constructor(private readonly input:{stateRoot:string;filesRoot:string;deviceId:string;user:DesktopIdentity;harnesses?:readonly string[];
     request(path:string,init?:RequestInit):Promise<Response>;
+    /** Opens the node channel when the Hub advertises it. `path` is a complete
+     * request path under the Hub's node runtime prefix, the same kind `request`
+     * takes. Absent means HTTP polling only. */
+    openSocket?(path:string,signal:AbortSignal):Promise<NodeSocket>;
     privateTasks?:PrivateTaskPeer;
     nativeTasks?:NativeTaskPeer;
     windowsNativeExecution?:boolean;
     remoteTools?:DesktopRemoteToolPeer;
     remoteFiles?:DesktopDeviceFilePeer;
+    /** Carries the desktop app's event feed on the node channel while the Hub offers it. */
+    hubEvents?:DesktopHubEventsPeer;
     onDiagnostic?(message:string):void;
+    /** One summary per relayed request, for the device log: what the phone asked, how the
+     * computer answered and how long it took. The request's own content is not included. */
+    onRelay?(summary:{action:string;status:number;deliveryError?:number;durationMs:number;frames:number;transport:'socket'|'http'}):void;
     factory(registration:ExecutionNodeRegistration,forward:(runId:string,family:string,body:Uint8Array,signal:AbortSignal,headers?:Record<string,string>)=>Promise<Response>):LocalExecutionFactory}){
     this.store=new GroupStore(input.stateRoot);this.files=new PrivateFiles(input.filesRoot)
   }
   private async json(path:string,body:unknown,headers:Record<string,string>={},signal?:AbortSignal,timeoutMs=12_000){
-    const response=await this.input.request('/api/hub/runtime'+path,{method:'POST',headers:{'Content-Type':'application/json',...headers},body:JSON.stringify(body),signal:AbortSignal.any([this.abortRequests.signal,AbortSignal.timeout(timeoutMs),...(signal?[signal]:[])])})
+    const response=await this.input.request(NODE_RUNTIME_PATH+path,{method:'POST',headers:{'Content-Type':'application/json',...headers},body:JSON.stringify(body),signal:AbortSignal.any([this.abortRequests.signal,AbortSignal.timeout(timeoutMs),...(signal?[signal]:[])])})
     if(!response.ok){let detail='无法连接执行服务。';try{detail=String((await response.json() as {detail?:string}).detail||detail)}catch{}throw new LocalDataError(response.status,detail)}
     return response.json() as Promise<any>
   }
@@ -68,13 +90,19 @@ export class DesktopGroupNode {
     this.registration=await this.json('/nodes/register',{version:2,deviceId:this.input.deviceId,name:hostname(),
       capabilities:desktopNodeCapabilities(this.input.harnesses||['pi'],process.platform==='win32'?'win32':'darwin',Boolean(this.input.privateTasks),startup?.tools??Boolean(this.input.remoteTools),startup?.files??Boolean(this.input.remoteFiles),this.input.windowsNativeExecution)}) as ExecutionNodeRegistration
     if(this.closing)throw new Error('Desktop session ended')
-    // Native registration uses the installed CLI identity, independent of bundled engines.
-    // No poll, sandbox factory or folder/file peer is started before verification.
+    this.input.onDiagnostic?.('node-registered')
+    // Installed CLIs have their own identity, binary and workspace checks.
     try { await this.input.nativeTasks?.connected(this.registration,(suffix,body)=>this.json(this.nodePath(suffix),body,this.headers())) }
     catch { this.input.onDiagnostic?.('native-node-start-failed') }
     if(this.closing)throw new Error('Desktop session ended')
     if(startup){
-      const heartbeat=setInterval(()=>{
+      // Only the split-queue Hub can deliver native work without also claiming
+      // bundled work. Start the socket AND its HTTP fallback once, as soon as
+      // this login has recovered its own native journal. Legacy /poll must wait.
+      const earlyNative=this.registration.control?.managedTasks===false&&this.registration.control.nativeTasks
+        &&this.input.nativeTasks?.nodeId===this.registration.nodeId&&Boolean(this.registration.nodeId)
+      if(earlyNative)this.startDelivery()
+      const heartbeat=earlyNative?undefined:setInterval(()=>{
         if(!this.closing)void this.json(this.nodePath('/heartbeat'),{},this.headers()).catch(()=>undefined)
       },15000)
       try{
@@ -83,9 +111,12 @@ export class DesktopGroupNode {
         if(this.closing)throw new Error('Desktop session ended')
         this.input.remoteTools=peers.remoteTools
         this.input.remoteFiles=peers.remoteFiles
+      }catch(error){
+        if(earlyNative)await this.close()
+        throw error
       }finally{clearInterval(heartbeat)}
     }
-    if(this.registration.control?.managedTasks!==false)this.factory=this.input.factory(this.registration,async(runId,family,body,signal,modelHeaders)=>this.input.request('/api/hub/runtime'+this.nodePath(`/runs/${encodeURIComponent(runId)}/model/${encodeURIComponent(family)}`),{method:'POST',headers:{...modelHeaders,...this.headers(),'Content-Type':'application/json'},body:new Uint8Array(body),signal:AbortSignal.any([signal,this.abortRequests.signal])}))
+    if(this.registration.control?.managedTasks!==false)this.factory=this.input.factory(this.registration,async(runId,family,body,signal,modelHeaders)=>this.input.request(NODE_RUNTIME_PATH+this.nodePath(`/runs/${encodeURIComponent(runId)}/model/${encodeURIComponent(family)}`),{method:'POST',headers:{...modelHeaders,...this.headers(),'Content-Type':'application/json'},body:new Uint8Array(body),signal:AbortSignal.any([signal,this.abortRequests.signal])}))
     if(this.registration.control?.managedTasks!==false){
       this.input.privateTasks?.connected(this.registration,(suffix,body)=>this.json(this.nodePath(suffix),body,this.headers()))
     }
@@ -97,36 +128,298 @@ export class DesktopGroupNode {
       return response.json()
     })
     if(this.closing)throw new Error('Desktop session ended')
-    this.loop=this.registration.control?.managedTasks===false?this.nativePollLoop():this.pollLoop()
+    this.auxiliaryReady=true
+    if(!this.loop)this.startDelivery()
+    else if(this.input.remoteTools||this.input.remoteFiles){
+      this.channel?.wake()
+      this.wakePoll?.()
+    }
+  }
+  private startDelivery(){
+    this.input.onDiagnostic?.('node-delivery-start')
+    if(this.registration!.control?.nodeWebSocket===true&&this.input.openSocket)this.startChannel()
+    this.loop=this.registration!.control?.managedTasks===false?this.nativePollLoop():this.pollLoop()
+  }
+  /** One delivery channel per registration. The HTTP loop keeps serving the other
+   * queues and takes native work back the moment the socket drops. */
+  private startChannel(){
+    this.channel=new NodeChannelClient({
+      connect:async()=>{
+        // The node token stays in headers. The URL carries a single-use ticket.
+        const {ticket}=await this.json(this.nodePath('/ws-ticket'),{},this.headers(),undefined,10_000)
+        if(typeof ticket!=='string'||!ticket)throw new LocalDataError(503,'执行服务未返回通道票据。')
+        // The socket is opened by the caller from a complete request path, like request(); nodePath() is relative to the node base.
+        return this.input.openSocket!(NODE_RUNTIME_PATH+this.nodePath('/ws?ticket='+encodeURIComponent(ticket)),this.abortRequests.signal)
+      },
+      poll:()=>{
+        const poll=this.input.nativeTasks?.pollInput(),carried=this.carriedOnChannel()
+        return {active:poll?.active??[],compact:true,
+          ...(carried.tools?{tools:this.input.remoteTools!.pollInput()}:{}),...(carried.files?{files:this.input.remoteFiles!.pollInput()}:{})}
+      },
+      // Lease renewal follows this timer, never the arrival of traffic. A cloud
+      // tool Run is kept alive the same way a native task is: by polling.
+      interval:()=>{
+        const serving=this.input.nativeTasks?.pollInput()?.active.length||(this.carriedOnChannel().tools?this.input.remoteTools!.pollInput().active.length:0)
+        return serving?1000:5000
+      },
+      remote:batch=>this.acceptRemote(batch,true),
+      reply:async (reply,pollStarted)=>this.consumeChannel(reply,pollStarted),
+      frame:frame=>{
+        if(frame.type==='hub.events'){this.input.hubEvents?.page(frame.page);return}
+        // The Hub closed the app's event feed. The app opens it again from the cursor it holds.
+        if(frame.type==='events.reset'){this.input.hubEvents?.reset(frame.reason==='cursor'?'cursor':'stalled');return}
+        // The Hub ended a streamed request. Stop reading for it instead of pushing into nothing.
+        if(frame.type!=='remote.stop'||typeof frame.id!=='string')return
+        if(this.remoteStopped.size>=64)this.remoteStopped.clear()
+        this.remoteStopped.add(frame.id)
+        this.remoteWakes.get(frame.id)?.()
+      },
+      state:connected=>{this.input.onDiagnostic?.('node-channel-'+(connected?'open':'closed'));if(!connected)this.wakePoll?.();this.syncHubEvents()},
+      diagnostic:stage=>this.input.onDiagnostic?.('node-channel-'+stage),
+    })
+    this.channel.start()
+  }
+  private async consumeChannel(reply:NodePollReply,pollStarted:number){
+    // A failed poll or an omitted queue says nothing about active tasks.
+    // Only an explicit empty array means the Hub has no live tasks left.
+    if(reply.type!=='poll.reply')return
+    if(reply.items!=null){
+      checkNativeBatch(reply.items)
+      if(!this.closing)this.input.nativeTasks?.accept(reply.items,[],reply.preparedSubmit===true,pollStarted)
+    }
+    // Then the cloud tool and device file queues when the Hub read them for this
+    // reply. Let an HTTP read of the same queue finish first: two reads of one
+    // queue must not be answered out of order while the channel takes over.
+    if(!this.auxiliaryReady)return
+    await this.auxInFlight
+    if(this.closing)return
+    // A field is passed on only when the Hub read that queue. The tool peer ends
+    // any Run missing from a reply, so a reply without the field must reach it as
+    // no reply at all.
+    if(reply.tools!==undefined&&Array.isArray(reply.tools))this.input.remoteTools?.accept(reply.tools)
+    if(reply.files!==undefined&&Array.isArray(reply.files))this.input.remoteFiles?.accept(reply.files)
+  }
+  /** The cloud tool and device file queues this node reads on the channel right now. */
+  private carriedOnChannel(){
+    const control=this.registration?.control
+    if(!this.auxiliaryReady||!this.channel?.connected||!control||control.nodeChannelPolls!==true)return {tools:false,files:false}
+    return {tools:Boolean(this.input.remoteTools&&control.sqlCloudTools),files:Boolean(this.input.remoteFiles&&control.deviceFiles)}
+  }
+  /** Hands the app's event feed to the channel while the Hub pushes event pages,
+   * and takes it back the moment the channel drops, so the app reads over HTTP then. */
+  private syncHubEvents(){
+    const peer=this.input.hubEvents
+    if(!peer)return
+    const control=this.registration?.control,carried=Boolean(this.channel?.connected&&control?.nodeChannelEvents===true)
+    // Only a change is news. The app reopens the feed each time it is told.
+    if(carried===this.hubEventsCarried)return
+    this.hubEventsCarried=carried
+    peer.attach(carried?{
+      open:after=>{this.channel?.post({type:'events.open',...(after!==undefined?{after}:{})})},
+      ack:cursor=>{this.channel?.post({type:'events.ack',cursor})},
+      stop:()=>{this.channel?.post({type:'events.stop'})},
+    }:undefined)
+  }
+  private hubEventsCarried=false
+  /** The HTTP loop's read of those queues that has not answered yet. */
+  private auxInFlight:Promise<void>|undefined
+  // Never await a phone operation in the lease-renewal loop. Submissions and
+  // approvals are single-delivery, and a late answer must not replay the action.
+  private remoteActiveUntil=0
+  private readonly remotePending=new Set<string>()
+  private remoteWaiting=false
+  private remoteRetryAt=0
+  // A phone decision must not queue behind heartbeats, files or tool delivery.
+  // A failed wait never retries an action. Normal polls remain the fallback.
+  private waitForRemote(supported:boolean){
+    if(!supported||!this.input.nativeTasks?.remote||this.closing||this.remoteWaiting||Date.now()<this.remoteRetryAt)return
+    this.remoteWaiting=true
+    const wait=async()=>{
+      let empties=0
+      try{
+        while(!this.closing&&!this.channel?.connected){
+          const started=Date.now()
+          const response=await this.json(this.nodePath('/native-tasks/remote-wait'),{},this.headers(),undefined,22000)
+          if(!Array.isArray(response.remote))throw Error('Invalid remote wait response')
+          this.acceptRemote(response.remote)
+          // A fast empty wake means the short poll claimed the command. Keep
+          // listening; only repeated empty wakes back off to the poll loop.
+          empties=!response.remote.length&&Date.now()-started<1000?empties+1:0
+          if(empties>=3)break
+        }
+      }catch{ /* Try again from a later successful poll. */ }
+      // Leaving because the socket took over is not a failure: no cooldown then.
+      finally{this.remoteWaiting=false;this.remoteRetryAt=this.channel?.connected?0:Date.now()+5000}
+    }
+    void wait()
+  }
+  private acceptRemote(batch?:import('@synbeat/types').NativeRemoteCommand[],fromSocket=false){
+    const peer=this.input.nativeTasks
+    if(!peer?.remote||!Array.isArray(batch)||this.closing)return
+    for(const command of batch.slice(0,4)){
+      if(!command||!/^[-a-f0-9]{36}$/.test(command.id)||this.remotePending.has(command.id)||this.remotePending.size>=12)continue
+      if(command.action?.kind==='submit'||command.action?.kind==='view'&&command.action.follow)
+        this.remoteActiveUntil=Date.now()+4000
+      this.remotePending.add(command.id)
+      void this.deliverRemote(peer,command,fromSocket).catch(()=>undefined).finally(()=>this.remotePending.delete(command.id))
+    }
+  }
+  /** Streams the Hub has ended: the owner left, the request timed out or this socket replaced another mid-stream. */
+  private readonly remoteStopped=new Set<string>()
+  private readonly remoteWakes=new Map<string,()=>void>()
+  private async deliverRemote(peer:NativeTaskPeer,command:import('@synbeat/types').NativeRemoteCommand,fromSocket=true){
+    const path=this.nodePath('/native-tasks/remote/'+command.id)
+    const action=command.action
+    const follow=command.stream&&action.kind==='view'&&action.follow
+    const until=performance.now()+(command.longStream?NATIVE_STREAM.deviceMs:8000)
+    let dirty=false,wake:(()=>void)|undefined
+    const off=follow?peer.watch?.(follow,()=>{dirty=true;wake?.()}):undefined
+    // Only a Hub that said so reads replies off the socket; an older one would
+    // drop them silently. The first frame then fixes the transport for the whole
+    // stream. Frames sent on two connections have no guaranteed order, and one
+    // already sent on the socket can arrive after the first HTTP one, leaving the
+    // owner an update with a gap in it.
+    const parts=command.stream&&command.parts&&(action.kind==='view'||action.kind==='toolDetail')
+    // A command claimed over HTTP has no socket tracked by the Hub. Keep
+    // answering it over HTTP even if a socket connected during that poll.
+    let wired=fromSocket&&isNativeRemoteRead(action)&&this.registration?.control?.remoteReply===true&&Boolean(this.channel?.connected),sent=false
+    // How this request went, for the device log once it has ended.
+    const askedAt=performance.now()
+    let frames=0,status=0,deliveryError:number|undefined,transport:'socket'|'http'='http'
+    const tooLarge={status:413,body:{detail:'会话回传被拒绝，请更新 Hub 和电脑客户端后重试。'}}
+    const post=async(frame:import('@synbeat/types').NativeRemoteReply)=>{
+      try{await this.json(path,frame,this.headers())}
+      catch(error){
+        deliveryError=error instanceof LocalDataError?error.status:0
+        // An older Hub or proxy can reject the page before the relay sees it.
+        // End the pending read with a small error. Never repeat the command.
+        if(deliveryError!==413||frame.status===413||action.kind!=='view')throw error
+        status=413
+        await this.json(path,tooLarge,this.headers())
+        return false
+      }
+      return true
+    }
+    const sendFrame=async(reply:import('@synbeat/types').NativeRemoteReply,more:boolean)=>{
+      frames++;status=reply.status
+      // The Hub drops a reply that has no body. Such a frame goes by HTTP, where the fault is visible.
+      const frame={...reply,body:reply.body??null,...(more?{more:true}:{})}
+      if(!wired)return post(frame)
+      if(this.channel?.post({type:'remote.reply',id:command.id,...frame})){sent=true;transport='socket';return true}
+      // Nothing has left on the socket yet, so this stream simply uses HTTP from the start.
+      if(!sent){wired=false;return post(frame)}
+      // Earlier frames may still be in flight on the socket. End the stream over
+      // HTTP instead of continuing on a second transport: its owner reads a fresh
+      // page, then subscribes again. The Hub may have ended the request already.
+      const ended=this.channel?.connected?NATIVE_STREAM_TOO_LARGE:NATIVE_STREAM_INTERRUPTED
+      await this.json(path,ended,this.headers()).catch(()=>undefined)
+      throw new Error('The stream can no longer be carried on its transport')
+    }
+    const deliver=async(reply:import('@synbeat/types').NativeRemoteReply,more:boolean)=>{
+      if(!parts)return sendFrame(reply,more)
+      for(const part of nativeViewFrames(reply,more)){
+        while(wired&&this.channel?.connected&&this.channel.buffered>CHANNEL_DRAIN_BYTES){
+          if(this.closing||this.remoteStopped.has(command.id)||performance.now()>=until)return false
+          await new Promise(resolve=>setTimeout(resolve,25))
+        }
+        if(this.closing||this.remoteStopped.has(command.id)||!await sendFrame(part.reply,part.more))return false
+      }
+      return true
+    }
+    try{
+      while(!this.closing){
+        dirty=false
+        if(this.remoteStopped.has(command.id))return
+        // Do not read ahead of a slow socket. Holding the cursor lets the next
+        // delta cover everything produced meanwhile, instead of queueing many frames.
+        for(let waited=0;wired&&!this.closing&&this.channel&&this.channel.buffered>CHANNEL_DRAIN_BYTES&&waited<1000;waited+=50)
+          await new Promise(resolve=>setTimeout(resolve,50))
+        if(this.remoteStopped.has(command.id))return
+        const start=performance.now()
+        const reply:import('@synbeat/types').NativeRemoteReply=await peer.remote!(command).catch(()=>({status:503,body:{detail:'电脑未能完成此操作。'}}))
+        if(this.closing)return
+        if(command.measure)reply.timings={...reply.timings,desktopMs:Math.round(performance.now()-start)}
+        if(!parts&&Buffer.byteLength(JSON.stringify(reply))>11*1024*1024){
+          status=413;frames++
+          await post(tooLarge)
+          return
+        }
+        const delta=(reply.body as {delta?:import('@synbeat/types').NativeTaskDelta}|null)?.delta
+        if(!off||!delta||reply.status!==200||action.kind!=='view'||delta.id!==follow||performance.now()>=until){
+          await deliver(reply,false)
+          return
+        }
+        if(!await deliver(reply,true))return
+        action.cursor=delta.cursor
+        if(!dirty&&!this.closing)await new Promise<void>(resolve=>{
+          const signal=this.abortRequests.signal
+          const done=()=>{clearTimeout(timer);signal.removeEventListener('abort',done);wake=undefined;this.remoteWakes.delete(command.id);resolve()}
+          const timer=setTimeout(done,Math.max(0,Math.min(8000,until-performance.now())))
+          wake=done
+          this.remoteWakes.set(command.id,done)
+          signal.addEventListener('abort',done,{once:true})
+          if(signal.aborted)done()
+        })
+      }
+    }finally{
+      off?.();this.remoteStopped.delete(command.id);this.remoteWakes.delete(command.id)
+      try{this.input.onRelay?.({action:action.kind,status,...(deliveryError!==undefined?{deliveryError}:{}),durationMs:Math.round(performance.now()-askedAt),frames,transport})}catch{/* Diagnostics only. */}
+    }
+  }
+  /** With a live channel and no other queue, the loop only needs the next heartbeat. */
+  private pollDelay(){
+    if(!this.channel?.connected)return Date.now()<this.remoteActiveUntil?250:1000
+    // Only a queue that this loop still reads needs the one-second tick.
+    const carried=this.carriedOnChannel()
+    const queued=!carried.tools&&Boolean(this.input.remoteTools&&this.registration?.control?.sqlCloudTools)||
+      !carried.files&&Boolean(this.input.remoteFiles&&this.registration?.control?.deviceFiles)
+    return queued?1000:Math.max(250,this.nextHeartbeat-Date.now())
   }
   private async nativePollLoop(){
     while(!this.closing){
       try{
-        await this.json(this.nodePath('/heartbeat'),{},this.headers())
+        if(!this.channel?.connected||Date.now()>=this.nextHeartbeat){
+          await this.json(this.nodePath('/heartbeat'),{},this.headers())
+          this.nextHeartbeat=Date.now()+CHANNEL_HEARTBEAT_MS
+        }
         const input=this.input.nativeTasks?.pollInput()
-        if(input&&this.registration?.control?.nativeTasks){
-          const response=await this.json(this.nodePath('/native-tasks/poll'),input,{...this.headers(),'X-Synbeat-Native-Compaction':'1'})
-          await waitForNativeDelivery(response.items)
-          if(!this.closing)this.input.nativeTasks?.accept(response.items,[])
+        // One delivery channel per device: while the socket is up, native work
+        // and relay commands arrive there. The moment it drops this loop resumes.
+        if(input&&this.registration?.control?.nativeTasks&&!this.channel?.connected){
+          const pollStarted=performance.now()
+          const response=await this.json(this.nodePath('/native-tasks/poll'),input,{...this.headers(),'X-Synbeat-Native-Compaction':'1','X-Synbeat-Native-Remote':'1'})
+          this.acceptRemote(response.remote)
+          this.waitForRemote(response.remoteWait===true)
+          checkNativeBatch(response.items)
+          if(!this.closing)this.input.nativeTasks?.accept(response.items,[],response.preparedSubmit===true,pollStarted)
         }
-        if(this.input.remoteTools&&this.registration?.control?.sqlCloudTools){
-          const response=await this.json(this.nodePath('/cloud-tools/poll'),this.input.remoteTools.pollInput(),this.headers())
-          if(!this.closing)await this.input.remoteTools.accept(response.items)
-        }
-        if(this.input.remoteFiles&&this.registration?.control?.deviceFiles){
-          const response=await this.json(this.nodePath('/files/poll'),this.input.remoteFiles.pollInput(),this.headers())
-          if(!this.closing)this.input.remoteFiles.accept(response.items)
+        // While the channel carries a queue, only the channel reads it. Two readers
+        // of the cloud tool queue would answer out of order and end a live Run.
+        const carried=this.carriedOnChannel()
+        if(this.auxiliaryReady&&(!carried.tools||!carried.files)){
+          const reading=(async()=>{
+            if(!carried.tools&&this.input.remoteTools&&this.registration?.control?.sqlCloudTools){
+              const response=await this.json(this.nodePath('/cloud-tools/poll'),this.input.remoteTools.pollInput(),this.headers())
+              if(!this.closing)await this.input.remoteTools.accept(response.items)
+            }
+            if(!carried.files&&this.input.remoteFiles&&this.registration?.control?.deviceFiles){
+              const response=await this.json(this.nodePath('/files/poll'),this.input.remoteFiles.pollInput(),this.headers())
+              if(!this.closing)this.input.remoteFiles.accept(response.items)
+            }
+          })()
+          this.auxInFlight=reading.then(()=>undefined,()=>undefined)
+          await reading
         }
       }catch(error){
         if(error instanceof LocalDataError&&[401,403,409].includes(error.status)){
-          await this.input.nativeTasks?.close().catch(()=>undefined)
-          await this.input.remoteFiles?.close().catch(()=>undefined)
-          await this.input.remoteTools?.close().catch(()=>undefined)
           this.input.onDiagnostic?.('device-authority-expired')
+          // shutdown waits for this loop. Mark closing synchronously so a late
+          // verifier cannot attach peers to an expired registration.
+          void this.close().catch(()=>undefined)
           return
         }
       }
-      await new Promise<void>(resolve=>{const finish=()=>{clearTimeout(timer);if(this.wakePoll===finish)this.wakePoll=undefined;resolve()};const timer=setTimeout(finish,1000);timer.unref();this.wakePoll=finish;if(this.closing||this.nativeSubmitted)finish();this.nativeSubmitted=false})
+      await new Promise<void>(resolve=>{const finish=()=>{clearTimeout(timer);if(this.wakePoll===finish)this.wakePoll=undefined;resolve()};const timer=setTimeout(finish,this.pollDelay());timer.unref();this.wakePoll=finish;if(this.closing||this.nativeSubmitted)finish();this.nativeSubmitted=false})
     }
   }
   private async flush(runId:string){
@@ -176,12 +469,17 @@ export class DesktopGroupNode {
         const nativeBusy=this.input.nativeTasks?.busyAgents()||[]
         if(privateInput)privateInput.busy_agents=[...new Set([...privateInput.busy_agents,...groupBusy,...(this.input.remoteTools?.busyAgents()||[]),...nativeBusy])]
         if(toolInput)toolInput.busyAgents=[...new Set([...toolInput.busyAgents,...groupBusy,...nativeBusy])]
-        const response=await this.json(this.nodePath('/poll'),{commandCursors:cursors,private_execution:privateInput,tool_execution:toolInput,file_access:this.input.remoteFiles?.pollInput(),native_execution:this.input.nativeTasks?.pollInput()},this.headers()) as NodePollResponse
+        const pollStarted=performance.now()
+        const response=await this.json(this.nodePath('/poll'),{commandCursors:cursors,private_execution:privateInput,tool_execution:toolInput,file_access:this.input.remoteFiles?.pollInput(),native_execution:this.input.nativeTasks?.pollInput()},{...this.headers(),'X-Synbeat-Native-Remote':'1'}) as NodePollResponse & {remoteWait?:boolean;remote?:import('@synbeat/types').NativeRemoteCommand[]}
         if(this.closing)break
+        this.acceptRemote(response.remote)
+        this.waitForRemote(response.remoteWait===true)
         this.input.remoteFiles?.accept(response.file_requests||[])
-        if(response.native_tasks)await waitForNativeDelivery(response.native_tasks)
         if(this.closing)break
-        this.input.nativeTasks?.accept(response.native_tasks||[],[...groupBusy,...(this.input.remoteTools?.busyAgents()||[])])
+        if(response.native_tasks!=null){
+          checkNativeBatch(response.native_tasks)
+          this.input.nativeTasks?.accept(response.native_tasks,[...groupBusy,...(this.input.remoteTools?.busyAgents()||[])],false,pollStarted)
+        }
         await this.input.remoteTools?.accept(response.tool_execution||[])
         this.input.privateTasks?.accept(response.private_tasks||[])
         const deliveries=response.runs
@@ -227,7 +525,7 @@ export class DesktopGroupNode {
       for(const file of run.contextFiles){if(file.path!=='.synbeat/group/history.md'||Buffer.byteLength(file.content)>1024*1024)throw new Error('Invalid group context projection');this.files.write(key,file.path,Buffer.from(file.content))}
       const sharedRoot=`.synbeat/group/shared/${g.runId}`
       if(!/^[-a-zA-Z0-9]{1,128}$/.test(g.runId))throw new Error('Invalid shared input Run identity')
-      const sharedResponse=await this.input.request('/api/hub/runtime'+this.nodePath(`/runs/${encodeURIComponent(g.runId)}/shared-files`),{headers:this.headers(),signal:active.controller.signal})
+      const sharedResponse=await this.input.request(NODE_RUNTIME_PATH+this.nodePath(`/runs/${encodeURIComponent(g.runId)}/shared-files`),{headers:this.headers(),signal:active.controller.signal})
       if(!sharedResponse.ok)throw new Error('Group shared files could not be synchronized')
       const reader=sharedResponse.body?.getReader(),chunks:Uint8Array[]=[];let received=0
       try{if(reader)while(true){const next=await reader.read();if(next.done)break;received+=next.value.length;if(received>30*1024*1024){await reader.cancel();throw new Error('Group shared input snapshot too large')}chunks.push(next.value)}}finally{reader?.releaseLock()}
@@ -318,7 +616,7 @@ export class DesktopGroupNode {
   private async syncShares(room:string,agent:string,key:string,workspace:string){
     const receipt=this.store.completed(room,agent).find(row=>(JSON.parse(row.payload) as NodeRunEnvelope).grant.payload.workspaceId===workspace)
     if(!receipt||!this.registration||this.syncedShares.has(receipt.run_id))return
-    const response=await this.input.request('/api/hub/runtime'+this.nodePath(`/runs/${encodeURIComponent(receipt.run_id)}/artifacts`),{headers:this.headers(),signal:AbortSignal.timeout(5000)})
+    const response=await this.input.request(NODE_RUNTIME_PATH+this.nodePath(`/runs/${encodeURIComponent(receipt.run_id)}/artifacts`),{headers:this.headers(),signal:AbortSignal.timeout(5000)})
     if(!response.ok)return
     const result=await response.json() as {items?:Array<{path:string;sha256:string}>}
     if(Array.isArray(result.items)){this.store.markShared(key,result.items);this.syncedShares.add(receipt.run_id)}
@@ -460,11 +758,12 @@ export class DesktopGroupNode {
   get hasActiveWork(){return this.active.size>0||Boolean(this.input.remoteTools?.busyAgents().length)||Boolean(this.input.nativeTasks?.busyAgents().length)}
   private async shutdown(){
     this.closing=true
+    this.channel?.stop()
     const peers=await Promise.allSettled([this.input.remoteFiles?.close(),this.input.remoteTools?.close(),this.input.privateTasks?.close(),this.input.nativeTasks?.close()])
     this.abortRequests.abort();this.wakePoll?.()
     const active=[...this.active.values()];for(const run of active)this.stop(run)
     await Promise.allSettled(active.map(async run=>{await run.child?.process.stop().catch(()=>undefined);await run.done}))
-    try{if(this.registration)await this.input.request('/api/hub/runtime'+this.nodePath('/revoke'),{method:'POST',headers:{...this.headers(),'Content-Type':'application/json'},body:'{}',signal:AbortSignal.timeout(3000)})}catch{}
+    try{if(this.registration)await this.input.request(NODE_RUNTIME_PATH+this.nodePath('/revoke'),{method:'POST',headers:{...this.headers(),'Content-Type':'application/json'},body:'{}',signal:AbortSignal.timeout(3000)})}catch{}
     this.abortRequests.abort();await this.loop;await this.factory?.close?.();this.store.close()
     const failure=peers.find(result=>result.status==='rejected');if(failure?.status==='rejected')throw failure.reason
   }

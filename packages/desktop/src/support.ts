@@ -1,4 +1,5 @@
 import { localText } from './nativeLanguage.js'
+import { isNativeStartupDiagnostic } from './nativeStartupDiagnostics.js'
 import { lstat, readFile, rename, writeFile, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
@@ -60,5 +61,5 @@ export async function connectionResponse(request:Request,input:{root:string;conn
 }
 export function desktopSupportReport(input:{appVersion:string;electronVersion:string;nodeVersion?:string;harnesses:string[];packaged:boolean;origin:string;signedIn:boolean;diagnostics:string[]}) {
   const url=new URL(input.origin)
-  return {version:1,createdAt:new Date().toISOString(),app:{version:input.appVersion,platform:process.platform,arch:process.arch,electron:input.electronVersion,packaged:input.packaged},runtime:{nodeVersion:input.nodeVersion||null,harnesses:input.harnesses},connection:{protocol:url.protocol,loopback:['localhost','127.0.0.1','[::1]'].includes(url.hostname),signedIn:input.signedIn},diagnostics:input.diagnostics.filter(code=>['node-start-failed'].includes(code)).slice(-20)}
+  return {version:1,createdAt:new Date().toISOString(),app:{version:input.appVersion,platform:process.platform,arch:process.arch,electron:input.electronVersion,packaged:input.packaged},runtime:{nodeVersion:input.nodeVersion||null,harnesses:input.harnesses},connection:{protocol:url.protocol,loopback:['localhost','127.0.0.1','[::1]'].includes(url.hostname),signedIn:input.signedIn},diagnostics:input.diagnostics.filter(code=>code==='node-start-failed'||isNativeStartupDiagnostic(code)).slice(-20)}
 }

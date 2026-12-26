@@ -2,11 +2,16 @@ import {roomScheduleRetries} from './roomScheduleRetry.js'
 import type {PrivateTaskEvent,PrivateTaskSnapshot} from '@synbeat/types'
 import {PostgresDatabase,type TenantScope} from './client.js'
 import {ExecutionStoreError,PostgresExecutionStore,executionFailureMessage} from './executions.js'
-import {PostgresApprovalStore} from './approvals.js'
+import {ApprovalStoreError,PostgresApprovalStore} from './approvals.js'
 import {roomExecutionAccess} from './roomExecutionSettings.js'
 
 const missing=()=>new ExecutionStoreError(404,'群任务不存在或无权操作。')
 const terminal=(state:string)=>['completed','failed','cancelled','interrupted'].includes(state)
+/** One row of what synbeat_room_tasks returns. */
+type TaskRow={id:string;room_id?:string;workspace_id?:string;agent_id:string;state:string;attempt:number;version:number;message?:string;user_id:number;agent_owner_user_id:number|null;
+  created_at:string|Date;started_at?:string|Date|null;ended_at?:string|Date|null;schedule_notification?:string|null;failure_code?:string|null;failure_message?:string|null;
+  request_message_id?:string;published_room_message_id?:string|null;snapshot?:PrivateTaskSnapshot|null;commands?:Array<{request_id:string;text:string;state:string;position:number|null}>|null;requires_review?:boolean}
+type PendingApproval=Awaited<ReturnType<PostgresApprovalStore['pending']>>['items'][number]
 export class PostgresRoomTaskStore {
   private readonly scope:TenantScope
   constructor(private readonly database:PostgresDatabase,scope:TenantScope){this.scope=Object.freeze({...scope})}
@@ -34,7 +39,48 @@ export class PostgresRoomTaskStore {
       return {rows,role:workspace.role as string,agents,retryable,delegations}
     })
     const approvals=result.rows.some(r=>r.state==='running')?(await new PostgresApprovalStore(this.database,this.scope).pending({roomId:room},{limit:200})).items:[]
-    return result.rows.map(row=>{
+    return this.show(result.rows,room,result.agents,approvals,()=>result.role as string,result.retryable,result.delegations)
+  }
+  list(room:string){return this.read(room)}
+  /** Every task still running in a room this member is in, read at once. The conversation list polls
+   *  it in place of one read per room. Nothing here has ended, so nothing here is retryable. */
+  async active() {
+    // Join the definer's limited result back to the caller's RLS-visible rooms.
+    // Read-only members see progress but must never enter the approval path.
+    const rows=await this.database.withScope(this.scope,async c=>(await c.query<{
+      task:TaskRow;role:string;display_name:string|null;has_pending:boolean
+    }>(`SELECT t.task,m.role,a.display_name,
+         (m.role<>'viewer' AND t.task->>'state'='running' AND EXISTS (
+           SELECT 1 FROM public.execution_approvals p WHERE p.room_id=r.id AND p.job_id=t.task->>'id'
+             AND p.attempt=(t.task->>'attempt')::integer AND p.status='pending' AND p.expires_at>clock_timestamp()
+         )) AS has_pending
+       FROM public.synbeat_room_activity(200) WITH ORDINALITY AS t(task,position)
+       JOIN public.team_rooms r ON r.id=t.task->>'room_id' AND r.workspace_id=t.task->>'workspace_id'
+       JOIN public.workspaces w ON w.id=r.workspace_id AND w.status='active' AND w.visibility='members'
+       JOIN public.workspace_members m ON m.workspace_id=w.id AND m.user_id=$1 AND m.status='active'
+       LEFT JOIN public.team_room_agents a ON a.room_id=r.id AND a.agent_id=t.task->>'agent_id'
+       ORDER BY t.position`,[this.scope.userId])).rows)
+    // The existence check is just a hint. Keep the locked authorization and
+    // expiry checks in pending() for every approval we actually display.
+    const pending=new PostgresApprovalStore(this.database,this.scope)
+    const rooms=new Set(rows.filter(row=>row.has_pending).map(row=>row.task.room_id!))
+    const approvals=new Map<string,PendingApproval[]>()
+    await Promise.all([...rooms].map(async room=>{
+      try {approvals.set(room,(await pending.pending({roomId:room},{limit:200})).items)}
+      catch(error) {
+        // A workspace can be archived or access withdrawn between the reads.
+        if(!(error instanceof ApprovalStoreError&&error.statusCode===404))throw error
+      }
+    }))
+    return rows.flatMap(({task,role,display_name})=>{
+      const room=task.room_id!
+      if(rooms.has(room)&&!approvals.has(room))return []
+      const agents=display_name===null?[]:[{agent_id:task.agent_id,display_name}]
+      return this.show([task],room,agents,approvals.get(room)??[],()=>role,new Set<string>(),new Map())
+    })
+  }
+  private show(rows:TaskRow[],room:string,agents:Array<{room_id?:string;agent_id:string;display_name:string}>,approvals:PendingApproval[],role:()=>string,retryable:Set<string>,delegations:Map<string,string|undefined>) {
+    return rows.map(row=>{
       const state=row.state==='cancel_requested'?'cancelling':['leased','retry_wait'].includes(row.state)?'queued':row.state
       const rawSnapshot:PrivateTaskSnapshot=row.snapshot??{phase:row.state==='leased'?'preparing':row.state==='retry_wait'?'retrying':state,output:'',approvals:[],events:[]}
       const snapshot:PrivateTaskSnapshot={...rawSnapshot,approvals:[]}
@@ -59,19 +105,18 @@ export class PostgresRoomTaskStore {
       else if(row.state==='retry_wait')snapshot.phase='retrying'
       else if(row.state==='leased')snapshot.phase='preparing'
       else if(snapshot.approvals.length)snapshot.phase='waiting-approval'
-      return {id:row.id as string,room_id:room,agent_id:row.agent_id as string,agent_name:String(result.agents.find(a=>a.agent_id===row.agent_id)?.display_name??'智能体'),
-        work_delegation_id:result.delegations.get(row.id) as string|undefined,state:state as string,message:row.message as string,created_at:new Date(row.created_at).toISOString(),
+      return {id:row.id,room_id:room,agent_id:row.agent_id,agent_name:String(agents.find(a=>a.agent_id===row.agent_id&&(!a.room_id||a.room_id===room))?.display_name??'智能体'),
+        work_delegation_id:delegations.get(row.id),state,message:row.message??'',created_at:new Date(row.created_at).toISOString(),
         ended_at:row.ended_at?new Date(row.ended_at).toISOString():null,
-        started_at:row.started_at?new Date(row.started_at).toISOString():null,schedule_notification:row.schedule_notification as string|null,
-        request_message_id:row.request_message_id as string,published_room_message_id:row.published_room_message_id as string|null,
-        attempt:row.attempt as number,version:row.version as number,snapshot,error:executionFailureMessage(row.failure_code,row.failure_message),
+        started_at:row.started_at?new Date(row.started_at).toISOString():null,schedule_notification:row.schedule_notification??null,
+        request_message_id:row.request_message_id??'',published_room_message_id:row.published_room_message_id??null,
+        attempt:row.attempt,version:row.version,snapshot,error:executionFailureMessage(row.failure_code??null,row.failure_message??null),
         superseded:row.failure_code==='mention_superseded',
         requires_review:terminal(state)&&row.requires_review===true,
-        can_retry:result.role!=='viewer'&&result.retryable.has(row.id)&&!row.requires_review,
-        can_control:result.role!=='viewer'&&([row.user_id,row.agent_owner_user_id].includes(this.scope.userId)||['owner','manager'].includes(result.role))}
+        can_retry:role()!=='viewer'&&retryable.has(row.id)&&!row.requires_review,
+        can_control:role()!=='viewer'&&([row.user_id,row.agent_owner_user_id].includes(this.scope.userId)||['owner','manager'].includes(role()))}
     })
   }
-  list(room:string){return this.read(room)}
   async get(room:string,id:string){const row=(await this.read(room,id,1))[0];if(!row)throw missing();return row}
   async control(room:string,id:string,action:'cancel'|'review',expected?:{version:number;attempt:number}) {
     await this.database.withScope(this.scope,async c=>{

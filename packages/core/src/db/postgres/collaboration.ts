@@ -371,6 +371,9 @@ export class PostgresCollaborationStore {
     })
   }
   private async chatTargets(c:PoolClient,id:string,message:string,room:Row,recipient?:RoomRecipient,mentions:RoomMentionPick[]=[],entities:RoomMentionEntity[]=[]) {
+    // A plain human message without any mention reaches no Agent. Both the
+    // pre-lock and the under-lock pass skip the roster read for it.
+    if(!recipient&&!mentions.length&&!message.includes('@')&&room.conversation_kind!=='agent_team')return []
     const agents=(await c.query<{agent_id:string;owner_user_id:number;display_name:string}>(`SELECT agent_id,owner_user_id,display_name
       FROM public.team_room_agents WHERE room_id=$1 AND status='active' ORDER BY agent_id`,[id])).rows
     if(recipient){
@@ -394,7 +397,7 @@ export class PostgresCollaborationStore {
     if (mentioned.length||room.conversation_kind!=='agent_team') return mentioned
     return agents.filter(agent=>agent.agent_id===room.steward_agent_id)
   }
-  async postMessage(id:string,input:{requestId:string;text:string;mentions?:RoomMentionPick[];replyToMessageId?:string;attachments?:RoomAttachments;workDelegationId?:string;recipient?:RoomRecipient},executionAvailable?:()=>boolean) {
+  async postMessage(id:string,input:{requestId:string;text:string;mentions?:RoomMentionPick[];replyToMessageId?:string;attachments?:RoomAttachments;workDelegationId?:string;recipient?:RoomRecipient;senderUsername?:string},executionAvailable?:()=>boolean) {
     if(input.recipient){
       text(input.recipient.agentRef,200)
       if(!executionAvailable||!input.replyToMessageId||!['request','result','fyi'].includes(input.recipient.intent))throw invalid()
@@ -409,8 +412,12 @@ export class PostgresCollaborationStore {
       const source=input.workDelegationId?(await c.query('SELECT source_user_id,workspace_id FROM public.work_assistant_delegations WHERE id=$1 AND target_team_id=$2',[input.workDelegationId,id])).rows[0]:null
       if(input.workDelegationId&&!source)throw missing()
       let targets:Awaited<ReturnType<PostgresCollaborationStore['chatTargets']>>=[]
+      // The sender lock serializes retries, so one admission read also answers the
+      // later idempotency check.
+      let existing:{id:string;payload_hash:string}|undefined
       if (executionAvailable) {
-        if (!await lookup()) {
+        existing=await lookup()
+        if (!existing) {
           const first=(await c.query('SELECT conversation_kind,steward_agent_id,workspace_id FROM public.team_rooms WHERE id=$1',[id])).rows[0]
           if (!first) throw missing()
           if (!input.recipient&&input.text.includes('@')) {
@@ -434,7 +441,7 @@ export class PostgresCollaborationStore {
       }
       const room=await this.room(c,id,'write',true)
       const entities:RoomMentionEntity[]=[]
-      const existing=await lookup()
+      existing??=await lookup()
       if (existing) {if (existing.payload_hash!==hash) throw conflict();return (await readRoomMessage(c,id,existing.id))!}
       if(input.workDelegationId&&(!(await c.query('SELECT public.synbeat_team_delegation_active($1,$2) AS active',[input.workDelegationId,id])).rows[0].active||!executionAvailable))throw conflict()
       if (executionAvailable) {
@@ -469,7 +476,8 @@ export class PostgresCollaborationStore {
         if(!handoff&&executionAvailable?.()) {
           const disposition=await executions.roomChatDisposition(c,{roomId:id,agentId:agent.agent_id,requesterUserId:this.scope.userId})
           if(disposition.kind==='steer') {
-            const sender=(await c.query('SELECT username FROM public.users WHERE id=$1',[this.scope.userId])).rows[0]?.username??'成员'
+            // The authenticated request already carries the verified sender name.
+            const sender=input.senderUsername??(await c.query('SELECT username FROM public.users WHERE id=$1',[this.scope.userId])).rows[0]?.username??'成员'
             steered=await executions.steerRoomChat(c,{jobId:disposition.jobId,requestId:`mention:${messageId}:${agent.agent_id}`,message:`[${sender}] ${storedPrompt}`})
           }
         }

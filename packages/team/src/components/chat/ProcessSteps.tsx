@@ -1,6 +1,6 @@
 import { localText, currentLanguage } from '../../language'
 import { useSidePanel } from '../sidepanel/context'
-import { useEffect, useState, type ReactNode } from 'react'
+import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { ChevronRight, LoaderCircle, Sparkles, Wrench } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { groupProcessBlocks, processSegmentSummary, missingSubagentResults, toolFailureNotice, type AgentBlock } from '../../agentTurnPresentation'
@@ -37,11 +37,49 @@ function SubagentResults({ result, childIds }: { result: string; childIds: Reado
   } catch { return <pre className="whitespace-pre-wrap break-words">{result}</pre> }
 }
 
+function ToolContents({source,childIds}:{source:Extract<AgentBlock,{kind:'tool'}>;childIds:ReadonlySet<string>}){
+  const [detail,setDetail]=useState<import('@synbeat/types').NativeToolDetail>()
+  const [loading,setLoading]=useState(false)
+  const [error,setError]=useState('')
+  const request=useRef<AbortController|null>(null)
+  useEffect(()=>()=>{request.current?.abort()},[])
+  const load=async()=>{
+    if(!source.readDetail||!source.detail||request.current)return
+    const controller=new AbortController()
+    request.current=controller
+    setLoading(true);setError('')
+    try{
+      const value=await source.readDetail(source.detail,controller.signal)
+      if(!controller.signal.aborted)setDetail(value)
+    }catch(reason){
+      if(!controller.signal.aborted)setError(reason instanceof Error?reason.message:localText('Could not read tool details.','无法读取工具详情。'))
+    }finally{
+      request.current=null
+      if(!controller.signal.aborted)setLoading(false)
+    }
+  }
+  const block=detail?{...source,input:detail.arguments,result:detail.result}:source
+  return (
+      <div className="space-y-2 py-2 text-[11px]">
+        <p className="text-[10px]">{block.name}{block.state === 'running' && typeof block.startedAt === 'number' ? ` · ${formatDuration(Date.now() - block.startedAt)}` : ''}</p>
+        {block.input && <div><p className="mb-1">{localText("Input", "输入")}</p><pre className="m-0 whitespace-pre-wrap break-words rounded-md bg-muted/30 p-2 font-mono leading-relaxed">{block.input}</pre></div>}
+        {block.result !== undefined && block.name === 'delegate_tasks' && <SubagentResults result={block.result} childIds={childIds} />}
+        {block.result !== undefined && block.name !== 'delegate_tasks' && <div><p className="mb-1">{localText("Result", "结果")}</p><pre className={cn('m-0 whitespace-pre-wrap break-words rounded-md bg-muted/30 p-2 font-mono leading-relaxed', block.state === 'error' && 'text-destructive')}>{block.result}</pre></div>}
+        {source.detail&&source.readDetail&&!detail&&<div>
+          {error&&<p role="alert" className="text-destructive">{error}</p>}
+          <button type="button" data-testid="native-tool-detail" disabled={loading} className="py-1 text-xs text-primary hover:underline" onClick={()=>void load()}>
+            {loading?localText('Loading…','正在读取…'):error?localText('Retry','重试'):localText('Show full tool record','查看完整工具记录')}
+          </button>
+        </div>}
+      </div>
+  )
+}
+
 function ProcessRows({ blocks, childIds, flat=false, renderBlock }: { blocks: AgentBlock[]; childIds: ReadonlySet<string>; flat?:boolean; renderBlock:(block:AgentBlock,index:number)=>ReactNode }) {
   return <>{blocks.map((block, index) => {
     if (block.kind === 'steering' || block.kind === 'text') return <div key={index} className="min-w-0">{renderBlock(block,index)}</div>
     if (block.kind === 'thinking') return <details data-testid="process-thinking" open={flat||undefined} key={index} className="min-w-0 text-xs text-muted-foreground"><summary className={cn('flex cursor-pointer list-none items-center gap-2 py-1 [&::-webkit-details-marker]:hidden',flat&&'hidden')}><Sparkles className="size-3.5 shrink-0" /><span>{localText("Reasoning", "思考")}</span><ChevronRight className="size-3 shrink-0 transition-transform [[open]>summary>&]:rotate-90" /></summary><p className="my-1 whitespace-pre-wrap leading-relaxed">{block.text}</p></details>
-    if(block.name==='subagent')return <SubtaskEntry key={block.id} block={block}/>
+    if(block.name==='subagent'&&!block.detail)return <SubtaskEntry key={block.id} block={block}/>
     const description = roomToolDescription({ name: block.name, input: block.input })
     const action = block.state === 'running' ? (currentLanguage() === 'en' ? `In progress: ${description.action}` : `正在${description.action}`) : block.state === 'cancelled' ? (currentLanguage() === 'en' ? `${description.action} interrupted` : `${description.action}已中断`) : block.state === 'error' ? (currentLanguage() === 'en' ? `${description.action} failed` : `${description.action}失败`) : (currentLanguage() === 'en' ? `Completed: ${description.action}` : `已${description.action}`)
     return <details open={flat||undefined} key={`${block.id}:${index}`} data-testid="process-tool-row" data-tool-call-id={block.id} className="group/tool min-w-0 text-xs text-muted-foreground">
@@ -52,12 +90,7 @@ function ProcessRows({ blocks, childIds, flat=false, renderBlock }: { blocks: Ag
         <span className="sr-only">{block.name}</span>
         <ChevronRight className="size-3 shrink-0 transition-transform group-open/tool:rotate-90" />
       </summary>
-      <div className="space-y-2 py-2 text-[11px]">
-        <p className="text-[10px]">{block.name}{block.state === 'running' && typeof block.startedAt === 'number' ? ` · ${formatDuration(Date.now() - block.startedAt)}` : ''}</p>
-        {block.input && <div><p className="mb-1">{localText("Input", "输入")}</p><pre className="m-0 whitespace-pre-wrap break-words rounded-md bg-muted/30 p-2 font-mono leading-relaxed">{block.input}</pre></div>}
-        {block.result !== undefined && block.name === 'delegate_tasks' && <SubagentResults result={block.result} childIds={childIds} />}
-        {block.result !== undefined && block.name !== 'delegate_tasks' && <div><p className="mb-1">{localText("Result", "结果")}</p><pre className={cn('m-0 whitespace-pre-wrap break-words rounded-md bg-muted/30 p-2 font-mono leading-relaxed', block.state === 'error' && 'text-destructive')}>{block.result}</pre></div>}
-      </div>
+      <ToolContents key={block.detail?block.detail.taskId+':'+block.detail.revision:block.id} source={block} childIds={childIds}/>
     </details>
   })}</>
 }

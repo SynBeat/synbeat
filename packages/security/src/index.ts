@@ -84,18 +84,39 @@ export function signNativeRuntimeRunGrant(payload: NativeRuntimeRunGrant, env: N
   const payloadDigest = createHash('sha256').update(NATIVE_GRANT_DOMAIN + canonicalJson(snapshot)).digest('hex')
   return { payload: snapshot, payloadDigest, signature: sign(null, Buffer.from(payloadDigest, 'hex'), privateKey(env)).toString('base64url') }
 }
-export function verifyNativeRuntimeRunGrant(value: unknown, pem: string, now = Date.now()): value is SignedNativeRuntimeRunGrant {
+/** Admission tolerance for freshly polled native leases only. */
+export const NATIVE_LEASE_CLOCK_SKEW_MS = 60_000
+/** A stateless signature/time check cannot measure elapsed time on a slow
+ * device. Callers admitting a future issue time must also track nativeLeaseDeadline. */
+export function verifyNativeRuntimeRunGrant(value: unknown, pem: string, now = Date.now(), issuedAheadMs = 0): value is SignedNativeRuntimeRunGrant {
   try {
     if (!value || typeof value !== 'object' || Array.isArray(value) || !pem || !Number.isFinite(now)) return false
+    const ahead = Number.isFinite(issuedAheadMs) && issuedAheadMs > 0 ? issuedAheadMs : 0
     const signed = value as SignedNativeRuntimeRunGrant
     if (Object.keys(value).length !== 3 || Object.keys(value).some(key => !['payload', 'payloadDigest', 'signature'].includes(key))) return false
     assertNativeRuntimeRunGrant(signed.payload)
     const digest = createHash('sha256').update(NATIVE_GRANT_DOMAIN + canonicalJson(signed.payload)).digest('hex')
     return typeof signed.payloadDigest === 'string' && equalHex(digest, signed.payloadDigest)
       && typeof signed.signature === 'string' && /^[A-Za-z0-9_-]{86}$/.test(signed.signature)
-      && Date.parse(signed.payload.issuedAt) <= now && Date.parse(signed.payload.expiresAt) > now
+      && Date.parse(signed.payload.issuedAt) <= now + ahead && Date.parse(signed.payload.expiresAt) > now
       && verify(null, Buffer.from(digest, 'hex'), createPublicKey(pem), Buffer.from(signed.signature, 'base64url'))
   } catch { return false }
+}
+
+/** The Hub issues each start/renewal during its poll. Counting from the local
+ * send time conservatively includes the round trip, queueing and process setup.
+ * Keep both limits so suspend, wall-clock rollback or a slow clock cannot add
+ * time to a live run. Never recompute this deadline on a watchdog check. */
+export type NativeLeaseDeadline = { wall: number; monotonic: number }
+export function nativeLeaseDeadline(grant: NativeRuntimeRunGrant, now: number, pollStarted: number): NativeLeaseDeadline {
+  const received = performance.now(), expires = Date.parse(grant.expiresAt)
+  const duration = expires - Date.parse(grant.issuedAt)
+  const remaining = Math.min(expires - now, duration - Math.max(0, received - pollStarted))
+  if (!Number.isFinite(remaining) || remaining <= 0) throw new Error('Expired native task lease.')
+  return { wall: now + remaining, monotonic: received + remaining }
+}
+export function nativeLeaseRemaining(deadline: NativeLeaseDeadline, now: number): number {
+  return Math.min(deadline.wall - now, deadline.monotonic - performance.now())
 }
 
 export function encodeRunGrantCapability(grant: SignedRunGrant): string {

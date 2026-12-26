@@ -1,9 +1,13 @@
 <!-- English and Chinese are both welcome. 可使用中文提交。 -->
 
-## What changed?
+## What changed? / 改动说明
 
-<!-- Describe the problem and the result. Link a related issue if one exists, e.g. Closes #123. -->
+<!-- Describe the problem, the result and any related issue. Keep this PR focused on one task. -->
 
-## How did you test it?
+## Verification / 验证
 
-<!-- List checks and results, including any platforms you could not test. Attach screenshots for UI changes. Remove credentials and private data. -->
+<!-- List commands, results and any checks you could not run. Include screenshots or steps for UI changes. Remove credentials and private data. -->
+
+## Risks and rollout / 风险与上线
+
+<!-- Note compatibility, deployment order and recovery steps if applicable. For migrations, check the version against main and report both fresh-install and upgrade results. Write N/A if irrelevant. -->

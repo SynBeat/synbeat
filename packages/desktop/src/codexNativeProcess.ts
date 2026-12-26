@@ -1,18 +1,48 @@
 import { spawn } from 'node:child_process'
-import { createHash } from 'node:crypto'
-import { isAbsolute } from 'node:path'
+import { isAbsolute, join } from 'node:path'
 import { launchWindowsProcess } from '@synbeat/local-workspace'
 
 export const CODEX_NATIVE_POLICY = 'codex-native-v1'
-/** Personal native Agent policy: host-readable files remain readable; writes stay in the workspace.
+/** Personal native Agent policy: host-readable files remain readable; writes stay in the
+ * workspace and, as in Codex's own default, in the temporary directory, which builds,
+ * tests and package tools need. Network access stays off; a tool that needs it, or a path
+ * beyond that, asks the owner of the device, one run at a time.
  * This is deliberately distinct from Team's managed workspace-only read isolation.
  */
-export function codexNativePolicy(readOnly: boolean) {
-  const filesystem = '{":root"="read",":workspace_roots"={"."="' + (readOnly ? 'read' : 'write') + '",".git"="read",".agents"="read",".codex"="read",".aws"="read"}}'
-  const settings = ['default_permissions="synbeat_native"', 'permissions.synbeat_native.filesystem=' + filesystem, 'permissions.synbeat_native.network.enabled=false']
-  return { id: 'synbeat_native', digest: createHash('sha256').update(JSON.stringify([CODEX_NATIVE_POLICY, settings])).digest('hex'), args: settings.flatMap(setting => ['-c', setting]) }
+export function codexNativePolicy(readOnly: boolean, unattended?:'workspace'|'full') {
+  if(unattended){
+    if(readOnly||!['workspace','full'].includes(unattended))throw new Error('Invalid unattended Codex policy.')
+    const sandbox=unattended==='full'?['-c','sandbox_mode="danger-full-access"']:
+      ['-c','sandbox_mode="workspace-write"','-c','sandbox_workspace_write={network_access=true, writable_roots=[]}']
+    return {id:'synbeat_native',digest:'native-unattended-v1-'+unattended,args:['-c','approval_policy="never"',...sandbox]}
+  }
+  // Authorization identifiers for the two existing journal scopes. These are IDs, not
+  // executable configuration or a Codex profile name. The write identifier changed with
+  // the policy above; the read-only one did not, because that policy did not.
+  const digest = readOnly ? '859711f3347f95f10955cf3dc1ae3d7332d62133595dbe34aeb0e78df99103a2'
+    : 'a93fa7d2ab967b08086e238ea72e8e47f12b99f1dcc40f6cab2fa11fc9d12214'
+  const args = ['-c', 'sandbox_mode="' + (readOnly ? 'read-only' : 'workspace-write') + '"',
+    '-c', 'sandbox_workspace_write={network_access=false, writable_roots=[]}']
+  return { id: 'synbeat_native', digest, args }
 }
-export interface CodexNativeProcessConfiguration { executable: string; cwd: string; env: Record<string, string>; readOnly: boolean; timeoutMs: number }
+export interface CodexNativeProcessConfiguration { executable: string; cwd: string; env: Record<string, string>; readOnly: boolean; unattended?:'workspace'|'full'; timeoutMs: number }
+/** Only after local unattended consent. Codex owns the Windows ACLs and can
+ * prepare the project before the first remote turn. No model, prompt, task
+ * or renderer-supplied command is involved. Never retry without the sandbox. */
+export async function prepareWindowsCodexWorkspace(input:Pick<CodexNativeProcessConfiguration,'executable'|'cwd'|'env'>,signal:AbortSignal){
+  signal.throwIfAborted()
+  const systemRoot=process.env.SystemRoot
+  if(process.platform!=='win32'||!systemRoot||!isAbsolute(systemRoot)||!isAbsolute(input.cwd)||!isAbsolute(input.executable))
+    throw Error('Invalid sandbox preparation scope.')
+  const args=['sandbox',...codexNativePolicy(false,'workspace').args,'--',join(systemRoot,'System32','cmd.exe'),'/d','/c','exit','0']
+  const child=await launchWindowsProcess({...input,args,timeoutMs:15*60_000},'command',{signal,startupTimeoutMs:10000})
+  child.stdout.resume()
+  child.stderr.resume()
+  child.stdin.end()
+  const result=await child.wait
+  signal.throwIfAborted()
+  if(result.reason||result.exitCode!==0)throw Error('Codex workspace preparation failed.')
+}
 /** Owns a separate native app-server. On Unix cancellation follows Codex and its process group;
  * detached background services are outside that guarantee, as disclosed during connection consent.
  */
@@ -21,7 +51,7 @@ export async function launchCodexNativeProcess(input: CodexNativeProcessConfigur
   if (!['win32', 'darwin', 'linux'].includes(process.platform) || !isAbsolute(input.executable) || !isAbsolute(input.cwd)
     || !input.env.CODEX_HOME || !isAbsolute(input.env.CODEX_HOME) || !Number.isSafeInteger(input.timeoutMs) || input.timeoutMs < 1 || input.timeoutMs > 30 * 60_000) throw new Error('Invalid native Codex launch configuration.')
   const configuration = structuredClone(input)
-  const args = [...codexNativePolicy(configuration.readOnly).args, 'app-server', '--listen', 'stdio://']
+  const args = [...codexNativePolicy(configuration.readOnly,configuration.unattended).args, 'app-server', '--listen', 'stdio://']
   return launchOwnedCLI(configuration,args,signal)
 }
 

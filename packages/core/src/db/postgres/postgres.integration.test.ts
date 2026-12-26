@@ -66,6 +66,31 @@ describe('PostgreSQL migration and tenant storage', () => {
     expect(await migratePostgres(owner)).toEqual([])
   })
 
+  it('forces owner-only RLS on both presence tables even if a runtime role gets table grants', async () => {
+    const tables = ['device_presence','device_presence_sweep']
+    const flags = await owner.query(`SELECT relname,relrowsecurity,relforcerowsecurity FROM pg_class
+      WHERE relnamespace='public'::regnamespace AND relname=ANY($1::text[]) ORDER BY relname`,[tables])
+    expect(flags.rows).toEqual(tables.map(relname => ({relname,relrowsecurity:true,relforcerowsecurity:true})))
+    expect((await owner.query('SELECT * FROM public.device_presence')).rows).toEqual([])
+    expect((await owner.query('SELECT * FROM public.device_presence_sweep')).rows).toEqual([{single:true,swept:false}])
+
+    // Simulate an accidental grant without leaving either data or privileges behind.
+    const client = await owner.connect()
+    try {
+      await client.query('BEGIN')
+      await client.query("INSERT INTO public.device_presence(node_id,organization_id,user_id) VALUES ('desktop','org-a',1)")
+      await client.query(`GRANT SELECT,INSERT,UPDATE,DELETE ON public.device_presence,public.device_presence_sweep TO "${role}"`)
+      await client.query(`SET LOCAL ROLE "${role}"`)
+      for (const table of tables) expect((await client.query('SELECT * FROM public.'+table)).rows).toEqual([])
+      expect((await client.query('UPDATE public.device_presence_sweep SET swept=true')).rowCount).toBe(0)
+      expect((await client.query('DELETE FROM public.device_presence')).rowCount).toBe(0)
+      await expect(client.query("INSERT INTO public.device_presence VALUES ('new','org-a',1)")).rejects.toMatchObject({code:'42501'})
+    } finally {
+      await client.query('ROLLBACK')
+      client.release()
+    }
+  })
+
   it('rolls back a failed migration including its DDL and version record', async () => {
     await expect(migratePostgres(owner,[...postgresMigrations,{version:postgresMigrations.at(-1)!.version+1,name:'failure_fixture',sql:
       'CREATE TABLE public.migration_failure_fixture(id INTEGER); SELECT * FROM public.nonexistent_migration_fixture;'}])).rejects.toThrow()

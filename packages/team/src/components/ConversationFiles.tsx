@@ -5,7 +5,7 @@ import { usePanelVisible } from './sidepanel/visibility'
 import { useSidePanel } from './sidepanel/context'
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react'
 import { ChevronRight, Download, FileText, Folder, FolderOpen, LoaderCircle, Maximize2, MessageSquarePlus, MoreHorizontal, Pencil, Plus, RefreshCw, Search, Upload, X } from 'lucide-react'
-import { api, peekWorkspaceDirectory, downloadWorkspaceFile, type Artifact, type FileShareResult, type WorkspaceFile } from '../api'
+import { api, nativeProjectFile, peekWorkspaceDirectory, downloadWorkspaceFile, type Artifact, type FileShareResult, type WorkspaceFile } from '../api'
 import { filePreviewKind, isWithinFilePath, remapFilePath, sortedFileEntries, type FilePreviewKind } from '../fileBrowserState'
 import { cn } from '../lib/utils'
 import { Button } from './ui/button'
@@ -19,6 +19,8 @@ import { fileTransferProgress } from './MessageAttachments'
 
 export type ConversationFileReference = { roomId?: string; parentWorkspaceId?: string; location?: string; workspaceId: string; sessionId?: string | null; path: string; name: string; excerpt?: string }
 export type ConversationFilesProps = {
+  onReselectProject?: () => void
+  project?: import('@synbeat/types').NativeRuntimeSelection
   initialFile?: WorkspaceFile; locationLabel?:string; treeOnly?: boolean
   workspaceId: string; sessionId?: string | null; title: ReactNode; revision?: number
   onShareFile?: (file: WorkspaceFile) => Promise<FileShareResult>; readOnly?: boolean; onDirtyChange?: (dirty: boolean) => void
@@ -31,15 +33,15 @@ const messageOf = (error: unknown) => error instanceof Error ? error.message : l
 const baseName = (entry: WorkspaceFile) => entry.name || entry.path.split('/').pop() || entry.path
 
 /** Mounted with a workspace/session key: no tree cache, preview or response crosses scopes. */
-export function ConversationFiles({ initialFile, locationLabel, treeOnly = false, workspaceId, sessionId, title, revision = 0, onChanged, onReferenceFile, roomId, artifacts = [], readOnly: forcedReadOnly, onDirtyChange, onShareFile }: ConversationFilesProps) {
+export function ConversationFiles({ project, onReselectProject, initialFile, locationLabel, treeOnly = false, workspaceId, sessionId, title, revision = 0, onChanged, onReferenceFile, roomId, artifacts = [], readOnly: forcedReadOnly, onDirtyChange, onShareFile }: ConversationFilesProps) {
   const tr = useMessages()
   const visible=usePanelVisible()
   const panel=useSidePanel()
-  const [directories, setDirectories] = useState<Record<string, WorkspaceFile[]>>(() => { const cached = peekWorkspaceDirectory(workspaceId, '', sessionId); const result: Record<string, WorkspaceFile[]> = {}; if (cached) result[''] = sortedFileEntries(cached.entries); return result })
+  const [directories, setDirectories] = useState<Record<string, WorkspaceFile[]>>(() => { const cached = !project && peekWorkspaceDirectory(workspaceId, '', sessionId); const result: Record<string, WorkspaceFile[]> = {}; if (cached) result[''] = sortedFileEntries(cached.entries); return result })
   const [expanded, setExpanded] = useState<string[]>([])
   const expandedRef = useRef(expanded); expandedRef.current = expanded
   const [directory, setDirectory] = useState('')
-  const [directoryErrors, setDirectoryErrors] = useState<Record<string, string>>({})
+  const [directoryErrors, setDirectoryErrors] = useState<Record<string, {message:string;conflict:boolean}>>({})
   const [pending, setPending] = useState<string[]>([])
   const [query, setQuery] = useState('')
   const [tabs, setTabs] = useState<OpenFile[]>([])
@@ -68,7 +70,7 @@ export function ConversationFiles({ initialFile, locationLabel, treeOnly = false
   const [downloadProgress, setDownloadProgress] = useState('')
   const urls = useRef(new Map<string, string>())
   const deviceFiles = workspaceId.startsWith('device-files:')
-  const readOnly = forcedReadOnly ?? deviceFiles
+  const readOnly = !!project || (forcedReadOnly ?? deviceFiles)
   const [editing, setEditing] = useState<{ path: string; text: string; original: string } | null>(null)
   useEffect(() => { onDirtyChange?.(Boolean(editing)); return () => onDirtyChange?.(false) }, [Boolean(editing), onDirtyChange])
   const protectedEntry = (entry: WorkspaceFile) => readOnly || deviceFiles || Boolean(entry.protected || entry.workspace_id)
@@ -86,26 +88,32 @@ export function ConversationFiles({ initialFile, locationLabel, treeOnly = false
     requests.current.set(path, version)
     if (!silent) setPending(current => current.includes(path) ? current : [...current, path])
     try {
-      const result = await api.workspaceDirectory(workspaceId, path, sessionId)
+      const result = project ? await nativeProjectFile(project, 'directory', path) : await api.workspaceDirectory(workspaceId, path, sessionId)
       if (!alive.current || requests.current.get(path) !== version) return
       setDirectories(current => ({ ...current, [path]: sortedFileEntries(result.entries || []) }))
       setDirectoryErrors(current => { const next = { ...current }; delete next[path]; return next })
       if (result.notice && !silent) setNotice(result.notice)
     } catch (reason) {
-      if (alive.current && requests.current.get(path) === version) { setDirectoryErrors(current => ({ ...current, [path]: messageOf(reason) })); if (reason instanceof Error && 'status' in reason && [401,403,404].includes(Number(reason.status))) setDirectories(current => ({ ...current, [path]: [] })) }
+      if (alive.current && requests.current.get(path) === version) {
+        const status = reason instanceof Error && 'status' in reason ? Number(reason.status) : 0
+        const conflict = !!project && status === 409
+        setDirectoryErrors(current => ({ ...current, [path]: {message:messageOf(reason),conflict} }))
+        if (conflict || [401,403,404].includes(status)) setDirectories(current => ({ ...current, [path]: [] }))
+      }
     } finally {
       if (requests.current.get(path) === version) { inFlight.current.delete(path); if (alive.current) setPending(current => current.filter(item => item !== path)) }
     }
-  }, [workspaceId, sessionId])
+  }, [workspaceId, sessionId, project])
   const refresh = useCallback(async (silent = false) => {
     await Promise.all(['', ...expandedRef.current].map(path => loadDirectory(path, silent)))
   }, [loadDirectory])
-  useEffect(() => { if (visible) void refresh() }, [refresh, revision, visible])
+  const showTree = visible && !initialFile
+  useEffect(() => { if (showTree) void refresh() }, [refresh, revision, showTree])
   useEffect(() => {
-    if (!visible) return
+    if (!showTree || project) return
     const timer = window.setInterval(() => { if (document.visibilityState === 'visible' && !busy) void refresh(true) }, 4000)
     return () => window.clearInterval(timer)
-  }, [refresh, busy, visible])
+  }, [refresh, busy, showTree, project])
   const toggleDirectory = (entry: WorkspaceFile) => {
     setDirectory(entry.path)
     if (expanded.includes(entry.path)) setExpanded(current => current.filter(path => !isWithinFilePath(path, entry.path)))
@@ -116,7 +124,7 @@ export function ConversationFiles({ initialFile, locationLabel, treeOnly = false
     const controller = new AbortController(); downloadController.current = controller
     setDownloadProgress(tr('mobileBusy'))
     try {
-      const blob = await downloadWorkspaceFile(workspaceId, entry.path, sessionId, { signal: controller.signal, onProgress: (loaded, total) => { if (alive.current) setDownloadProgress(fileTransferProgress(loaded, total)) } })
+      const blob = await downloadWorkspaceFile(workspaceId, entry.path, sessionId, { signal: controller.signal, onProgress: (loaded, total) => { if (alive.current) setDownloadProgress(fileTransferProgress(loaded, total)) } }, project)
       if (controller.signal.aborted) return
       const url = URL.createObjectURL(blob), link = document.createElement('a')
       link.href = url; link.download = baseName(entry) + (entry.is_dir ? '.zip' : ''); link.click()
@@ -137,7 +145,7 @@ export function ConversationFiles({ initialFile, locationLabel, treeOnly = false
   const open = async (entry: WorkspaceFile, reload = false) => {
     if (editing) { setNotice(tr('workspaceSaveOrCancelYourEditsFirst')); return }
     if (entry.is_dir) { toggleDirectory(entry); return }
-    if(panel && !initialFile && !reload) { panel.open({id:JSON.stringify(['file',workspaceId,sessionId||'',entry.path]),kind:'file',title:baseName(entry),entry,props:{workspaceId,sessionId,locationLabel,title:baseName(entry),readOnly,onChanged,onReferenceFile,onShareFile}});return }
+    if(panel && !initialFile && !reload) { panel.open({id:JSON.stringify(['file',workspaceId,sessionId||'',entry.path]),kind:'file',title:baseName(entry),entry,props:{workspaceId,sessionId,project,locationLabel,title:baseName(entry),readOnly,onChanged,onReferenceFile,onShareFile}});return }
     if (!reload && !tabs.some(tab => tab.entry.path === entry.path) && tabs.length >= 8) { setNotice(tr('workspaceYouCanOpenUpTo8Files')); return }
     selectPath(entry.path); setError('')
     if (!reload && tabs.some(tab => tab.entry.path === entry.path)) return
@@ -156,12 +164,12 @@ export function ConversationFiles({ initialFile, locationLabel, treeOnly = false
     const controller = new AbortController(); fileControllers.current.set(entry.path, controller)
     try {
       if (kind === 'text' || kind === 'markdown') {
-        const result = await api.readWorkspaceFile(workspaceId, entry.path, sessionId, controller.signal)
+        const result = project ? await nativeProjectFile(project, 'read', entry.path, controller.signal) : await api.readWorkspaceFile(workspaceId, entry.path, sessionId, controller.signal)
         update({ text: result.content })
       } else {
         const blob = await downloadWorkspaceFile(workspaceId, entry.path, sessionId, { signal: controller.signal, onProgress: (loaded, total) => {
           if (alive.current && fileRequests.current.get(entry.path) === version) setTabs(current => current.map(tab => tab.entry.path === entry.path ? { ...tab, progress: fileTransferProgress(loaded, total) } : tab))
-        } })
+        } }, project)
         if (!alive.current || fileRequests.current.get(entry.path) !== version) return
         const old = urls.current.get(entry.path); if (old) URL.revokeObjectURL(old)
         // Blob download endpoints use octet-stream; set a viewer MIME explicitly.
@@ -245,7 +253,7 @@ export function ConversationFiles({ initialFile, locationLabel, treeOnly = false
     {!search && entry.is_dir && expanded.includes(entry.path) && <div role="group">{tree(entry.path, depth + 1)}</div>}
   </div>
   function tree(path: string, depth: number): ReactNode {
-    return <>{pending.includes(path) && !directories[path] && <p role="status" className="flex items-center gap-1 p-2 text-[11px] text-muted-foreground"><LoaderCircle className="size-3 animate-spin" />{tr('uiLoadingAgentDrawer')}</p>}{directoryErrors[path] && <div role="alert" className="p-2 text-[11px] text-destructive">{directoryErrors[path]}<Button variant="ghost" size="sm" onClick={() => void loadDirectory(path)}>{tr('uiRetry')}</Button></div>}{directories[path]?.map(entry => row(entry, depth))}{directories[path]?.length === 0 && <p className="px-5 py-2 text-[11px] text-muted-foreground">{tr('workspaceEmptyFolder')}</p>}</>
+    return <>{pending.includes(path) && !directories[path] && <p role="status" className="flex items-center gap-1 p-2 text-[11px] text-muted-foreground"><LoaderCircle className="size-3 animate-spin" />{tr('uiLoadingAgentDrawer')}</p>}{directoryErrors[path] && <div role="alert" className="p-2 text-[11px] text-destructive">{directoryErrors[path].message}{directoryErrors[path].conflict && onReselectProject ? <Button variant="ghost" size="sm" onClick={onReselectProject}>{localText("Choose folder again","重新选择目录")}</Button> : <Button variant="ghost" size="sm" onClick={() => void loadDirectory(path)}>{tr('uiRetry')}</Button>}</div>}{directories[path]?.map(entry => row(entry, depth))}{!directoryErrors[path] && directories[path]?.length === 0 && <p className="px-5 py-2 text-[11px] text-muted-foreground">{tr('workspaceEmptyFolder')}</p>}</>
   }
   const searched = [...new Map(Object.values(directories).flat().filter(entry => `${baseName(entry)} ${entry.path}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase())).map(entry => [entry.path, entry])).values()]
   const treeKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
@@ -288,7 +296,7 @@ export function ConversationFiles({ initialFile, locationLabel, treeOnly = false
     <div className={inlineBrowser ? "conversation-file-layout" : undefined}><div className={cn(initialFile && 'hidden',"conversation-file-navigation min-w-0 space-y-3")}>
     <header className="flex items-center justify-between gap-2"><div className="min-w-0"><h3 className="text-xs font-semibold">{title}</h3><button type="button" className="block max-w-full truncate text-left text-[11px] text-muted-foreground hover:text-primary" onClick={() => setDirectory('')} title={tr('workspaceClickToSwitchToTheRootFolder')}>{readOnly ? tr('workspaceCurrentLocation') : deviceFiles ? tr('workspaceUploadLocation') : tr('workspaceUploadAndCreationLocation')}：/{directory}</button></div><div className="flex shrink-0 gap-0.5"><Button variant="ghost" size="icon-sm" aria-label={tr('workspaceRefreshFiles')} onClick={() => void refresh()}><RefreshCw className={pending.length ? 'animate-spin' : ''} /></Button>{!readOnly && <>{!deviceFiles && <Popover><PopoverTrigger asChild><Button variant="ghost" size="icon-sm" aria-label={tr('uiNew')} disabled={readOnly || busy}><Plus /></Button></PopoverTrigger><PopoverContent align="end" className="w-36 p-1"><Button variant="ghost" size="sm" className="w-full justify-start" onClick={() => beginAction('file')}>{tr('workspaceNewFile')}</Button><Button variant="ghost" size="sm" className="w-full justify-start" onClick={() => beginAction('folder')}>{tr('workspaceNewFolder')}</Button></PopoverContent></Popover>}<Button variant="ghost" size="icon-sm" aria-label={tr('workspaceUploadFiles')} disabled={readOnly || busy} onClick={() => uploadRef.current?.click()}><Upload /></Button><input ref={uploadRef} type="file" multiple hidden onChange={event => void upload(Array.from(event.target.files || []))} /></>}</div></header>
     <label className="relative block"><Search className="absolute left-2.5 top-2.5 size-3.5 text-muted-foreground" /><Input aria-label={tr('workspaceSearchLoadedFiles')} className="h-9 pl-8 text-xs" placeholder={tr('workspaceSearchLoadedFiles')} value={query} onChange={event => setQuery(event.target.value)} /></label>
-    {readOnly && <p className="text-[11px] text-muted-foreground">{tr('workspaceReadOnlySpace')}</p>}
+    {readOnly && !project && <p className="text-[11px] text-muted-foreground">{tr('workspaceReadOnlySpace')}</p>}
     {error && !action && <p role="alert" className="break-words text-xs text-destructive">{error}</p>}
     {notice && <p role="status" className="text-[11px] text-muted-foreground">{notice}</p>}
     {dragging && <p className="rounded-lg bg-primary/10 p-3 text-center text-xs text-primary">{tr('workspaceReleaseToUploadTo')}{directory}</p>}

@@ -72,16 +72,25 @@ export class PostgresIdentityStore implements IdentityStore {
 
   async resolveIdentity(payload: TokenPayload, requestedOrganization?: string) {
     if (typeof payload.uid !== 'string' || !payload.uid || typeof payload.sub !== 'string') throw new AuthError(401, 'Stable user identity is required.')
-    return postgresTransaction(this.pool, async client => {
-      const result = await client.query<UserRow>(`SELECT ${userColumns},u.password_hash AS "passwordHash" FROM public.users u WHERE u.public_id=$1`, [payload.uid])
-      const user = result.rows[0] && userRecord(result.rows[0])
-      if (!user || user.username !== payload.sub || (payload.ver ?? 0) !== user.tokenVersion) throw new AuthError(401, '登录已失效，请重新登录。')
-      if (user.status !== 'active') throw new AuthError(403, '账号已停用。')
-      const baseOrg = payload.org_id || `personal-${user.publicId}`
-      await this.member(client,user.id,baseOrg)
-      if (payload.token_use === 'worker' && requestedOrganization && requestedOrganization !== baseOrg) throw new AuthError(403, 'Worker token cannot switch organizations.')
-      return { user, membership: await this.member(client,user.id,requestedOrganization || baseOrg) }
-    })
+    const baseOrg = payload.org_id || `personal-${payload.uid}`
+    // The account and its base membership come from one row on every request.
+    // Token and account checks still precede any organization decision. Only
+    // a different organization needs a second membership read.
+    const result = await this.pool.query<UserRow & { memberId?:string;memberOrganizationId?:string;memberUserId?:number;memberRole?:string;memberStatus?:string;memberCreatedAt?:Date }>(`SELECT ${userColumns},u.password_hash AS "passwordHash",
+      m.id AS "memberId",m.organization_id AS "memberOrganizationId",m.user_id AS "memberUserId",m.role AS "memberRole",m.status AS "memberStatus",m.created_at AS "memberCreatedAt"
+      FROM public.users u LEFT JOIN public.memberships m ON m.user_id=u.id AND m.organization_id=$2 AND m.status='active' WHERE u.public_id=$1`, [payload.uid, baseOrg])
+    const { memberId,memberOrganizationId,memberUserId,memberRole,memberStatus,memberCreatedAt,...account } = result.rows[0] ?? {} as UserRow & Record<string,undefined>
+    const user = result.rows[0] && userRecord(account as UserRow)
+    if (!user || user.username !== payload.sub || (payload.ver ?? 0) !== user.tokenVersion) throw new AuthError(401, '登录已失效，请重新登录。')
+    if (user.status !== 'active') throw new AuthError(403, '账号已停用。')
+    if (!memberId) throw new AuthError(403, '无权访问该组织。')
+    const base = memberRecord({ id:memberId,organizationId:memberOrganizationId!,user_id:memberUserId!,role:memberRole!,status:memberStatus!,createdAt:memberCreatedAt! })
+    if (payload.token_use === 'worker' && requestedOrganization && requestedOrganization !== baseOrg) throw new AuthError(403, 'Worker token cannot switch organizations.')
+    if (!requestedOrganization || requestedOrganization === baseOrg) return { user, membership: base }
+    const other = (await this.pool.query<MembershipRow>(`SELECT ${membershipColumns} FROM public.memberships m
+      WHERE m.user_id=$1 AND m.organization_id=$2 AND m.status='active'`, [user.id,requestedOrganization])).rows[0]
+    if (!other) throw new AuthError(403, '无权访问该组织。')
+    return { user, membership: memberRecord(other) }
   }
 
   async identity(userId: number, organizationId?: string): Promise<IdentityDict> {
@@ -128,12 +137,12 @@ export class PostgresIdentityStore implements IdentityStore {
     }).catch(conflict)
   }
 
-  async listMembers(userId: number, organizationId: string) {
-    return this.withAccount(userId, async client => {
+  async listMembers(userId: number, organizationId: string, status?: string) {
+    return this.readAccount(userId, async client => {
       await this.member(client,userId,organizationId)
       const result = await client.query<UserRow & { membership: MembershipRow }>(`SELECT ${userColumns},'' AS "passwordHash",
         json_build_object('id',m.id,'organizationId',m.organization_id,'user_id',m.user_id,'role',m.role,'status',m.status,'createdAt',m.created_at) AS membership
-        FROM public.memberships m JOIN public.users u ON u.id=m.user_id WHERE m.organization_id=$1 ORDER BY u.username`, [organizationId])
+        FROM public.memberships m JOIN public.users u ON u.id=m.user_id WHERE m.organization_id=$1 AND ($2::text IS NULL OR m.status=$2) ORDER BY u.username`, [organizationId, status ?? null])
       return result.rows.map(({ membership, ...row }) => ({ user: { ...userRecord(row), email: row.id === userId ? row.email : null },
         membership: { ...membership, createdAt: new Date(membership.createdAt).toISOString() } }))
     })
@@ -224,13 +233,17 @@ export class PostgresIdentityStore implements IdentityStore {
     })
   }
 
-  private async activeUser(client: PoolClient, userId: number): Promise<AuthUserRow> {
-    const result = await client.query<UserRow>(`SELECT ${userColumns},u.password_hash AS "passwordHash" FROM public.users u WHERE u.id=$1 FOR SHARE`, [userId])
+  private async activeUser(client: PoolClient, userId: number, lock = true): Promise<AuthUserRow> {
+    const result = await client.query<UserRow>(`SELECT ${userColumns},u.password_hash AS "passwordHash" FROM public.users u WHERE u.id=$1 ${lock ? 'FOR SHARE' : ''}`, [userId])
     if (!result.rows[0] || result.rows[0].status !== 'active') throw new AuthError(403, '账号已停用。')
     return userRecord(result.rows[0])
   }
   private withAccount<T>(userId: number, work: (client: PoolClient, user: AuthUserRow) => Promise<T>): Promise<T> {
     return postgresTransaction(this.pool, async client => work(client,await this.activeUser(client,userId)))
+  }
+  /** A read takes no row lock on the account: the request already proved it active, and a shared lock here only held up writes to it. */
+  private readAccount<T>(userId: number, work: (client: PoolClient, user: AuthUserRow) => Promise<T>): Promise<T> {
+    return postgresTransaction(this.pool, async client => work(client,await this.activeUser(client,userId,false)))
   }
   private async defaultMember(client: PoolClient, userId: number, personalOrganization: string): Promise<AuthMembershipRow> {
     const result = await client.query<MembershipRow>(`SELECT ${membershipColumns} FROM public.memberships m

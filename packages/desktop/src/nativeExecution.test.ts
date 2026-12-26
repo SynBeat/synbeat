@@ -1,4 +1,5 @@
 import {afterEach,describe,expect,it,vi} from 'vitest'
+import { NATIVE_RUNTIME_UNSUPPORTED } from '@synbeat/types'
 import {signRunGrant,runGrantPublicKeyPem} from '@synbeat/security'
 import {PassThrough} from 'node:stream'
 import {mkdir,mkdtemp,realpath,rm,readdir,stat,rename,writeFile} from 'node:fs/promises'
@@ -58,7 +59,7 @@ describe('native environment residency',()=>{
  it('refuses a native runtime binding before launching the managed process',async()=>{
   const f=await fixture(),request=f.request()
   request.profile.nativeRuntimeConnectionId='codex-connection'
-  await expect(f.factory(request)).rejects.toThrow('原生连接')
+  await expect(f.factory(request)).rejects.toThrow(NATIVE_RUNTIME_UNSUPPORTED)
   expect(launches).toHaveLength(0)
  })
  it('reads the current mode for each native tool without restarting the process',async()=>{

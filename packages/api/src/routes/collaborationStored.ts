@@ -188,7 +188,7 @@ export function createStoredCollaborationRoutes(identity:IdentityStore,repositor
       const body=parse(z.union([z.object({...common,text:content}).strict(),z.object({...common,message:content,thread_key:z.literal('general').optional()}).strict()]),await c.req.json())
       input={mentions:body.mentions,workDelegationId:body.work_delegation_id,requestId:body.request_id,text:'text' in body?body.text:body.message,replyToMessageId:body.reply_to_message_id??undefined}
     }
-    const message=await repo.postMessage(roomId,input,execution.available)
+    const message=await repo.postMessage(roomId,{...input,senderUsername:(c.get('user') as AuthUserRow).username},execution.available)
     try{execution.wake()}catch{}
     return c.json(message,201)
   })

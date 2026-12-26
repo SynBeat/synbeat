@@ -2,7 +2,7 @@ import { randomBytes } from 'node:crypto'
 import { serve } from '@hono/node-server'
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
 import { createAccessToken, getDatabase, getPasswordHashAsync, type AuthUserRow } from '@synbeat/core'
-import { createPostgresPool, migratePostgres, grantPostgresKnowledgeRole, grantPostgresConversationRole, grantPostgresIdentityRole,
+import { createPostgresPool, migratePostgres, grantPostgresKnowledgeRole, grantPostgresConversationRole, grantPostgresIdentityRole, withPostgresDiagnostics,
   PostgresDatabase, PostgresIdentityStore, PostgresConversationStore, grantPostgresExecutionRole,postgresConversationTables,postgresTenantTables, type TenantScope, type CompletedTurnInput } from '@synbeat/core/postgres'
 import { createStoredPrivateTaskRoutes } from '../routes/privateTasksStored.js'
 import { createPostgresIdentityApp } from '../postgresApp.js'
@@ -82,6 +82,26 @@ describe('PostgreSQL private agents, workspaces and chat history',()=> {
       {agent_id:agent.id,session_id:session.id,unread_count:2},{agent_id:agent.id,session_id:second.id,unread_count:1},
     ]))
     expect(await unreads()).toContainEqual({agent_id:agent.id,unread_count:3})
+    // A list that shows one session asks for that session's own count apart from the counts per Agent.
+    const own=(session_id:string)=>`/agents/activity/private?agent=${agent.id}&session=${session_id}`
+    const listed=await (await request(own(session.id))).json()
+    expect(listed.unreads).toEqual([{agent_id:agent.id,unread_count:3}])
+    expect(listed.visible).toEqual({agent_id:agent.id,session_id:session.id,unread_count:2})
+    // Naming the visible session must not introduce a second statement snapshot.
+    const queryCounts:number[]=[]
+    for(const visible of [undefined,{agentId:agent.id,sessionId:session.id}]){
+      await withPostgresDiagnostics({jobId:'unreads',attempt:0},event=>queryCounts.push(event.queryCount),()=>repo().unreadActivity(visible))
+    }
+    expect(queryCounts).toHaveLength(2)
+    expect(queryCounts[1]).toBe(queryCounts[0])
+    expect((await (await request(own(second.id))).json()).visible).toEqual({agent_id:agent.id,session_id:second.id,unread_count:1})
+    // A session that is not the member's own, an Agent alone, or none named: nothing to take out.
+    expect((await (await request('/agents/activity/private?agent='+agent.id+'&session=missing')).json()).visible).toBeNull()
+    expect((await (await request('/agents/activity/private?agent='+agent.id)).json()).visible).toBeNull()
+    expect(await (await request('/agents/activity/private')).json()).toMatchObject({visible:null})
+    expect((await (await request(own(session.id),undefined,'GET',bobToken)).json()).visible).toBeNull()
+    // What a client written before this asks for has not changed.
+    expect('visible' in grouped).toBe(false)
     expect((await request(path+'/read',{through_id:shown},'POST',bobToken)).status).toBe(404)
     expect((await request(path+'/read',{through_id:shown},'POST',otherToken)).status).toBe(404)
     expect((await request(path+'/read',{through_id:-1})).status).toBe(422)
@@ -184,6 +204,25 @@ describe('PostgreSQL private agents, workspaces and chat history',()=> {
     expect((await request(`/agents/${another.id}/sessions/${session.id}/messages`)).status).toBe(404)
     expect((await request(`/agents/${another.id}/conversation?session_id=${session.id}`)).status).toBe(404)
     expect((await request(`/agents/${agent.id}/conversation?session_id=missing`)).status).toBe(404)
+  })
+
+  it('returns the selected session workspace on every history message, including newest pages',async()=> {
+    const {agent}=await fixture()
+    const workspace=await repo().createWorkspace('单独项目')
+    const session=await repo().createSession(agent.id,{workspaceId:workspace.id})
+    await repo().appendCompletedTurn(agent.id,session.id,turn('first'))
+    await repo().appendCompletedTurn(agent.id,session.id,turn('second'))
+
+    const path=`/agents/${agent.id}/sessions/${session.id}/messages`
+    const overview=await (await request(`/agents/${agent.id}/conversation?session_id=${session.id}`)).json()
+    const history=await (await request(path)).json()
+    const newest=await (await request(path+'?latest=1&limit=1')).json()
+    expect(newest.next_cursor).toBeTruthy()
+    const older=await (await request(path+'?latest=1&after='+newest.next_cursor)).json()
+    expect(history.items).toHaveLength(4)
+    for (const message of history.items) expect(message.workspace_id).toBe(workspace.id)
+    expect(overview.messages.items).toEqual(history.items)
+    expect([...older.items,...newest.items]).toEqual(history.items)
   })
 
   it('deduplicates a terminal transcript atomically and never exposes transcript injection or execution endpoints',async()=> {

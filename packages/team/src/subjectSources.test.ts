@@ -1,6 +1,6 @@
 import { setLanguage } from './language'
 import { beforeAll, afterAll, afterEach, expect, it, vi } from 'vitest'
-import { api, ApiError, type Agent, type Room, type OrganizationMember } from './api'
+import { api, ApiError, type Agent, type DirectConversation, type Room, type OrganizationMember } from './api'
 import { emptySubjectSources, loadSubjectSources } from './subjectSources'
 
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals() })
@@ -69,6 +69,33 @@ it('publishes conversation sources before a slow auxiliary notification request 
   finish({ items: [], unread_count: 0 })
   await loading
   expect(progress.mock.calls.at(-1)![2].has('notifications')).toBe(true)
+})
+
+const conversation = (peer: string, unread?: number) => ({ peer_user_id: peer, username: peer, ...(unread === undefined ? {} : { unread }), latest_message: { id: 'm', text: 'hi' } }) as unknown as DirectConversation
+it('derives unread badges from the conversation rows and skips a second directory request', async () => {
+  fixture()
+  vi.mocked(api.directConversations).mockResolvedValue({ items: [conversation('bob', 2), conversation('carol', 0)] })
+  const result = await loadSubjectSources(emptySubjectSources())
+  expect(api.directUnreads).not.toHaveBeenCalled()
+  expect(result.data.directUnreads.items).toEqual([{ sender_user_id: result.data.directConversations.items[0].peer_user_id, count: 2 }])
+  expect(result.failures).toEqual([])
+})
+it('keeps a separate unread request when the Hub reports no per-row counts', async () => {
+  fixture()
+  vi.mocked(api.directConversations).mockResolvedValue({ items: [conversation('bob')] })
+  vi.mocked(api.directUnreads).mockResolvedValue({ items: [{ sender_user_id: 'carol', count: 1 }] })
+  const result = await loadSubjectSources(emptySubjectSources())
+  expect(api.directUnreads).toHaveBeenCalledTimes(1)
+  expect(result.data.directUnreads.items).toEqual([{ sender_user_id: 'carol', count: 1 }])
+})
+it('reads unread counts separately when the conversation directory fails', async () => {
+  fixture()
+  vi.mocked(api.directConversations).mockRejectedValue(new ApiError(503, '目录不可用'))
+  vi.mocked(api.directUnreads).mockResolvedValue({ items: [{ sender_user_id: 'carol', count: 1 }] })
+  const result = await loadSubjectSources(emptySubjectSources())
+  expect(api.directUnreads).toHaveBeenCalledTimes(1)
+  expect(result.data.directUnreads.items).toEqual([{ sender_user_id: 'carol', count: 1 }])
+  expect(result.failures).toEqual(['私聊（503）：目录不可用'])
 })
 
 // The assertions in this suite check the Chinese UI copy.

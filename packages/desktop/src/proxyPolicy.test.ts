@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { DesktopProxyPolicy, environmentProxy, localDestination, matchesNoProxy, nativeLocalProxy } from './proxyPolicy.js'
+import { DesktopProxyPolicy, environmentProxy, localDestination, matchesNoProxy, nativeLocalProxy, nativeProxyOrigins } from './proxyPolicy.js'
 
 it('only adopts a uniform loopback HTTP proxy without overriding user settings',()=>{
   const route='PROXY 127.0.0.1:7890'
@@ -78,4 +78,13 @@ describe('desktop network routing', () => {
     expect(() => environmentProxy({ HTTPS_PROXY: 'socks5://user:secret@proxy:1080' }, 'https:')).toThrow('代理配置无效')
     expect(await policy.select(new URL('http://localhost:8000'))).toEqual({ mode: 'direct' })
   })
+})
+
+it('selects a system proxy per provider and respects explicit proxies and exclusions',()=>{
+  const route='PROXY localhost:8090'
+  expect(nativeProxyOrigins('claude-code')).toEqual(['https://claude.ai','https://api.anthropic.com'])
+  expect(nativeLocalProxy({NO_PROXY:'.openai.com'},route,route,'claude-code')).toBe('http://localhost:8090')
+  for(const environment of [{NO_PROXY:'api.anthropic.com'},{no_proxy:'claude.ai'},{ALL_PROXY:'http://localhost:9000'}])
+    expect(nativeLocalProxy(environment,route,route,'claude-code')).toBeUndefined()
+  expect(nativeLocalProxy({},route,'DIRECT','claude-code')).toBeUndefined()
 })

@@ -16,9 +16,13 @@ import {createPostgresPool,migratePostgres,grantPostgresKnowledgeRole,grantPostg
   grantPostgresExecutionRole,grantPostgresIdentityRole,grantPostgresModelRole,PostgresDatabase,PostgresIdentityStore,PostgresModelService,
   ModelCredentialCipher,PostgresAgentModelStore,PostgresConversationStore,PostgresCollaborationStore,PostgresExecutionStore,PostgresModelUsageStore,
   grantPostgresExecutionMaintenanceRole,PostgresExecutionMaintenance,PostgresOfficialModelStore,type ModelProviderRecord,
-  PostgresExecutionGrantStore,PostgresCatalogStore,grantPostgresCatalogRole,executionSkillGrants,executionMcpGrants,postgresTenantTables,type TenantScope} from '@synbeat/core/postgres'
+  PostgresExecutionGrantStore,PostgresCatalogStore,grantPostgresCatalogRole,executionSkillGrants,executionMcpGrants,postgresTenantTables,type TenantScope,
+  persistCompletedTurn,prepareCompletedTurn,type CompletedTurnInput} from '@synbeat/core/postgres'
 import {officialAvatars} from '../assets/officialAvatars.js'
 import {createPostgresIdentityApp} from '../postgresApp.js'
+import {PostgresEventListener} from '../services/postgresEventListener.js'
+import {createNodeChannelHub,type NodeChannelHub} from '../routes/nodeChannelStored.js'
+import { WebSocket } from 'ws'
 import {PostgresDeviceFileStore} from '@synbeat/core/postgres'
 import {PostgresDeviceFilePayloads,cleanupDeviceFilePayloads} from '../storage/postgresDeviceFilePayloads.js'
 import {PostgresScheduleStore,PostgresWorkflowStore,PostgresTeamManagementStore,PostgresWorkItemStore} from '@synbeat/core/postgres'
@@ -73,6 +77,8 @@ let control:ReturnType<typeof createPostgresPool>,owner:typeof control,data:type
 let maintenancePool:typeof control,maintenance:PostgresExecutionMaintenance
 let database:PostgresDatabase,identity:PostgresIdentityStore,models:PostgresModelService,authorization:PostgresExecutionAuthorizationService
 let server:ReturnType<typeof serve>,upstream:ReturnType<typeof createServer>,origin:string,upstreamOrigin:string,runtimeUrl:string,created=false
+let eventPool:ReturnType<typeof createPostgresPool>|undefined,eventListener:PostgresEventListener|undefined
+let nodeHub:NodeChannelHub|undefined
 let alice:AuthUserRow,bob:AuthUserRow,aliceScope:TenantScope,bobScope:TenantScope,otherScope:TenantScope,aliceToken:string,bobToken:string
 const key=randomBytes(32),secret='synthetic-model-key-'+randomBytes(12).toString('hex')
 const received:{path:string;authorization:string|undefined;apiKey:string|undefined;body:any}[]=[]
@@ -96,7 +102,7 @@ const appBlobs:BlobBackend={name:'local',async removeTransfer(ref){deliveryBlobs
 },async get(ref){const bytes=deliveryBlobs.get(ref)??null,hook=afterDeliveryGet;afterDeliveryGet=undefined;await hook?.();return bytes}}
 const createApp=()=>createPostgresIdentityApp(identity,database,appBlobs,models,{cloudAvailable:()=>cloudBackendAvailable,networkAvailable:()=>cloudNetworkAvailable},
   {files:workspaceFiles,releaseIdle:async(org,id)=>{await fileReleaseIdle?.(org,id)}},
-  {available:()=>taskAdmissionAvailable||dispatchers.some(d=>d.available()),deviceAvailable:()=>deviceAdmissionAvailable,wake:()=>dispatchers.forEach(d=>d.wake())})
+  {available:()=>taskAdmissionAvailable||dispatchers.some(d=>d.available()),deviceAvailable:()=>deviceAdmissionAvailable,wake:()=>dispatchers.forEach(d=>d.wake())},process.env,eventListener,nodeHub)
 const usageStream='data: '+ 'x'.repeat(140_000)+'\n\n'+
   'data: {"message":{"model":"upstream-alias","usage":{"input_tokens":10,"cache_read_input_tokens":50,"cache_creation_input_tokens":20}}}\n\n'+
   'data: {"usage":\ndata: {"output_tokens":5}}\n\n'+'data: {"usage":{"output_tokens":9}}\n\n'
@@ -239,6 +245,7 @@ beforeAll(async()=> {
   await grantPostgresCollaborationRole(owner,dataRole);await grantPostgresExecutionRole(owner,dataRole);await grantPostgresIdentityRole(owner,identityRole);await grantPostgresModelRole(owner,modelRole)
   await grantPostgresExecutionMaintenanceRole(owner,maintenanceRole);await grantPostgresCatalogRole(owner,dataRole)
   url.username=dataRole;runtimeUrl=url.toString();data=createPostgresPool(runtimeUrl,{max:8});database=await PostgresDatabase.connect(data)
+  eventPool=createPostgresPool(runtimeUrl,{max:1});eventListener=new PostgresEventListener(eventPool);await eventListener.start()
   url.username=identityRole;accounts=createPostgresPool(url.toString(),{max:3});identity=await PostgresIdentityStore.connect(accounts)
   url.username=modelRole;vault=createPostgresPool(url.toString(),{max:3});models=await PostgresModelService.connect(vault,new ModelCredentialCipher('fixture',new Map([['fixture',key]])))
   url.username=maintenanceRole;maintenancePool=createPostgresPool(url.toString(),{max:2});maintenance=await PostgresExecutionMaintenance.connect(maintenancePool)
@@ -249,8 +256,11 @@ beforeAll(async()=> {
   await owner.query("INSERT INTO public.memberships(id,organization_id,user_id,role) VALUES ('a-a','org-a',$1,'owner'),('b-a','org-a',$2,'member'),('a-b','org-b',$1,'owner')",[alice.id,bob.id])
   aliceScope={organizationId:'org-a',userId:alice.id};bobScope={organizationId:'org-a',userId:bob.id};otherScope={organizationId:'org-b',userId:alice.id}
   aliceToken=await createAccessToken({sub:alice.username,uid:alice.publicId,org_id:'org-a',ver:0});bobToken=await createAccessToken({sub:bob.username,uid:bob.publicId,org_id:'org-a',ver:0})
+  // The channel takes the app's database when createApp() mounts its routes, so it follows a rebuilt app.
+  nodeHub=createNodeChannelHub(process.env)
   app=createApp()
   await new Promise<void>(resolve=>{server=serve({fetch:request=>app.fetch(request),hostname:'127.0.0.1',port:0},info=>{origin='http://127.0.0.1:'+info.port;resolve()})})
+  nodeHub.attach(server as unknown as import('node:http').Server)
 },60_000)
 beforeEach(async()=> {
   await Promise.all(dispatchers.map(d=>d.close()));dispatchers=[];taskAdmissionAvailable=false;deviceAdmissionAvailable=false
@@ -267,6 +277,7 @@ afterAll(async()=> {
   if(server) await new Promise<void>((resolve,reject)=>server.close(error=>error?reject(error):resolve()))
   if(upstream) await new Promise<void>((resolve,reject)=>upstream.close(error=>error?reject(error):resolve()))
   try {
+    await eventListener?.close();await eventPool?.end()
     await data?.end();await vault?.end();await accounts?.end();await maintenancePool?.end();await owner?.end()
     if(created){
       // Check for leaked pools instead of hiding them with DROP DATABASE FORCE.
@@ -2355,6 +2366,48 @@ describe('PostgreSQL first-use private chat',()=>{
     expect(await conversations().listAgents()).toEqual([])
     await expect(retained!.withScope(aliceScope,async()=>null)).rejects.toThrow()
   })
+  it('serves the newest whole turns of a long private history first and pages older ones by turn',async()=>{
+    const agent=await (await request('/agents',{name:'Pager',harness_kind:'pi'})).json()
+    const session=await (await request(`/agents/${agent.id}/sessions`,{workspace_id:agent.workspace_id})).json()
+    const turn=(n:number):CompletedTurnInput=>{
+      const messages:CompletedTurnInput['messages']=[{role:'user',content:'question '+n},
+        ...[2,1,0].map((i):CompletedTurnInput['messages'][number]=>({role:'toolCall',content:'{"path":"x"}',toolName:'read',toolCallId:`call-${n}-${i}`})),
+        {role:'toolResult',content:'file content',toolName:'read',toolCallId:`call-${n}-0`},{role:'assistant',content:'answer '+n}]
+      return {requestId:'page-turn-'+n,state:'completed',messages}
+    }
+    for(let n=1;n<=5;n++){
+      const input=turn(n)
+      await database.transaction(aliceScope,db=>db.withScope(aliceScope,async c=>{
+        await c.query('SELECT id FROM public.sessions WHERE id=$1 FOR UPDATE',[session.system_session_id])
+        return persistCompletedTurn(c,aliceScope,session.system_session_id,input,prepareCompletedTurn(input))
+      }))
+    }
+    const path=`/agents/${agent.id}/sessions/${session.id}/messages`,read=async(query:string)=>{
+      const response=await request(path+query);expect(response.status).toBe(200);return response.json() as Promise<{items:Array<{id:number;role:string;content:string}>;revision:string;next_cursor:string|null}>
+    }
+    const answers=(items:Array<{role:string;content:string}>)=>items.filter(m=>m.role==='assistant').map(m=>m.content)
+    // Six rows per turn. A window of five ends inside its oldest turn, which is completed.
+    const small=await read('?latest=1&limit=5')
+    expect(answers(small.items)).toEqual(['answer 5']);expect(small.items[0]!.content).toBe('question 5');expect(small.revision).toBe('5');expect(small.next_cursor).toBeTruthy()
+    // Eight rows reach from turn 4 into turn 5; both come back whole and oldest first.
+    const wide=await read('?latest=1&limit=8')
+    expect(answers(wide.items)).toEqual(['answer 4','answer 5']);expect(wide.items[0]!.content).toBe('question 4')
+    const older=await read('?latest=1&limit=8&after='+wide.next_cursor)
+    expect(answers(older.items)).toEqual(['answer 2','answer 3'])
+    const oldest=await read('?latest=1&limit=8&after='+older.next_cursor)
+    expect(answers(oldest.items)).toEqual(['answer 1']);expect(oldest.next_cursor).toBeNull()
+    // Every row of each turn is present exactly once across the pages.
+    const all=new Set([...oldest.items,...older.items,...wide.items].map(m=>m.id))
+    expect(all.size).toEqual(30)
+    // A short history is returned whole, and the oldest-first pages are unchanged.
+    const fresh=await (await request(`/agents/${agent.id}/sessions`,{workspace_id:agent.workspace_id})).json()
+    const one=await (await request(`/agents/${agent.id}/sessions/${fresh.id}/messages?latest=1`)).json()
+    expect(one.items).toEqual([]);expect(one.next_cursor).toBeNull();expect(one.revision).toBe('0')
+    const first=await read('?limit=4')
+    expect(first.items.map(m=>m.content)).toEqual(['question 1','{"path":"x"}','{"path":"x"}','{"path":"x"}']);expect(first.next_cursor).toBeTruthy()
+    expect((await request(path+'?latest=1&limit=201')).status).toBe(422)
+    expect((await request(path+'?latest=1',undefined,'GET',bobToken)).status).toBe(404)
+  })
 })
 
 describe('PostgreSQL public private task dispatch and durable streams',()=> {
@@ -2500,6 +2553,27 @@ describe('PostgreSQL public private task dispatch and durable streams',()=> {
     expect((await (await request(path)).json()).snapshot.approvals).toEqual([])
     expect((await (await request('/agents/activity/private')).json()).items).toEqual([])
     expect(workspaceFiles.read(context,'report.txt').toString()).toBe('after approval')
+  })
+  it('reads what runs in private conversations in one transaction, and opens one for approvals only where one waits',async()=> {
+    const fixtures=[await dispatchFixture(),await dispatchFixture(),await dispatchFixture()];taskAdmissionAvailable=true
+    const tasks:string[]=[]
+    for(const f of fixtures)tasks.push((await publicTask(f)).id)
+    const read=async()=>{const transactions:PostgresTransactionTiming[]=[];const activity=await withPostgresDiagnostics({jobId:'activity',attempt:0},event=>transactions.push(event),()=>privateTasks().activity());return {activity,transactions}}
+    // Each task used to open a transaction of its own to look for an approval it did not have.
+    const waiting=await read()
+    expect(waiting.activity.items.map(item=>item.id).sort()).toEqual(tasks.sort())
+    expect(waiting.transactions).toHaveLength(1)
+    const claim=(await jobs().claim('activity-approvals',60_000,'private-cloud'))!
+    await jobs().start(claim.lease)
+    const context=await grants().inspect(claim.lease),approval=await new PostgresApprovalStore(database,aliceScope).create(claim.lease,
+      {id:randomUUID(),sessionId:context.systemSessionId,actionDigest:'a'.repeat(64),toolName:'mcp',toolInput:{serverId:'docs'},severity:'medium',summary:'Allow external call',timeoutMs:60_000})
+    const answered=await read()
+    expect(answered.activity.items.map(item=>item.id).sort()).toEqual(tasks.sort())
+    const withApproval=answered.activity.items.filter(item=>item.approvals.length)
+    expect(withApproval).toHaveLength(1)
+    expect(withApproval[0]).toMatchObject({id:claim.job.id,approvals:[{id:approval.id,summary:approval.summary}]})
+    // The waiting task: one transaction to find what waits, then the two that check its approval may be shown.
+    expect(answered.transactions).toHaveLength(3)
   })
   it('cancels queued work without execution and stops an active streamed turn through SQL control',async()=> {
     const f=await dispatchFixture();taskAdmissionAvailable=true;const queued=await publicTask(f)
@@ -3088,6 +3162,195 @@ describe('PostgreSQL durable native task control',()=>{
     return {...f,devices,deviceId,node,connections,connection,grant,preparation,body,path}
   }
   const submit=(f:Awaited<ReturnType<typeof nativeFixture>>)=>service().submit(f.agent.id,f.session!.id,f.body)
+  it.each(['codex','claude-code'])('publishes and submits %s only once from the authenticated device',async kind=>{
+    const f=await nativeFixture(kind)
+    const url=origin+'/api/hub/runtime/nodes/'+f.node.nodeId+'/native-tasks/submit'
+    const configuration={...f.preparation.configuration,credentialGeneration:4}
+    const payload={...f.preparation,configuration,message:f.body.message,request_id:f.body.request_id}
+    const headers={Authorization:'Bearer '+aliceToken,'Content-Type':'application/json'}
+    const post=(body:object,token=f.node.token)=>fetch(url,{method:'POST',headers:{...headers,
+      'x-synbeat-node-epoch':f.node.epoch,'x-synbeat-node-token':token},body:JSON.stringify(body)})
+    expect((await post(payload,'wrong')).status).toBe(403)
+    expect((await post({...payload,bindingRevision:77})).status).toBe(409)
+    expect((await post({...payload,configuration:{...configuration,modelKey:'forbidden'}})).status).toBe(422)
+    expect((await fetch(origin+'/api'+f.path,{method:'POST',headers,body:JSON.stringify({...f.body,configuration})})).status).toBe(422)
+    const response=await post(payload)
+    expect(response.status).toBe(201)
+    const task=await response.json()
+    expect((await (await post(payload)).json()).id).toBe(task.id)
+    expect((await post({...payload,message:'different'})).status).toBe(409)
+    const deliveries=await service().poll(f.node,{version:1,active:[]})
+    expect(deliveries).toHaveLength(1)
+    expect(deliveries[0].start?.grant.payload).toMatchObject({credentialGeneration:4,harness:kind,runId:task.id})
+  })
+  it('delivers native work over one node channel and cuts it on revocation',async()=>{
+    const f=await nativeFixture('codex')
+    const base=origin+'/api/hub/runtime/nodes/'+f.node.nodeId
+    const owner={Authorization:'Bearer '+aliceToken,'Content-Type':'application/json'}
+    const device={...owner,'x-synbeat-node-epoch':f.node.epoch,'x-synbeat-node-token':f.node.token}
+    // The ticket needs the node credential and runs the device authentication.
+    expect((await fetch(base+'/ws-ticket',{method:'POST',headers:{...device,'x-synbeat-node-token':'wrong'}})).status).toBe(403)
+    const issued=await (await fetch(base+'/ws-ticket',{method:'POST',headers:device})).json()
+    expect(issued.expiresIn).toBe(30)
+    const socketUrl=(ticket:string)=>origin.replace('http:','ws:')+'/api/hub/runtime/nodes/'+f.node.nodeId+'/ws?ticket='+encodeURIComponent(ticket)
+    type Frame=Record<string,any>
+    const connect=(ticket:string)=>new Promise<{frames:Frame[];send(frame:object):void;next(type:string):Promise<Frame>;closed:Promise<{code:number;reason:string}>;close():void}>((resolve,reject)=>{
+      const socket=new WebSocket(socketUrl(ticket)),frames:Frame[]=[],waiters:{type:string;resolve:(frame:Frame)=>void;timer?:ReturnType<typeof setTimeout>}[]=[]
+      let closed!:(value:{code:number;reason:string})=>void
+      const done=new Promise<{code:number;reason:string}>(doneResolve=>{closed=doneResolve})
+      socket.on('message',data=>{const frame=JSON.parse(String(data))
+        // A waiting reader takes the frame; otherwise it stays for a later reader.
+        const index=waiters.findIndex(waiter=>waiter.type===frame.type)
+        if(index>=0)waiters.splice(index,1)[0].resolve(frame);else frames.push(frame)})
+      socket.on('open',()=>{clearTimeout(timer);resolve({frames,send:frame=>socket.send(JSON.stringify(frame)),next:type=>new Promise<Frame>((nextResolve,rejectNext)=>{
+        // Frames are consumed in order, so a reader never sees an older reply twice.
+        const present=frames.findIndex(frame=>frame.type===type);if(present>=0)return nextResolve(frames.splice(present,1)[0])
+        const waiter:{type:string;resolve:(frame:Frame)=>void;timer?:ReturnType<typeof setTimeout>}={type,resolve:frame=>{clearTimeout(waiter.timer);nextResolve(frame)}};waiters.push(waiter)
+        waiter.timer=setTimeout(()=>{const at=waiters.indexOf(waiter);if(at>=0)waiters.splice(at,1);rejectNext(Error('Frame timed out: '+type))},8000)}),
+        closed:done,close:()=>socket.close()})})
+      socket.on('close',(code,reason)=>closed({code,reason:String(reason)}))
+      socket.on('unexpected-response',(_request,response)=>{clearTimeout(timer);reject(Error('Upgrade rejected: '+response.statusCode))})
+      socket.on('error',()=>undefined)
+      const timer=setTimeout(()=>{socket.terminate();reject(Error('Channel did not open'))},8000)
+    })
+    const live=await connect(issued.ticket)
+    try{
+      // The registration advertises the channel so clients can choose it.
+      const registered=await (await fetch(origin+'/api/hub/runtime/nodes/register',{method:'POST',headers:owner,
+        body:JSON.stringify({version:2,deviceId:'desktop-'+randomUUID(),name:'Channel check',capabilities:desktopNodeCapabilities(['pi'],'win32',true,true,true,true)})})).json()
+      expect(registered.control.nodeWebSocket).toBe(true)
+      // Streamed replies ride that socket only when the Hub says it reads them.
+      expect(registered.control.remoteReply).toBe(true)
+      live.send({type:'ping',id:'ignored'})
+      expect(await live.next('pong')).toEqual({type:'pong'})
+      live.send({type:'poll',id:'1',active:[],compact:true})
+      expect(await live.next('poll.reply')).toMatchObject({type:'poll.reply',id:'1',items:[],remote:[],preparedSubmit:true})
+      // A phone submit reaches the socket without waiting for a poll timer.
+      const submitted=await fetch(origin+'/api'+f.path,{method:'POST',headers:owner,body:JSON.stringify(f.body)})
+      expect(submitted.status).toBe(201)
+      const task=await submitted.json()
+      expect(await live.next('wake')).toEqual({type:'wake'})
+      live.send({type:'poll',id:'2',active:[]})
+      const delivery=await live.next('poll.reply')
+      expect(delivery.id).toBe('2')
+      expect(delivery.items.map((item:{task:{id:string}})=>item.task.id)).toEqual([task.id])
+      // The socket owns relay commands: the HTTP short poll leaves them alone.
+      const phone=fetch(origin+'/api'+f.path+'/remote',{method:'POST',headers:owner,
+        body:JSON.stringify({connectionId:f.connection.id,bindingRevision:f.preparation.bindingRevision,action:{kind:'view'}})})
+      await live.next('wake')
+      const short=await (await fetch(base+'/native-tasks/poll',{method:'POST',headers:{...device,'X-Synbeat-Native-Remote':'1'},body:JSON.stringify({version:1,active:[]})})).json()
+      expect(short.remote??[]).toEqual([])
+      live.send({type:'poll',id:'3',active:[task.id]})
+      const claimed=(await live.next('poll.reply'))
+      expect(claimed.id).toBe('3')
+      expect(claimed.remote).toHaveLength(1)
+      expect(claimed.remote[0].action).toEqual({kind:'view'})
+      // Exercise the mounted routers with a full view larger than the device control limit.
+      const view={items:[{content:{outputText:'会话'.repeat(5000)}}],permissionMode:'request'}
+      expect((await fetch(base+'/native-tasks/remote/'+claimed.remote[0].id,{method:'POST',headers:device,body:JSON.stringify({status:200,body:view})})).status).toBe(200)
+      const page=await phone
+      expect(page.status).toBe(200)
+      expect(await page.json()).toEqual(view)
+      // A v3 page without a running task uses ordered socket frames, too.
+      const largePage=fetch(origin+'/api'+f.path+'/remote?stream=3',{method:'POST',
+        headers:{...owner,Accept:'application/json, text/event-stream'},
+        body:JSON.stringify({connectionId:f.connection.id,bindingRevision:f.preparation.bindingRevision,action:{kind:'view'}})})
+      await live.next('wake')
+      live.send({type:'poll',id:'30',active:[task.id]})
+      const [read]=(await live.next('poll.reply')).remote
+      expect(read).toMatchObject({stream:true,parts:true,action:{kind:'view'}})
+      const text=JSON.stringify({items:[{content:{outputText:'正文'.repeat(60000)}}]})
+      for(let offset=0;offset<text.length;offset+=60000){
+        const last=offset+60000>=text.length
+        live.send({type:'remote.reply',id:read.id,status:200,
+          body:{kind:'native.part',offset,text:text.slice(offset,offset+60000),last},...(!last?{more:true}:{})})
+      }
+      const source=await (await largePage).text()
+      const pieces=source.split('\n').filter(line=>line.startsWith('data: ')).map(line=>JSON.parse(line.slice(6)).body)
+      expect(pieces.map(piece=>piece.offset)).toEqual([0,60000,120000])
+      expect(pieces.map(piece=>piece.text).join('')).toBe(text)
+      expect(source.match(/^event: .+$/gm)).toEqual(['event: native.progress','event: native.progress','event: native.end'])
+      // A streamed phone request is answered from the socket. The owner side is
+      // the same SSE stream as before; the node posts no HTTP answer for it.
+      const follow={connectionId:f.connection.id,bindingRevision:f.preparation.bindingRevision,action:{kind:'view',follow:task.id,cursor:0}}
+      let serial=0
+      const subscribe=async()=>{
+        const response=fetch(origin+'/api'+f.path+'/remote?stream=2',{method:'POST',headers:{...owner,Accept:'text/event-stream'},body:JSON.stringify(follow)})
+        await live.next('wake')
+        live.send({type:'poll',id:'1'+(++serial),active:[task.id]})
+        const claimed=await live.next('poll.reply')
+        expect(claimed.remote).toHaveLength(1)
+        expect(claimed.remote[0]).toMatchObject({stream:true,longStream:true,action:{kind:'view',follow:task.id,cursor:0}})
+        return {response,id:claimed.remote[0].id as string}
+      }
+      const events=(text:string)=>text.split('\n\n').filter(part=>part.includes('event: ')).map(part=>part.split('\n').filter(line=>line.startsWith('event: ')||line.startsWith('data: ')).join(' '))
+      const first=await subscribe()
+      const delta=(cursor:number,append:boolean,output:string)=>({id:task.id,cursor,append,output,reasoning:'',state:'running',controllable:true,approvals:[]})
+      for(const [cursor,append,output] of [[1,false,'Hel'],[2,true,'lo']] as const)
+        live.send({type:'remote.reply',id:first.id,status:200,body:{delta:delta(cursor,append,output)},more:true})
+      live.send({type:'remote.reply',id:first.id,status:200,body:{delta:delta(3,true,'!')}})
+      const streamed=await first.response
+      expect(streamed.headers.get('content-type')).toContain('text/event-stream')
+      // Frames reach the owner in wire order, and the last one ends the stream.
+      expect(events(await streamed.text())).toEqual(['event: native.progress data: {"status":200,"body":{"delta":{"id":"'+task.id+'","cursor":1,"append":false,"output":"Hel","reasoning":"","state":"running","controllable":true,"approvals":[]}}}',
+        'event: native.progress data: {"status":200,"body":{"delta":{"id":"'+task.id+'","cursor":2,"append":true,"output":"lo","reasoning":"","state":"running","controllable":true,"approvals":[]}}}',
+        'event: native.end data: {"status":200,"body":{"delta":{"id":"'+task.id+'","cursor":3,"append":true,"output":"!","reasoning":"","state":"running","controllable":true,"approvals":[]}}}'])
+      // The request is over: a late frame is refused and the node is told to stop.
+      live.send({type:'remote.reply',id:first.id,status:200,body:{delta:delta(4,true,'late')},more:true})
+      expect(await live.next('remote.stop')).toEqual({type:'remote.stop',id:first.id})
+      // A stream this socket carried ends when the socket goes, instead of
+      // continuing after a gap. The owner sees why.
+      const cut=await subscribe()
+      live.send({type:'remote.reply',id:cut.id,status:200,body:{delta:delta(1,false,'partial')},more:true})
+      await new Promise(resolve=>setTimeout(resolve,300))
+      live.close()
+      const interrupted=await (await cut.response).text()
+      expect(events(interrupted).at(-1)).toBe('event: native.end data: {"status":503,"body":{"detail":"电脑连接已中断，正在重新同步。"}}')
+      // A ticket is single use: replaying the URL never authenticates.
+      await expect(connect(issued.ticket)).rejects.toThrow('Upgrade rejected: 401')
+    }finally{live.close()}
+    // A replayed ticket is consumed; a fresh channel is still possible before revocation.
+    const again=await connect((await (await fetch(base+'/ws-ticket',{method:'POST',headers:device})).json()).ticket)
+    // Revocation closes the live socket at once instead of waiting for its next frame.
+    expect((await fetch(base+'/revoke',{method:'POST',headers:device})).status).toBe(200)
+    const closed=await again.closed
+    expect(closed).toMatchObject({code:4003,reason:'revoked'})
+    expect(nodeHub!.channels.size).toBe(0)
+  },30000)
+  it.each(['codex','claude-code'])('routes owner phone chats through the current %s device only',async kind=>{
+    const f=await nativeFixture(kind)
+    const nodeUrl=origin+'/api/hub/runtime/nodes/'+f.node.nodeId+'/native-tasks'
+    const headers={Authorization:'Bearer '+aliceToken,'Content-Type':'application/json'}
+    const device={...headers,'x-synbeat-node-epoch':f.node.epoch,'x-synbeat-node-token':f.node.token,'X-Synbeat-Native-Remote':'1'}
+    const poll=async()=>{
+      const response=await fetch(nodeUrl+'/poll',{method:'POST',headers:device,body:JSON.stringify({version:1,active:[]})})
+      expect(response.status).toBe(200)
+      return (await response.json()).remote
+    }
+    const send=()=>fetch(origin+'/api'+f.path+'/remote',{method:'POST',headers,
+      body:JSON.stringify({connectionId:f.connection.id,bindingRevision:f.preparation.bindingRevision,action:{kind:'view'}})})
+    expect((await send()).status).toBe(503)
+    expect(await poll()).toEqual([])
+    await expect(service(bobScope).remoteTarget(f.agent.id,f.session.id)).rejects.toMatchObject({statusCode:409})
+    const pending=send()
+    let commands=await poll()
+    for(let i=0;i<40&&!commands.length;i++){
+      await new Promise(resolve=>setTimeout(resolve,25))
+      commands=await poll()
+    }
+    expect(commands).toHaveLength(1)
+    expect(commands[0]).toMatchObject({harness:kind,agentId:f.agent.id,sessionId:f.session.id,connectionId:f.connection.id,action:{kind:'view'}})
+    const answer=(token:string)=>fetch(nodeUrl+'/remote/'+commands[0].id,{method:'POST',
+      headers:{...device,'x-synbeat-node-token':token},body:JSON.stringify({status:200,body:{items:[]}})})
+    expect((await answer('invalid')).ok).toBe(false)
+    expect(await poll()).toEqual([])
+    expect((await answer(f.node.token)).status).toBe(200)
+    const result=await pending
+    expect(result.status).toBe(200)
+    expect(result.headers.get('cache-control')).toBe('no-store')
+    expect(await result.json()).toEqual({items:[]})
+    expect((await answer(f.node.token)).status).toBe(404)
+  })
   it('keeps managed and native history readable but rejects sending from a different runtime',async()=>{
     const f=await nativeFixture('codex',true)
     const old=f.previous.id,current=f.session.id
@@ -3242,6 +3505,58 @@ describe('PostgreSQL durable native task control',()=>{
     const row=(await database.withScope(aliceScope,c=>c.query('SELECT report_json,reviewed_at FROM public.native_runtime_tasks WHERE id=$1',[task.id]))).rows[0]
     expect(row.report_json).toEqual({version:1,outcome:'unknown'});expect(row.reviewed_at).toBeInstanceOf(Date)
     expect((await f.connections.bind(f.agent.id,null,1)).connection).toBeNull()
+  })
+  // What a result awaiting review holds follows one fact: whether the device confirmed
+  // that the process tree stopped. A device that does not say so is read as before.
+  it('holds only its own chat once the device confirms the process stopped',async()=>{
+    const f=await nativeFixture(),task=await submit(f),other=await conversations().createSession(f.agent.id)
+    await service().prepare(f.node,{...f.preparation,sessionId:other.id})
+    const elsewhere=()=>service().submit(f.agent.id,other.id,{...f.body,request_id:randomUUID()})
+    const again=()=>service().submit(f.agent.id,f.session!.id,{...f.body,request_id:randomUUID()})
+    await service().poll(f.node,{version:1,active:[]})
+    // Work in flight holds the agent and the folder.
+    await expect(elsewhere()).rejects.toMatchObject({statusCode:409})
+    // The device reports an uncertain result and confirms that the process tree stopped.
+    expect((await service().report(f.node,task.id,{version:1,outcome:'unknown',stopped:true})).state).toBe('unknown')
+    // Another chat of the same agent in the same folder is admitted. The chat whose turn
+    // may have changed files waits for its owner.
+    const otherTask=await elsewhere()
+    expect(otherTask.state).toBe('queued')
+    await service().cancel(f.agent.id,other.id,otherTask.id)
+    await expect(again()).rejects.toMatchObject({statusCode:409})
+    // Changing folders does not release the review lock on this chat.
+    const project=await service().project(f.node,{agentId:f.agent.id,connectionId:f.connection.id,
+      bindingRevision:f.preparation.bindingRevision,projectId:randomUUID(),restore:false})
+    await service().prepare(f.node,{...f.preparation,workspaceGrantId:project.id})
+    const switched=()=>service().submit(f.agent.id,f.session!.id,{...f.body,request_id:randomUUID(),workspace_grant_id:project.id})
+    await expect(switched()).rejects.toMatchObject({statusCode:409})
+    await database.withScope(aliceScope,c=>c.query("UPDATE public.native_runtime_tasks SET lease_until=clock_timestamp()-interval '1 second' WHERE id=$1",[task.id]))
+    await service().review(f.agent.id,f.session!.id,task.id,{version:1,process_stopped:true,files_checked:true})
+    const resumed=await switched()
+    expect(resumed.state).toBe('queued')
+    await service().cancel(f.agent.id,f.session!.id,resumed.id)
+    expect((await again()).state).toBe('queued')
+    // The report stands as sent: a different one is refused, even after review.
+    await expect(service().report(f.node,task.id,{version:1,outcome:'unknown'})).rejects.toMatchObject({statusCode:409})
+  })
+  it('keeps holding the agent and the folder while the stop is not confirmed',async()=>{
+    const f=await nativeFixture(),task=await submit(f),other=await conversations().createSession(f.agent.id)
+    await service().prepare(f.node,{...f.preparation,sessionId:other.id})
+    await service().poll(f.node,{version:1,active:[]})
+    await service().report(f.node,task.id,{version:1,outcome:'unknown'})
+    await expect(service().submit(f.agent.id,other.id,{...f.body,request_id:randomUUID()})).rejects.toMatchObject({statusCode:409})
+    await expect(f.connections.bind(f.agent.id,null,1)).rejects.toMatchObject({statusCode:409})
+    // Repeating the report changes nothing: the hold stays.
+    await expect(service().report(f.node,task.id,{version:1,outcome:'unknown'})).resolves.toBeDefined()
+    await expect(service().submit(f.agent.id,other.id,{...f.body,request_id:randomUUID()})).rejects.toMatchObject({statusCode:409})
+  })
+  it('accepts a stop confirmation only as true',async()=>{
+    const f=await nativeFixture(),task=await submit(f)
+    await service().poll(f.node,{version:1,active:[]})
+    // Validation rejects before anything is read or written.
+    expect(()=>service().report(f.node,task.id,{version:1,outcome:'unknown',stopped:'true'})).toThrow(expect.objectContaining({statusCode:422}))
+    expect(()=>service().report(f.node,task.id,{version:1,outcome:'unknown',stopped:false})).toThrow(expect.objectContaining({statusCode:422}))
+    expect((await service().report(f.node,task.id,{version:1,outcome:'unknown'})).state).toBe('unknown')
   })
   it('blocks old device credentials after reconnect and cancels an unclaimed old-epoch task',async()=>{
     const f=await nativeFixture(),task=await submit(f)
@@ -6401,6 +6716,125 @@ describe('PostgreSQL work discussions and durable Hub events',()=>{
     return {room,id:run.run_id,work:run.work_item_id,path:'/hub/pipeline/runs/'+run.run_id+'/messages'}
   }
   const message=(value='Discuss this work')=>({message:value,request_id:randomUUID(),thread_key:'general'})
+  it('publishes each change of a member session as an event for that member alone',async()=>{
+    const agent=await conversations().createAgent({name:'Session events',harnessKind:'pi',harnessConfig:{systemPrompt:'private-prompt'}})
+    const other=await conversations(bobScope).createAgent({name:'Other session events',harnessKind:'pi',harnessConfig:{systemPrompt:'private-prompt'}})
+    const head=await events().page(),otherHead=await events(bobScope).page()
+    const session=await conversations().createSession(agent.id),otherSession=await conversations(bobScope).createSession(other.id)
+    await conversations().renameSession(agent.id,session.id,session.version,'Renamed')
+    await conversations(bobScope).closeSession(other.id,otherSession.id,otherSession.version)
+    const mine=await events().page(head.cursor),theirs=await events(bobScope).page(otherHead.cursor)
+    // Two members of one organization changed a session each. Each reads only its own.
+    expect(mine.items.map(item=>item.event)).toEqual([
+      {type:'session.changed',organization_id:aliceScope.organizationId,session_id:session.id,agent_id:agent.id,state:'created'},
+      {type:'session.changed',organization_id:aliceScope.organizationId,session_id:session.id,agent_id:agent.id,state:'updated'}])
+    expect(theirs.items.map(item=>item.event)).toEqual([
+      {type:'session.changed',organization_id:bobScope.organizationId,session_id:otherSession.id,agent_id:other.id,state:'created'},
+      {type:'session.changed',organization_id:bobScope.organizationId,session_id:otherSession.id,agent_id:other.id,state:'updated'}])
+    // The event says which session changed, never what changed in it.
+    expect(JSON.stringify([...mine.items,...theirs.items])).not.toContain('Renamed')
+    expect(JSON.stringify([...mine.items,...theirs.items])).not.toContain('Session events')
+    // Deleting it reaches the other devices the same way.
+    const before=await events().page()
+    await conversations().removeSession(agent.id,session.id,session.version+1)
+    expect((await events().page(before.cursor)).items.map(item=>item.event)).toEqual([
+      {type:'session.changed',organization_id:aliceScope.organizationId,session_id:session.id,agent_id:agent.id,state:'deleted'}])
+    // A session event always names its one reader.
+    await expect(owner.query("INSERT INTO public.hub_event_outbox(organization_id,workspace_id,kind,payload) VALUES($1,$2,'session.changed','{}')",
+      [aliceScope.organizationId,session.workspaceId])).rejects.toMatchObject({code:'23514'})
+  })
+  it('tells a member when the execution settings of a session or a computer of that member changes',async()=>{
+    const agent=await conversations().createAgent({name:'Binding events',harnessKind:'pi',harnessConfig:{systemPrompt:'private-prompt'}})
+    const session=await conversations().createSession(agent.id)
+    const settings=new PostgresExecutionSettingsStore(database,aliceScope,models)
+    const head=await events().page(),otherHead=await events(bobScope).page()
+    const current=await settings.get(agent.id,session.id)
+    // No settings exist for a new session yet, so the expected version is zero.
+    await settings.update(agent.id,session.id,current.settings?.version??0,{enabled:true,device:null})
+    expect((await events().page(head.cursor)).items.map(item=>item.event)).toEqual([
+      {type:'binding.changed',organization_id:aliceScope.organizationId,agent_id:agent.id,session_id:session.id}])
+    // Another member of the organization does not see it.
+    expect((await events(bobScope).page(otherHead.cursor)).items).toEqual([])
+    // A computer of this member is registered, registered again, which replaces its registration, and revoked.
+    const devices=new PostgresDeviceStore(database,aliceScope),otherDevices=new PostgresDeviceStore(database,bobScope)
+    const before=await events().page(),otherBefore=await events(bobScope).page()
+    const deviceId='desktop-'+randomUUID(),capabilities=desktopNodeCapabilities(['pi'],'win32',true,true,true,true)
+    const device=await devices.register(deviceId,'Event computer',capabilities)
+    // A heartbeat changes nothing a reader shows, so it says nothing.
+    await devices.heartbeat({nodeId:device.nodeId,epoch:device.epoch,token:device.token})
+    expect((await events().page(before.cursor)).items.map(item=>item.event.state)).toEqual(['registered'])
+    const replaced=await devices.register(deviceId,'Event computer',capabilities)
+    await devices.revokeAuthenticated({nodeId:replaced.nodeId,epoch:replaced.epoch,token:replaced.token})
+    const otherDevice=await otherDevices.register('desktop-'+randomUUID(),'Other event computer',capabilities)
+    const mine=(await events().page(before.cursor)).items.map(item=>item.event),theirs=(await events(bobScope).page(otherBefore.cursor)).items.map(item=>item.event)
+    expect(mine).toEqual([
+      {type:'device.changed',organization_id:aliceScope.organizationId,device_id:device.nodeId,state:'registered'},
+      {type:'device.changed',organization_id:aliceScope.organizationId,device_id:device.nodeId,state:'replaced'},
+      {type:'device.changed',organization_id:aliceScope.organizationId,device_id:device.nodeId,state:'revoked'}])
+    expect(theirs).toEqual([{type:'device.changed',organization_id:bobScope.organizationId,device_id:otherDevice.nodeId,state:'registered'}])
+    // The event names the computer and says nothing about it, not even its name.
+    expect(JSON.stringify([...mine,...theirs])).not.toContain('Event computer')
+  })
+  it('raises an event when a computer of a member comes online or goes offline',async()=>{
+    const devices=new PostgresDeviceStore(database,aliceScope)
+    const sweep=()=>maintenance.sweepDevicePresence()
+    for(const pool of [data,maintenancePool]) {
+      await expect(pool.query('SELECT * FROM public.device_presence')).rejects.toMatchObject({code:'42501'})
+      await expect(pool.query('SELECT * FROM public.device_presence_sweep')).rejects.toMatchObject({code:'42501'})
+    }
+    await expect(data.query('SELECT public.synbeat_sweep_device_presence()')).rejects.toMatchObject({code:'42501'})
+    // The first comparison only records which computers are online, so that a Hub start announces nothing.
+    await owner.query('TRUNCATE public.device_presence; UPDATE public.device_presence_sweep SET swept=false')
+    const existing=await devices.register('desktop-'+randomUUID(),'Existing computer',desktopNodeCapabilities(['pi'],'win32',true,true,true,true))
+    const beforeSweep=await events().page()
+    expect(await sweep()).toBe(0)
+    expect((await owner.query('SELECT node_id FROM public.device_presence')).rows).toEqual([{node_id:existing.nodeId}])
+    expect((await owner.query('SELECT swept FROM public.device_presence_sweep')).rows).toEqual([{swept:true}])
+    expect((await events().page(beforeSweep.cursor)).items).toEqual([])
+    // Where the account's events stand before the computer exists.
+    const head=await events().page(),otherHead=await events(bobScope).page()
+    const deviceId='desktop-'+randomUUID()
+    const device=await devices.register(deviceId,'Presence computer',desktopNodeCapabilities(['pi'],'win32',true,true,true,true))
+    const mine=async(after?:string)=>(await events().page(after)).items.map(item=>item.event).filter(event=>event.device_id===device.nodeId)
+    // Its registration made it known and its first heartbeat made it online.
+    await sweep()
+    expect(await mine(head.cursor)).toEqual([
+      {type:'device.changed',organization_id:aliceScope.organizationId,device_id:device.nodeId,state:'registered'},
+      {type:'device.changed',organization_id:aliceScope.organizationId,device_id:device.nodeId,state:'online'}])
+    // Nothing changed, so nothing is said, however often the Hub looks.
+    const page=await events().page()
+    expect(await sweep()).toBe(1)
+    expect(await sweep()).toBe(1)
+    expect(await mine(page.cursor)).toEqual([])
+    // The heartbeat runs out. Nothing is written at that moment; the next comparison notices.
+    await database.withScope(aliceScope,c=>c.query("UPDATE public.execution_devices SET heartbeat_at=clock_timestamp()-interval '60 seconds' WHERE id=$1",[device.nodeId]))
+    expect(await sweep()).toBe(1)
+    expect(await mine(page.cursor)).toEqual([
+      {type:'device.changed',organization_id:aliceScope.organizationId,device_id:device.nodeId,state:'offline'}])
+    expect(await sweep()).toBe(1)
+    expect(await mine(page.cursor)).toHaveLength(1)
+    // Only the owner of the computer is told.
+    expect((await events(bobScope).page(otherHead.cursor)).items.filter(item=>item.event.device_id===device.nodeId)).toEqual([])
+  })
+  it('tells a member when the folders a computer shares with an Agent change',async()=>{
+    const devices=new PostgresDeviceStore(database,aliceScope)
+    const device=await devices.register('desktop-'+randomUUID(),'Grant computer',desktopNodeCapabilities(['pi'],'win32',true,true,true,true))
+    const node={nodeId:device.nodeId,epoch:device.epoch,token:device.token}
+    const agent=await conversations().createAgent({name:'Grant events',harnessKind:'pi',harnessConfig:{systemPrompt:'private-prompt'}})
+    const input={agentId:agent.id,workspaceRef:'project',workspaceName:'Grant project',readOnly:true,projectMemory:false,fileAccess:false,enabled:true,version:0}
+    const head=await events().page(),otherHead=await events(bobScope).page()
+    const grant=await devices.authorize(node,input)
+    // Other events about this computer, such as its coming online, are not about the folders.
+    const grants=(page:{items:{event:Record<string,unknown>}[]})=>page.items.map(item=>item.event).filter(event=>event.state==='grants')
+    expect(grants(await events().page(head.cursor))).toEqual([
+      {type:'device.changed',organization_id:aliceScope.organizationId,device_id:device.nodeId,agent_id:agent.id,state:'grants'}])
+    expect(grants(await events(bobScope).page(otherHead.cursor))).toEqual([])
+    // Withdrawing the folder says so as well.
+    const page=await events().page()
+    await devices.authorize(node,{...input,version:grant.version,grantId:grant.grant_id,enabled:false})
+    expect(grants(await events().page(page.cursor))).toHaveLength(1)
+    expect((await owner.query('SELECT enabled FROM public.device_workspace_grants WHERE id=$1',[grant.id])).rows).toEqual([{enabled:false}])
+  })
   it('atomically persists one message and one event across concurrent retries, without changing work state',async()=>{
     const f=await setup(),body=message(),head=await events().page()
     const replies=await Promise.all(Array.from({length:5},()=>request(f.path,body)))
@@ -6529,6 +6963,51 @@ describe('PostgreSQL work discussions and durable Hub events',()=>{
     expect((await request('/hub/events?after=1e2')).status).toBe(422)
     expect((await request('/hub/events?limit=101')).status).toBe(422)
   })
+  it('replays from a publisher head without publishing again and matches the publishing read',async()=>{
+    const f=await setup(),store=events(),head=await store.publish()
+    expect(head).toEqual({cursor:(await store.page()).cursor,pending:false})
+    for(let n=0;n<3;n++)await discussions().post(f.id,message('Read '+n))
+    // Rows are not replayable until a publisher assigns them; a stale head is an empty page.
+    expect(await store.page(head.cursor,100,head)).toEqual({items:[],cursor:head.cursor,has_more:false})
+    const committed=await store.page(head.cursor,100)
+    expect(committed.items.map(i=>i.event.type)).toEqual(['work_item.message','work_item.message','work_item.message'])
+    expect(await store.page(head.cursor,100,await store.publish())).toEqual(committed)
+    // A cursor past the committed head is rejected the same way on both paths.
+    await expect(store.page(String(BigInt(committed.cursor)+900n),100,head)).rejects.toThrow('失效')
+    expect((await store.page(committed.cursor,100,await store.publish())).has_more).toBe(false)
+  })
+  it('notifies the listener only when the outbox row commits',async()=>{
+    const f=await setup(),received:string[]=[]
+    const off=eventListener!.onNotify(payload=>received.push(payload))
+    try{
+      expect(eventListener!.listening).toBe(true)
+      await discussions().post(f.id,message('Notified'))
+      await vi.waitFor(()=>expect(received.length).toBeGreaterThan(0))
+      expect(received.every(payload=>payload===aliceScope.organizationId)).toBe(true)
+      expect(received.join('')).not.toMatch(/Notified|message/)
+      // Let every notification of the committed burst arrive before the rollback check.
+      await new Promise(resolve=>setTimeout(resolve,300))
+      received.length=0
+      await expect(database.withScope(aliceScope,async c=>{
+        await c.query(`INSERT INTO public.workflow_events(id,organization_id,workspace_id,workflow_id,actor_user_id,kind,payload) VALUES($1,$2,$3,$4,$5,'fixture','{}')`,[randomUUID(),aliceScope.organizationId,f.room.workspace_id,f.id,alice.id])
+        throw new Error('rollback fixture')
+      })).rejects.toThrow('rollback fixture')
+      await new Promise(resolve=>setTimeout(resolve,400))
+      expect(received).toEqual([])
+      // The stream itself no longer waits for a timer: a committed row reaches it at once.
+      const head=await events().page(),abort=new AbortController()
+      const response=await fetch(origin+'/api/hub/events/stream?after='+head.cursor,{signal:AbortSignal.any([abort.signal,AbortSignal.timeout(12000)]),headers:{Authorization:'Bearer '+aliceToken}})
+      const reader=response.body!.getReader(),decoder=new TextDecoder();let buffer=''
+      try{
+        await vi.waitFor(async()=>{buffer+=decoder.decode((await reader.read()).value,{stream:true});expect(buffer).toContain(head.cursor)},{timeout:8000})
+        const sent=await discussions(bobScope).post(f.id,message('Wake driven'))
+        const deadline=Date.now()+3000
+        while(!buffer.includes(sent.id)&&Date.now()<deadline){const chunk=await Promise.race([reader.read(),new Promise<null>(resolve=>setTimeout(()=>resolve(null),500))]);if(chunk===null)continue;if(chunk.done)break;buffer+=decoder.decode(chunk.value,{stream:true})}
+        expect(buffer).toContain(sent.id)
+        expect(buffer).toContain('work_item.message')
+      }finally{abort.abort();await reader.cancel().catch(()=>{});reader.releaseLock()}
+    }finally{off()}
+  },15000)
   it('streams durable events, resumes by cursor and closes on live identity revocation',async()=>{
     const f=await setup(),head=await events().page(),abort=new AbortController()
     const response=await fetch(origin+'/api/hub/events/stream?after='+head.cursor,{signal:AbortSignal.any([abort.signal,AbortSignal.timeout(12000)]),headers:{Authorization:'Bearer '+aliceToken}})
@@ -6555,6 +7034,46 @@ describe('PostgreSQL work discussions and durable Hub events',()=>{
       expect(await frame()).toBeNull()
     }finally{abort.abort();await reader.cancel().catch(()=>{});reader.releaseLock()}
   },15000)
+  it('keeps delivering to the devices that stay when one closes its stream, and lets a cursor poller catch up after the last one leaves',async()=>{
+    const f=await setup(),head=await events().page()
+    /** One device's event stream, opened the way the frontend opens it. */
+    const open=async()=>{
+      const abort=new AbortController()
+      const response=await fetch(origin+'/api/hub/events/stream?after='+head.cursor,{signal:AbortSignal.any([abort.signal,AbortSignal.timeout(25000)]),headers:{Authorization:'Bearer '+aliceToken}})
+      expect(response.status).toBe(200)
+      const reader=response.body!.getReader(),decoder=new TextDecoder();let buffer=''
+      return {
+        close:async()=>{abort.abort();await reader.cancel().catch(()=>{});reader.releaseLock()},
+        frame:async()=>{
+          const deadline=Date.now()+8000
+          while(Date.now()<deadline){
+            const index=buffer.indexOf('\n\n')
+            if(index>=0){const frame=buffer.slice(0,index);buffer=buffer.slice(index+2);const line=frame.split('\n').find(line=>line.startsWith('data:'));if(line)return JSON.parse(line.slice(5))}
+            const result=await reader.read();if(result.done)return null;buffer+=decoder.decode(result.value,{stream:true})
+          }
+          throw new Error('Event frame timed out')
+        }
+      }
+    }
+    const mentions=(page:{items:{event:{type:string;message_id?:string}}[]},id:string)=>page.items.some(item=>item.event.type==='work_item.message'&&item.event.message_id===id)
+    // Two devices of the same member: a desktop that stays and a phone that goes to the background.
+    const desktop=await open(),phone=await open()
+    try{
+      expect((await phone.frame()).cursor).toBe(head.cursor)
+      expect((await desktop.frame()).cursor).toBe(head.cursor)
+      await phone.close()
+      // A committed row still reaches the desktop at once, carried by the notification.
+      const sent=await discussions(bobScope).post(f.id,message('Still live')),live=await desktop.frame()
+      expect(mentions(live,sent.id)).toBe(true)
+      await desktop.close()
+      // Give the Hub a moment to notice the last reader is gone.
+      await new Promise(resolve=>setTimeout(resolve,300))
+      // With nobody streaming, a cursor poller publishes what accumulated and reads it.
+      const later=await discussions(bobScope).post(f.id,message('After everyone left'))
+      const polled=await request('/hub/events?after='+live.cursor).then(r=>r.json())
+      expect(mentions(polled,later.id)).toBe(true)
+    }finally{await phone.close().catch(()=>{});await desktop.close().catch(()=>{})}
+  },20000)
 })
 
 describe('PostgreSQL durable room workflows',()=>{
@@ -7348,6 +7867,68 @@ describe('PostgreSQL public room cloud execution',()=>{
     return await response.json() as import('@synbeat/core/postgres').RoomExecutionTask
   }
   const task=(f:Awaited<ReturnType<typeof configured>>,id:string,scope=aliceScope)=>new PostgresRoomTaskStore(database,scope).get(f.room!.id,id)
+  it('omits archived room activity without hiding other work or breaking revision polls',async()=>{
+    taskAdmissionAvailable=true
+    const visible=await configured(),archiving=await configured()
+    const first=await submit(visible),lease=(await jobs().claim('first-room',120_000,'room-cloud'))!
+    expect(lease.job.id).toBe(first.id)
+    await jobs().start(lease.lease)
+    const second=await submit(archiving),next=(await jobs().claim('second-room',120_000,'room-cloud'))!
+    expect(next.job.id).toBe(second.id)
+    await jobs().start(next.lease)
+    const poll=async(revision?:string)=>{
+      const response=await request('/hub/room-activity'+(revision?'?revision='+revision:''))
+      expect(response.status).toBe(200)
+      return response.json()
+    }
+    const before=await poll()
+    expect(before.items).toHaveLength(2)
+    const space=await rooms().getWorkspace(archiving.room!.workspace_id)
+    const archived=await rooms().updateWorkspace(space.id,space.version,{status:'archived'})
+    const after=await poll(before.revision)
+    expect(after.revision).not.toBe(before.revision)
+    expect(after.items).toEqual([expect.objectContaining({id:first.id,state:'running'})])
+    expect(await poll(after.revision)).toMatchObject({unchanged:true,items:[],revision:after.revision})
+    // The newest task belongs to the archive. It must not use up a slot in a limited batch.
+    const limited=await database.withScope(aliceScope,c=>c.query('SELECT public.synbeat_room_activity(1) AS task'))
+    expect(limited.rows.map(r=>r.task.id)).toEqual([first.id])
+    await expect(new PostgresApprovalStore(database,aliceScope).pending({roomId:archiving.room!.id})).rejects.toMatchObject({statusCode:404})
+    const other=await rooms().getWorkspace(visible.room!.workspace_id)
+    await rooms().updateWorkspace(other.id,other.version,{status:'archived'})
+    const empty=await poll(after.revision)
+    expect(empty.items).toEqual([])
+    expect(empty.revision).not.toBe(after.revision)
+    await rooms().updateWorkspace(space.id,archived.version,{status:'active'})
+    expect((await poll(empty.revision)).items).toEqual([expect.objectContaining({id:second.id,state:'running'})])
+  },30_000)
+  it('keeps live approvals in room activity and rechecks them after a decision',async()=>{
+    taskAdmissionAvailable=true
+    const f=await configured('request'),job=await submit(f)
+    const claim=(await jobs().claim('room-activity-approval',120_000,'room-cloud'))!
+    await jobs().start(claim.lease)
+    const context=await grants().inspect(claim.lease)
+    const store=new PostgresApprovalStore(database,aliceScope)
+    const input={id:randomUUID(),sessionId:context.systemSessionId,actionDigest:'a'.repeat(64),toolName:'write_file',
+      toolInput:{path:'test.txt'},severity:'medium' as const,summary:'Check file',timeoutMs:60_000}
+    await store.create(claim.lease,input)
+    const before=await (await request('/hub/room-activity')).json()
+    expect(before.items).toMatchObject([{id:job.id,snapshot:{phase:'waiting-approval',approvals:[{id:input.id,summary:input.summary}]}}])
+    await store.decide(input.id,'rejected',undefined,{roomId:f.room!.id})
+    const after=await (await request('/hub/room-activity?revision='+before.revision)).json()
+    expect(after.items).toMatchObject([{id:job.id,snapshot:{approvals:[]}}])
+    expect(after.revision).not.toBe(before.revision)
+  })
+  it('shows running room activity to viewers without requesting approval access',async()=>{
+    taskAdmissionAvailable=true
+    const f=await configured(),job=await submit(f)
+    const claimed=(await jobs().claim('viewer-activity',60_000,'room-cloud'))!
+    await jobs().start(claimed.lease)
+    await rooms().changeMember(f.room!.workspace_id,bob.id,1,{role:'viewer'})
+    const response=await request('/hub/room-activity',undefined,'GET',bobToken)
+    expect(response.status).toBe(200)
+    expect((await response.json()).items).toEqual([expect.objectContaining({id:job.id,can_control:false,snapshot:expect.objectContaining({approvals:[]})})])
+    await expect(new PostgresApprovalStore(database,bobScope).pending({roomId:f.room!.id})).rejects.toMatchObject({statusCode:404})
+  })
   it('distinguishes first room preparation from retries even with a saved preparation snapshot',async()=>{
     taskAdmissionAvailable=true
     const f=await configured(),submitted=await submit(f)
@@ -7541,10 +8122,29 @@ describe('PostgreSQL public room cloud execution',()=>{
     await authorize(member.id)
     expect((await request(path+'/messages',{request_id:'team-default-chat',text:'帮我整理'})).status).toBe(201)
     expect((await request(path+'/messages',body)).status).toBe(201)
-    const tasks=(await (await request(path+'/execution/tasks')).json()).items
+    const first=await (await request(path+'/execution/tasks')).json(),tasks=first.items
     expect(tasks).toHaveLength(2)
     expect(tasks).toEqual(expect.arrayContaining([expect.objectContaining({agent_id:lead.id,message:'帮我整理'}),expect.objectContaining({agent_id:member.id,message:body.text})]))
+    // A poll that already shows this exact list gets only its revision back; a change brings the list again.
+    expect(first.revision).toMatch(/^[A-Za-z0-9_-]{43}$/)
+    expect(await (await request(path+'/execution/tasks?revision='+first.revision)).json()).toMatchObject({unchanged:true,items:[],revision:first.revision})
+    // The same tasks for every room at once: what the conversation list polls, in one request in
+    // place of one per room. It answers with the revision alone while nothing changed.
+    const everywhere=await (await request('/hub/room-activity')).json()
+    expect(everywhere.available).toBe(true)
+    expect(everywhere.items.map((item:{id:string})=>item.id).sort()).toEqual(tasks.map((item:{id:string})=>item.id).sort())
+    expect(everywhere.items).toEqual(expect.arrayContaining([expect.objectContaining({room_id:team.id,agent_id:lead.id,agent_name:expect.any(String),message:'帮我整理',can_control:true})]))
+    expect(everywhere.revision).toMatch(/^[A-Za-z0-9_-]{43}$/)
+    expect(await (await request('/hub/room-activity?revision='+everywhere.revision)).json()).toMatchObject({unchanged:true,items:[],revision:everywhere.revision})
+    // A member of the organization who is not in the room is told nothing about its tasks.
+    const outside=await (await request('/hub/room-activity',undefined,'GET',bobToken)).json()
+    expect(outside.items.some((item:{room_id:string})=>item.room_id===team.id)).toBe(false)
     for(const queued of tasks)await jobs().cancel(queued.id)
+    const cancelled=await (await request(path+'/execution/tasks?revision='+first.revision)).json()
+    expect(cancelled).not.toHaveProperty('unchanged');expect(cancelled.items).toHaveLength(2);expect(cancelled.revision).not.toBe(first.revision)
+    const settling=await (await request('/hub/room-activity?revision='+everywhere.revision)).json()
+    // A cancelled task is no longer reported as running, and the revision has moved.
+    expect(settling).not.toHaveProperty('unchanged');expect(settling.items).toEqual([])
     const upload=new FormData();upload.set('request_id','team-attachment-only');upload.set('message','')
     upload.append('files',new File(['steward input'],'报告.txt',{type:'text/plain'}))
     const sent=await fetch(origin+'/api'+path+'/messages',{method:'POST',headers:{Authorization:'Bearer '+aliceToken},body:upload})
@@ -7666,6 +8266,9 @@ describe('PostgreSQL public room cloud execution',()=>{
     expect(first.status,await first.clone().text()).toBe(201)
     const running=(await jobs(f.ownerScope).claim('mention-queue-worker',60000,'room-cloud'))!
     await jobs(f.ownerScope).start(running.lease)
+
+    // A member who did not ask for the task still sees that it runs, in the one answer for every room.
+    expect((await (await request('/hub/room-activity')).json()).items).toEqual(expect.arrayContaining([expect.objectContaining({id:running.job.id,room_id:room.id,agent_id:agent.id,state:'running'})]))
 
     // 1. Requester re-@: the message posts, nothing new is queued, and the running
     //    attempt receives it as a steer that carries the sender's name.
@@ -7863,6 +8466,9 @@ describe('PostgreSQL public room cloud execution',()=>{
     const f=await configured();taskAdmissionAvailable=true;const submitted=await submit(f)
     await expect(new PostgresRoomTaskStore(database,otherScope).get(f.room!.id,submitted.id)).rejects.toMatchObject({statusCode:404})
     expect(await database.withScope(otherScope,async c=>(await c.query('SELECT public.synbeat_room_tasks($1,NULL,100)',[f.room!.id])).rows)).toEqual([])
+    // The read for every room at once keeps another organization and another member out the same way.
+    expect(await new PostgresRoomTaskStore(database,otherScope).active()).toEqual([])
+    expect((await new PostgresRoomTaskStore(database,aliceScope).active()).map(task=>task.id)).toContain(submitted.id)
     await new PostgresRoomTaskStore(database,aliceScope).control(f.room!.id,submitted.id,'cancel')
     const privateFixture=await dispatchFixture(),privateTask=await publicTask(privateFixture)
     expect((await request(f.path+'/tasks/'+privateTask.id)).status).toBe(404)

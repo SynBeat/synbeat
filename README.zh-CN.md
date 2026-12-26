@@ -1,14 +1,19 @@
-<p align="center"><img src="packages/team/public/icons/synbeat-mark.png" width="76" alt=""></p>
+<h1 align="center">
+  <img src="packages/team/public/icons/synbeat-mark.png" width="88" alt=""><br>
+  即应 SynBeat
+</h1>
 
-# 即应 SynBeat
-
-[English](README.md) · 简体中文
-
-**一个可以自托管的协作空间，让人和 AI 智能体一起工作。**
+<p align="center"><a href="README.md">English</a> · 简体中文</p>
+<p align="center"><strong>一个可以自托管的协作空间，让人和 AI 智能体一起工作。</strong></p>
+<p align="center">
+  <a href="https://team.synbeat.app/">进入网页版</a> ·
+  <a href="https://github.com/SynBeat/synbeat/releases">下载客户端</a> ·
+  <a href="#部署自己的-hub">自己部署</a> ·
+  <a href="CONTRIBUTING.zh-CN.md">参与开发</a> ·
+  <a href="https://synbeat.app/zh/">官网</a>
+</p>
 
 把同事和多个智能体拉进同一个群，也可以组建一支自己的智能体团队。从讨论目标、安排分工到验收文件，大家都能在同一个空间里跟进。
-
-[进入网页版](https://team.synbeat.app/) · [下载客户端](https://github.com/SynBeat/synbeat/releases) · [自己部署](#部署自己的-hub) · [参与开发](CONTRIBUTING.zh-CN.md) · [官网](https://synbeat.app/zh/)
 
 ![Maya 和 Leo 与智能体 Atlas、Iris 在即应群聊里一起准备用户研究简报](docs/images/workspace-zh.png)
 
@@ -68,7 +73,17 @@
 | [Linux 沙箱](docs/zh-CN/linux-sandbox-beta.md) | 使用 Docker 和 gVisor 隔离工具执行，配置[出站网络权限](docs/zh-CN/cloud-network-egress.md)。 |
 | [授权电脑](docs/zh-CN/desktop-client.md) | 由设备主人决定允许访问的本地目录和工具。执行时设备需要在线。 |
 
-即应提供 Pi、DeepSeek Harness、OpenCode 和 Hermes 适配器。在 Windows 和 macOS 上，可以从「连接器」接入本机的 Codex 或 Claude Code 账号，在私聊中选择项目，接续命令行会话或新建独立分支。实际可用的能力取决于适配器、系统平台和部署配置。了解[运行时适配器](packages/harness/src/index.ts)和[执行服务](packages/runtime-executor/src/index.ts)。
+即应提供 Pi、DeepSeek Harness、OpenCode 和 Hermes 适配器。
+
+### 接续 Codex 或 Claude Code 会话
+
+在 Windows 或 macOS 桌面端打开「连接器」，接入本机已安装的 Codex 或 Claude Code，再到智能体资料页选择对应工具。在私聊的「执行环境」里选好项目，就能新建会话、接续已有的命令行会话，或创建独立分支，保留原对话。
+
+**在手机或网页上接着工作。** 保持电脑上的即应在线，用同一个即应账号登录。你可以浏览所选项目的文件和历史会话、发送消息、查看实时回复、批准或拒绝工具操作，也可以停止任务。工具在电脑上运行，使用这台电脑上已登录的账号。
+
+新旧连接默认都允许本人远程使用。你可以在电脑的「连接器 → 远程使用」中为每个工具单独关闭。
+
+实际可用的能力取决于适配器、系统平台和部署配置。了解[运行时适配器](packages/harness/src/index.ts)和[执行服务](packages/runtime-executor/src/index.ts)。
 
 ## 选择客户端
 

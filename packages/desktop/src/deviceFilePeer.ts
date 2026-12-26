@@ -56,17 +56,7 @@ export class DesktopDeviceFilePeer {
         mutationAttempted = true
         this.input.files.updateText(r.workspaceId, r.path, value.content, value.expectedContent)
         result = { kind: 'edit', path: r.path, size: Buffer.byteLength(value.content) }
-      } else if (r.operation === 'directory') result = { kind: 'directory', entries: this.input.files.list(r.workspaceId, r.path).filter(entry => validDeviceFilePath(entry.path)) }
-      else if (r.operation === 'read') {
-        const bytes = this.input.files.read(r.workspaceId, r.path)
-        const content = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes)
-        if (content.includes('\0')) throw new LocalDataError(422, '请下载此文件后打开。')
-        result = { kind: 'read', content, size: bytes.length }
-      } else {
-        const file = this.input.files.download(r.workspaceId, r.path, DEVICE_FILE_LIMIT)
-        if (file.bytes.length > DEVICE_FILE_LIMIT) throw new LocalDataError(413, '文件过大。')
-        result = { kind: 'download', filename: file.filename, base64: Buffer.from(file.bytes).toString('base64') }
-      }
+      } else result = this.input.files.browse(r.workspaceId, r.operation, r.path)
       this.validate(r)
     } catch (error) {
       const code = (error as NodeJS.ErrnoException)?.code

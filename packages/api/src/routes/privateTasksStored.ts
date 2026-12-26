@@ -47,8 +47,20 @@ export function createStoredPrivateTaskRoutes(identity:IdentityStore,database:Po
   }
   router.get('/agents/activity/private',auth,async c=>{
     c.header('Cache-Control','no-store')
-    const [activity,unreads]=await Promise.all([store(c.get('user')).activity(),new PostgresConversationStore(database,scope(c.get('user'))).unreads(c.req.query('group_by')==='session')])
-    return c.json({...activity,unreads})
+    const conversations=new PostgresConversationStore(database,scope(c.get('user')))
+    if(c.req.query('group_by')==='session'){
+      // What a client written before the conversation on screen could be named asks for:
+      // one row for every session that has unread replies.
+      const [activity,unreads]=await Promise.all([store(c.get('user')).activity(),conversations.unreads(true)])
+      return c.json({...activity,unreads})
+    }
+    // The conversation on screen is left out of its Agent's unread count by the client, so the
+    // Hub sends that one count apart and otherwise one count per Agent.
+    const agent=c.req.query('agent'),session=c.req.query('session')
+    const valid=(id:string|undefined)=>Boolean(id)&&id!.length<=200&&!id!.includes('\0')
+    const shown=valid(agent)&&valid(session)?{agentId:agent!,sessionId:session!}:undefined
+    const [activity,unread]=await Promise.all([store(c.get('user')).activity(),conversations.unreadActivity(shown)])
+    return c.json({...activity,...unread})
   })
   router.post(base,async c=> {
     const body=parse(submit,await c.req.json()),repo=store(c.get('user')),{agent,session}=run(c)

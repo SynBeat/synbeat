@@ -16,7 +16,7 @@ const workers:PostgresExecutionDispatcher[]=[]
 afterEach(async()=>{await Promise.all(workers.splice(0).map(worker=>worker.close()));vi.useRealTimers();vi.clearAllMocks()})
 function fixture(runtime?:PostgresDispatchRuntime){
   const maintenance={recoverExpired:vi.fn().mockResolvedValue(0),recoverModelUsage:vi.fn().mockResolvedValue(0),
-    expireApprovals:vi.fn().mockResolvedValue(0),recoverToolCalls:vi.fn().mockResolvedValue(0),
+    expireApprovals:vi.fn().mockResolvedValue(0),recoverToolCalls:vi.fn().mockResolvedValue(0),sweepDevicePresence:vi.fn().mockResolvedValue(0),
     cloudDispatchScopes:vi.fn().mockResolvedValue([]),scheduleScopes:vi.fn().mockResolvedValue([]),
     workflowScopes:vi.fn().mockResolvedValue([{organizationId:'org',userId:1}])}
   const cleanupDeviceFiles=vi.fn().mockResolvedValue(undefined)
@@ -79,6 +79,8 @@ describe('SQL maintenance lifecycle',()=>{
     expect(f.maintenance.recoverExpired).toHaveBeenCalledTimes(1)
     expect(f.maintenance.recoverModelUsage).toHaveBeenCalledTimes(1)
     expect(f.maintenance.recoverToolCalls).toHaveBeenCalledTimes(1)
+    // Which computers are online is worked out from timed-out heartbeats, so it is part of the same periodic round.
+    expect(f.maintenance.sweepDevicePresence).toHaveBeenCalledTimes(1)
     expect(f.cleanupDeviceFiles).toHaveBeenCalledTimes(1)
     expect(stores.reconcile).toHaveBeenCalledWith(8,false)
     expect(f.maintenance.cloudDispatchScopes).not.toHaveBeenCalled()

@@ -24,15 +24,28 @@ export function clearPhoneRoute(account: string) {
 }
 const routeKey = (route: PhoneRoute) => JSON.stringify([route.view, route.view === 'messages' ? route.page : route.view === 'settings' ? route.settingsSection || '' : '', route.view === 'messages' && route.page !== 'list' ? route.subjectId : ''])
 
+// Session changes replace the current entry. Older detail/chat entries for
+// the same agent must not undo a newer folder selection on Back or Forward.
+export function restorePhoneSelection(saved: PhoneRoute, current: PhoneRoute): PhoneRoute {
+  if (saved.view !== 'messages' || current.view !== 'messages' || saved.subjectId !== current.subjectId ||
+      !current.subjectId.startsWith('agent:') || !current.sessionId || saved.sessionId === current.sessionId) return saved
+  return { ...saved, sessionId: current.sessionId }
+}
+
 /** Browser history stores identifiers, never drafts, files, credentials or task actions. */
 export function usePhoneNavigation(enabled: boolean, account: string, route: PhoneRoute, navigate: (route: PhoneRoute) => void) {
+  const latest = useRef({account, route})
+  latest.current = {account, route}
   const onNavigate = useRef(navigate)
   onNavigate.current = navigate
   useEffect(() => {
     if (!enabled) return
     const pop = (event: PopStateEvent) => {
       const saved = event.state?.synbeatTeamPhone
-      if (saved?.account === account && valid(saved.route)) onNavigate.current(saved.route)
+      if (saved?.account !== account || latest.current.account !== account || !valid(saved.route)) return
+      const target = restorePhoneSelection(saved.route, latest.current.route)
+      if (target !== saved.route) history.replaceState({ ...event.state, synbeatTeamPhone: { ...saved, route: target } }, '')
+      onNavigate.current(target)
     }
     window.addEventListener('popstate', pop)
     return () => window.removeEventListener('popstate', pop)

@@ -33,7 +33,7 @@ export async function consumeAgentStream(
           const data = JSON.parse(line.slice(5).trim()) as StreamEvent
           if (data.run_id) runId = data.run_id
           onEvent(event, data)
-          if (['run.completed', 'run.failed', 'run.cancelled'].includes(event)) return
+          if (['run.completed', 'run.failed', 'run.cancelled','native.end'].includes(event)) return
           event = ''
         }
       }

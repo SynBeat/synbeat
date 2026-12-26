@@ -11,11 +11,11 @@ export function matchesProxyChallenge(proxy: AuthenticatedProxy, auth: AuthInfo)
 /** Fetch-shaped Chromium transport with per-request proxy authentication.
  * Session.fetch does not expose ClientRequest's login callback on Windows/macOS.
  */
-export async function chromiumFetch(target: Session, input: Parameters<typeof fetch>[0], init?: RequestInit, proxy?: AuthenticatedProxy): Promise<Response> {
+export async function chromiumFetch(target: Session, input: Parameters<typeof fetch>[0], init?: RequestInit, proxy?: AuthenticatedProxy, update = false): Promise<Response> {
   const source = new Request(input, init)
   source.signal.throwIfAborted()
   const headers = Object.fromEntries([...source.headers].filter(([name]) => !['cookie', 'proxy-authorization'].includes(name)))
-  const request = net.request({ session: target, url: source.url, method: source.method, headers, redirect: 'error', useSessionCookies: false, cache: 'no-store', bypassCustomProtocolHandlers: true })
+  const request = net.request({ session: target, url: source.url, method: source.method, headers, redirect: update ? 'manual' : 'error', useSessionCookies: false, cache: 'no-store', bypassCustomProtocolHandlers: true })
   return new Promise<Response>((resolve, reject) => {
     let response: Readable | undefined
     let failed = false, authenticated = false
@@ -32,6 +32,14 @@ export async function chromiumFetch(target: Session, input: Parameters<typeof fe
     // ClientRequest is a Writable: its close event can mean only that the upload
     // ended. Keep cancellation alive until the response stream itself closes.
     request.on('error', fail)
+    // Electron session.fetch cancels manual redirects. Surface just the next
+    // location so the updater validates HTTPS and resolves the proxy anew.
+    if (update) request.on('redirect', (status, _method, location) => {
+      source.signal.removeEventListener('abort', abort)
+      try { resolve(new Response(null, {status, headers: {location}})) }
+      catch { reject(new Error('Invalid update redirect')) }
+      request.abort()
+    })
     request.on('login', (auth, callback) => {
       if (!authenticated && proxy?.username !== undefined && matchesProxyChallenge(proxy, auth)) {
         authenticated = true

@@ -1,8 +1,14 @@
+import { DEVICE_FILE_LIMIT, validDeviceFilePath, type DeviceFileResult, type FileBrowseOperation } from '@synbeat/types'
 import { zipSync } from 'fflate'
 import { createHash, randomUUID } from 'node:crypto'
 import { closeSync, constants, existsSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { basename, dirname, extname, isAbsolute, join } from 'node:path'
 import { LocalDataError, privateDirectory } from './privateStore.js'
+
+// A verified project root can only be used for browsing, never as a writable workspace ID.
+class ProjectRoot {
+  constructor(readonly directory: string) {}
+}
 
 export interface LocalFile { path: string; name: string; is_dir: boolean; size: number; mtime: number }
 /** Renderer requests use resource IDs + relative paths. Metadata and Agent Home are outside this root. */
@@ -39,9 +45,9 @@ export class PrivateFiles {
   }
   /** Main-process execution capability; never return this path through a renderer endpoint. */
   executionRoot(resource: string) { return this.area(resource) }
-  private path(resource: string, path: string, rootAllowed = true) {
+  private path(resource: string | ProjectRoot, path: string, rootAllowed = true) {
     if ((!rootAllowed && !path) || path.length > 2048 || isAbsolute(path) || path.includes('\\') || path.includes('\0') || path.split('/').some(part => part === '.' || part === '..' || (!part && path !== ''))) throw new LocalDataError(403, '文件路径无效。')
-    const root = this.area(resource)
+    const root = resource instanceof ProjectRoot ? resource.directory : this.area(resource)
     let target = root
     for (const part of path ? path.split('/') : []) {
       target = join(target, part)
@@ -52,7 +58,7 @@ export class PrivateFiles {
     }
     return target
   }
-  list(resource: string, path = ''): LocalFile[] {
+  list(resource: string | ProjectRoot, path = ''): LocalFile[] {
     const directory = this.path(resource, path)
     const result: LocalFile[] = []
     for (const entry of readdirSync(directory, { withFileTypes: true })) {
@@ -65,6 +71,25 @@ export class PrivateFiles {
       if (result.length > 5000) throw new LocalDataError(413, '目录条目过多。')
     }
     return result.sort((a, b) => Number(b.is_dir) - Number(a.is_dir) || a.name.localeCompare(b.name))
+  }
+  /** The caller has verified the selected project and its directory identity. */
+  browseProject(directory: string, operation: FileBrowseOperation, path: string, remote: boolean) {
+    // Remote replies carry base64 in an 11 MiB JSON envelope.
+    return this.browse(new ProjectRoot(directory), operation, path, remote ? 8 * 1024 * 1024 : DEVICE_FILE_LIMIT)
+  }
+  browse(resource: string | ProjectRoot, operation: FileBrowseOperation, path: string, limit = DEVICE_FILE_LIMIT): DeviceFileResult {
+    if (operation === 'directory') return { kind: 'directory', entries: this.list(resource, path).filter(entry => validDeviceFilePath(entry.path)) }
+    if (operation === 'read') {
+      const bytes = this.read(resource, path)
+      let content: string
+      try { content = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes) }
+      catch { throw new LocalDataError(422, '请下载此文件后打开。') }
+      if (content.includes('\0')) throw new LocalDataError(422, '请下载此文件后打开。')
+      return { kind: 'read', content, size: bytes.length }
+    }
+    const file = this.download(resource, path, limit)
+    if (file.bytes.length > limit) throw new LocalDataError(413, '文件过大。')
+    return { kind: 'download', filename: file.filename, base64: Buffer.from(file.bytes).toString('base64') }
   }
   tree(resource: string) {
     const files: LocalFile[] = [], stack = ['']
@@ -81,7 +106,7 @@ export class PrivateFiles {
     return files
   }
   mkdir(resource: string, path: string) { mkdirSync(this.path(resource, path, false), { recursive: true, mode: 0o700 }) }
-  read(resource: string, path: string, maximum = 256 * 1024) {
+  read(resource: string | ProjectRoot, path: string, maximum = 256 * 1024) {
     const fd = openSync(this.path(resource, path, false), constants.O_RDONLY | constants.O_NOFOLLOW)
     try {
       const stat = fstatSync(fd)
@@ -128,7 +153,7 @@ export class PrivateFiles {
       throw error
     } finally { closeSync(fd) }
   }
-  download(resource: string, path: string, maximum = 20 * 1024 * 1024) {
+  download(resource: string | ProjectRoot, path: string, maximum = 20 * 1024 * 1024) {
     const target = this.path(resource, path, false), filename = basename(target)
     if (!lstatSync(target).isDirectory()) return { bytes: this.read(resource, path, maximum), filename }
     const files: Record<string, Uint8Array> = Object.create(null)

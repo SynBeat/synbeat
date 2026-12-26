@@ -531,7 +531,7 @@ export type RuntimeStreamEvent =
   | { type: 'context_compaction.failed'; runId: string; source: string; reason: 'manual' | 'threshold' | 'overflow'; message: string; aborted?: boolean }
   | { type: 'run.completed'; runId: string; source: string; usage?: TokenUsage; finalText?: string }
   | { type: 'run.failed'; runId: string; source: string; message: string; code?: string; retryable?: boolean }
-  | { type: 'run.cancelled'; runId: string; source: string; reason: string }
+  | { type: 'run.cancelled'; runId: string; source: string; reason: string; unconfirmedTools?: boolean }
 
 // ===== Runtime Driver (高级接口, Session + Run + Feature) =====
 

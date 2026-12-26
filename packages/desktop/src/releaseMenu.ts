@@ -6,13 +6,26 @@ import { readFile, writeFile } from 'node:fs/promises'
 import { join, dirname } from 'node:path'
 import { channels, download, due, preferences, readFeed, selectUpdate, source } from './releaseFeed.js'
 
-export async function createReleaseMenu(window: BrowserWindow, root: string, busy: () => boolean) {
+export function transferLabel(fraction: number, bytesPerSecond: number, total: number) {
+  const percent = Math.floor(fraction * 100)
+  if (fraction >= 1) return localText("Verifying update…", "正在校验更新…")
+  let label = localText('Downloading update ', '正在下载更新 ') + percent + '%'
+  if (bytesPerSecond > 0) {
+    const seconds = Math.ceil((1-fraction) * total / bytesPerSecond)
+    const speed = bytesPerSecond >= 1048576 ? (bytesPerSecond/1048576).toFixed(1)+' MiB/s' : Math.ceil(bytesPerSecond/1024)+' KiB/s'
+    label += ' · ' + speed + ' · ' + (seconds >= 60 ? Math.ceil(seconds/60)+localText(' min left',' 分钟剩余') : seconds+localText(' s left',' 秒剩余'))
+  }
+  return label
+}
+
+export async function createReleaseMenu(window: BrowserWindow, root: string, busy: () => boolean, request: typeof fetch = fetch) {
   const file = join(root, 'desktop-updates.json')
   const prefs = preferences(await readFile(file, 'utf8').then(data => JSON.parse(data) || {}).catch(() => ({})))
   const pkg = JSON.parse(await readFile(join(app.getAppPath(), 'package.json'), 'utf8'))
   const base = process.env.SYNBEAT_DESKTOP_RELEASE_BASE ?? pkg.releaseBase ?? 'https://github.com/SynBeat/synbeat/releases/download/'
   const current = app.getVersion()
   let working = false
+  let status = '', title = ''
   let pending = Promise.resolve()
   let transfer: AbortController | undefined
   const notice = async (message: string) => {
@@ -25,7 +38,7 @@ export async function createReleaseMenu(window: BrowserWindow, root: string, bus
   async function check(manual = false) {
     if (window.isDestroyed()) return
     if (working) {
-      if (manual) await notice(localText("An update check or download is in progress.", "正在检查或下载更新。"))
+      if (manual) await notice(status || localText("An update check or download is in progress.", "正在检查或下载更新。"))
       return
     }
     if (!manual && (!app.isPackaged || !window.isFocused() || busy() || !due(prefs, Date.now()))) return
@@ -34,7 +47,7 @@ export async function createReleaseMenu(window: BrowserWindow, root: string, bus
     prefs.last = Date.now()
     save()
     try {
-      const feed = verifyEnvelope(await readFeed(source(base, channel)))
+      const feed = verifyEnvelope(await readFeed(source(base, channel), request))
       if (window.isDestroyed() || channel !== prefs.channel || (!manual && !prefs.automatic)) return
       const installed = process.platform === 'win32' && existsSync(join(dirname(process.execPath), 'Uninstall-SynBeat.exe'))
       const update = selectUpdate(feed, base, channel, current, process.platform + '-' + process.arch + (installed ? '-setup' : ''))
@@ -57,8 +70,25 @@ export async function createReleaseMenu(window: BrowserWindow, root: string, bus
       }
       if (window.isDestroyed() || channel !== prefs.channel) return
       transfer = new AbortController()
-      const path = await download(update, app.getPath('downloads'), AbortSignal.any([transfer.signal, AbortSignal.timeout(1800000)]),
-        progress => { if (!window.isDestroyed()) window.setProgressBar(progress) })
+      title = window.getTitle()
+      let sample = -1, last = 0, speed = 0
+      const show = (fraction: number) => {
+        if (window.isDestroyed()) return
+        const now = performance.now()
+        if (sample >= 0 && fraction > last && fraction < 1 && now-sample < 500) return
+        if (sample >= 0 && now > sample && fraction > last) {
+          const rate = (fraction-last)*update.size*1000/(now-sample)
+          speed = speed ? speed*0.6+rate*0.4 : rate
+        } else speed = 0
+        sample = now; last = fraction
+        status = transferLabel(fraction,speed,update.size)
+        window.setTitle('SynBeat · '+status)
+        window.setProgressBar(fraction)
+      }
+      status = transferLabel(0,0,update.size)
+      window.setTitle('SynBeat · '+status)
+      window.setProgressBar(2)
+      const path = await download(update, app.getPath('downloads'), transfer.signal, show, request, join(root,'update-cache'))
       if (!window.isDestroyed()) {
         shell.showItemInFolder(path)
         await notice(localText("Download verified by size and SHA-256. Finish your tasks and quit SynBeat before installing manually. Extract ZIP archives completely to a new location.", "下载完成，大小和 SHA-256 校验通过。请先结束任务并退出 SynBeat，再手动安装。ZIP 包请完整解压到新位置。"))
@@ -67,6 +97,8 @@ export async function createReleaseMenu(window: BrowserWindow, root: string, bus
       if (transfer && !transfer.signal.aborted) await notice(localText("Download or verification failed. Check your connection and disk space, then retry.", "下载或校验失败，请检查网络和磁盘空间后重试。"))
       else if (manual && !transfer) await notice(localText("Cannot check for updates. Check your network, update source, and release channel.", "无法检查更新，请检查网络、更新源和发布通道后重试。"))
     } finally {
+      if (status && !window.isDestroyed()) window.setTitle(title)
+      status = ''
       transfer = undefined
       working = false
       if (!window.isDestroyed()) window.setProgressBar(-1)
@@ -76,6 +108,7 @@ export async function createReleaseMenu(window: BrowserWindow, root: string, bus
   const timer = setInterval(auto, 5 * 60000)
   window.on('focus', auto)
   window.once('ready-to-show', auto)
+  window.on('page-title-updated', event => { if (status) event.preventDefault() })
   window.once('closed', () => { clearInterval(timer); transfer?.abort() })
   return (): MenuItemConstructorOptions[] => [
     { label: localText("Check for updates…", "检查更新…"), click: () => { void check(true) } },

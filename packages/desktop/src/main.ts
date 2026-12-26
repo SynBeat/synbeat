@@ -7,6 +7,8 @@ import { lstat, mkdir, readFile, readdir, realpath, writeFile } from 'node:fs/pr
 import { join, resolve } from 'node:path'
 import { LocalDirectoryRuntime, WorkspaceDirectoryBridge, installDesktopWorkspaceHost, assertPrivateStorage } from '@synbeat/local-workspace'
 import { DesktopGroupNode } from './groupNode.js'
+import { logNodeDiagnostic } from './diagnosticLog.js'
+import { createHubEventsRide } from './hubEventsRide.js'
 import { DesktopPrivateData } from './privateData.js'
 import { createNativeExecution } from './nativeExecution.js'
 import { createNativeCodexHostFactory } from './nativeCodexFactory.js'
@@ -18,15 +20,20 @@ import { TEAM_DOCUMENT } from './content.js'
 import { startDesktop, type DeviceHost, type DeviceHostContext } from './desktopApp.js'
 import { desktopNodeRequestHeaders, desktopNodeRequestUrl } from './nodeRequestHeaders.js'
 
-async function createDeviceHost({window, hubRoot, origin, trustedHttpOrigins, diagnostics, network}: DeviceHostContext):Promise<DeviceHost> {
+async function createDeviceHost({window, hubRoot, origin, trustedHttpOrigins, diagnostics, network, log}: DeviceHostContext):Promise<DeviceHost> {
+  // Startup codes stay in memory for the support report. Everything also reaches the device log.
+  const diagnostic=(code:string)=>{diagnostics.push(code);if(diagnostics.length>20)diagnostics.splice(0,diagnostics.length-20);log.write('native.diagnostic',{code})}
+  const note=(event:string,fields?:import('./nativeTaskPeer.js').NativeDiagnosticFields)=>log.write(event,fields)
   // A packaged preview uses only its verified runtime. Development may explicitly test a bundle.
   let bundledRuntime:RuntimeBundle|undefined
   const bundleRoot = app.isPackaged ? join(process.resourcesPath, 'team-runtime') : process.env.SYNBEAT_DESKTOP_RUNTIME_DIR && resolve(process.env.SYNBEAT_DESKTOP_RUNTIME_DIR)
+  const verificationStart=performance.now()
   const runtimeReady=(bundleRoot ? verifyRuntimeBundle(bundleRoot) : Promise.resolve(undefined))
     .then(runtime=>{bundledRuntime=runtime;return nativeEngines(runtime?join(runtime.root,'engines'):join(app.getAppPath(),'../../dist/native-harnesses'))})
-  // Login and local files do not need an executor. Every executor launch remains
-  // gated on this complete verification, independently of authentication.
-  void runtimeReady.catch(()=>undefined)
+  // Only the bundled executors need this verification. Installed CLIs are
+  // independently verified by the native host, even while this is in progress.
+  const recordVerification=(outcome:string)=>log.write('runtime.verification',{outcome,durationMs:Math.round(performance.now()-verificationStart)})
+  void runtimeReady.then(()=>recordVerification('ready'),()=>recordVerification('failed'))
   const profiles = join(hubRoot, 'profiles')
   await mkdir(profiles, { recursive: true, mode: 0o700 })
   const devicePath = join(hubRoot, 'device.json')
@@ -45,6 +52,8 @@ async function createDeviceHost({window, hubRoot, origin, trustedHttpOrigins, di
   let host: ReturnType<typeof installDesktopWorkspaceHost> | undefined
   let ending: (() => void) | undefined
   let privateData: DesktopPrivateData | undefined
+  window.on('blur',()=>privateData?.nativeTasks?.setForeground(false))
+  window.on('focus',()=>privateData?.nativeTasks?.setForeground(true))
   let groupNode: DesktopGroupNode | undefined
   let startingNode: DesktopGroupNode | undefined
   const organizationNodes = new Map<string, DesktopGroupNode>()
@@ -55,7 +64,7 @@ async function createDeviceHost({window, hubRoot, origin, trustedHttpOrigins, di
       if (!executionConsent) { await dialog.showMessageBox(window, { message: localText("Sign in before managing local execution permissions.", "请先登录，再管理本机执行权限。") }); return false }
       return executionConsent.change()
     } } : {}),
-    busy: () => Boolean(privateData?.hasActiveWork || groupNode?.hasActiveWork || [...organizationNodes.values()].some(node => node.hasActiveWork)),
+    busy: () => Boolean(privateData?.hasActiveWork || startingNode?.hasActiveWork || groupNode?.hasActiveWork || [...organizationNodes.values()].some(node => node.hasActiveWork)),
     runtime: () => bundledRuntime,
     async handle(request) {
       const url = new URL(request.url)
@@ -78,6 +87,9 @@ async function createDeviceHost({window, hubRoot, origin, trustedHttpOrigins, di
     },
     async startSession(user, client, currentSession) {
       const currentToken = client.userToken()
+      // Where the app's event feed and this session's node channel meet. The node is
+      // registered below; the app is given the other end when this returns.
+      const hubEventsRide = createHubEventsRide()
       const key = createHash('sha256').update(`${user.personal_storage_origin || user.organization_id}:${user.user_id}`).digest('hex')
       const stateRoot = join(profiles, key)
       await mkdir(stateRoot, { recursive: true, mode: 0o700 })
@@ -104,31 +116,38 @@ async function createDeviceHost({window, hubRoot, origin, trustedHttpOrigins, di
       const runtimeState = join(stateRoot,'execution')
       await mkdir(runtimeState,{recursive:true,mode:0o700})
       privateData = new DesktopPrivateData({ deviceId, sharedConversations:user.hub_capabilities?.shared_private_conversations===true, privateExecutionControl:user.hub_capabilities?.private_execution_control===true,
-        confirmProjects:async kind=>{
-          const tool=kind==='codex'?'Codex':'Claude Code'
-          const answer=await dialog.showMessageBox(window,{type:'question',
-            message:localText('Show local projects from '+tool+'?','允许发现 '+tool+' 的本机项目吗？'),
-            detail:localText('Read recent session titles and folders on this computer. Selecting a project lets this tool work there in your own private chats, subject to approvals. No other tools or remote file access.','在本机读取近期会话标题和目录。选择项目或接续会话后，仅允许此工具在你的私聊中按审批设置读写该目录。其他工具和跨设备文件浏览不会获得此权限。'),
-            buttons:[localText('Allow','允许'),localText('Cancel','取消')],cancelId:1,defaultId:1})
-          return answer.response===0
+        confirmUnattended:async({agent,session,folder,harness,sandbox})=>{
+          currentSession.signal.throwIfAborted()
+          const tool=harness==='codex'?'Codex':'Claude Code'
+          const warning=sandbox==='workspace'
+            ?localText('Codex keeps the Windows workspace sandbox. It can run commands and access the network without asking. Operations the sandbox blocks will fail. After confirmation, Codex runs an empty command in the sandbox to prepare this folder. Large folders can take several minutes the first time.','Codex 保留 Windows 工作区沙箱，可直接运行命令和联网。超出沙箱权限的操作将失败。确认后，Codex 会在沙箱里运行一条空命令，提前准备此目录。大目录首次准备可能需要几分钟。')
+            :localText('The tool can run commands, read or delete files outside this folder, use credentials and access the network with your system account. Use an isolated account or VM.','工具可以用你的系统账号执行命令、读取或删除目录外文件、使用凭据和联网。建议使用隔离账号或虚拟机。')
+          const result=await dialog.showMessageBox(window,{type:'warning',
+            message:localText('Allow unattended execution for this chat?', '允许这个会话无人值守执行吗？'),
+            detail:[tool,agent,session,folder].map(s=>s.replace(/[\r\n\u202a-\u202e\u2066-\u2069]/g,' ')).join('\n')+'\n\n'+warning+'\n\n'+
+              localText('This also applies to authorized phone and web requests in this chat. The permission ends on sign-out or app exit.','本会话已获授权的手机和网页请求也将免审批。退出登录或关闭应用后失效。'),
+            buttons:[localText('Allow this chat','允许此会话'),localText('Cancel','取消')],defaultId:1,cancelId:1})
+          return result.response===0&&!currentSession.signal.aborted&&client.userToken()===currentToken
         },
-        confirmHistory:async(kind,folder)=>{
-          const tool=kind==='codex'?'Codex':'Claude Code'
-          const answer=await dialog.showMessageBox(window,{type:'question',
-            message:localText('Show '+tool+' history for this folder?','允许查看此目录中的 '+tool+' 历史会话吗？'),
-            detail:folder+'\n\n'+localText('Show recent conversations locally for this sign-in. History may contain private messages.','本次登录期间允许在本机查看近期对话。历史内容可能包含私人信息。'),
-            buttons:[localText('Allow','允许'),localText('Cancel','取消')],cancelId:1,defaultId:1})
-          return answer.response===0
+        confirmReconnect:async(folder)=>{
+            const answer=await dialog.showMessageBox(window,{type:'question',
+              message:localText('Reconnect this chat to its original Codex thread?','重新关联到原来的 Codex 会话吗？'),
+              detail:folder+'\n\n'+localText('SynBeat cannot verify the previous login. Continue only if this is your own thread. Future messages will use the current Codex account. No tasks will be sent or replayed.','无法核实旧版的登录身份。请确认这是你本人的会话。后续消息将使用当前 Codex 账号。不会发送消息或重跑任务。'),
+              buttons:[localText('Reconnect','重新关联'),localText('Cancel','取消')],cancelId:1,defaultId:1})
+            return answer.response===0
         },
         openNativeLogin: url => shell.openExternal(url),
         runtimeRoots: bundleRoot ? [bundleRoot] : executionEnabled ? [...devRuntimeRoots, ...toolchainRoots, ...(process.platform === 'win32' ? [] : [join(app.getAppPath(), '../../dist/native-harnesses')])] : [],
         protectedRoots: [profiles, hubRoot], pickDirectory: async () => { const selected = await dialog.showOpenDialog(window, { title: localText("Choose workspace", "选择工作空间"), properties: ['openDirectory', 'createDirectory', 'dontAddToRecent'] }); return selected.canceled ? null : selected.filePaths[0] || null }, localGroups: () => groupNode?.rootEntries() || [], stateRoot, filesRoot: join(hubRoot, 'files', key), user,
-        readHub: (path, signal) => client.proxy(new Request(`synbeat://team${path}`,{signal})),
+        readHub: (path, signal) => client.proxy(new Request(`synbeat://team${path}`,{signal})), onDiagnostic: note,
         writeHub: (path, input) => client.proxy(new Request(`synbeat://team${path}`, { method: input.method, signal:input.signal, headers: { 'Content-Type': 'application/json' }, body: input.body===undefined?undefined:JSON.stringify(input.body) })) })
       const nativeData = privateData
-      nativeData.enableNativeTasks(createNativeCodexHostFactory({ historyStarted:(agent,session,id)=>nativeData.store.nativeTasks.historyStarted(agent,session,id), nativeProxy:network.nativeProxy, stateRoot: join(stateRoot, 'native-codex'), leaseRoot: runtimeState,
+      nativeData.enableNativeTasks(createNativeCodexHostFactory({ isForeground:()=>!window.isDestroyed()&&window.isFocused(), generation:nativeData.store.nativeAccounts.generation, installations:nativeData.nativeInstallations, historyStarted:(agent,session,id)=>nativeData.store.nativeTasks.historyStarted(agent,session,id), nativeProxy:network.nativeProxy, stateRoot: join(stateRoot, 'native-codex'), leaseRoot: runtimeState,
+        onDiagnostic:diagnostic,onHostDiagnostic:event=>log.write('native.host',event),
         localContext:(selection,registration,harness)=>nativeData.nativeLocalContext(selection,registration,harness),
-        context: (selection, registration, signal) => nativeData.nativeContext(selection, registration, signal) }),()=>groupNode?.notifyNativeSubmission(),(agent,session,working)=>{
+        context: (selection, registration, signal) => nativeData.nativeContext(selection, registration, signal) }),()=>{
+          if(privateData===nativeData)(groupNode??startingNode)?.notifyNativeSubmission()
+        },(agent,session,working)=>{
           if(privateData===nativeData&&!window.isDestroyed()&&!window.webContents.isDestroyed())
             window.webContents.send('synbeat:native:changed',agent,session,working)
         })
@@ -166,8 +185,15 @@ async function createDeviceHost({window, hubRoot, origin, trustedHttpOrigins, di
         await mkdir(join(stateRoot,'group-execution'),{recursive:true,mode:0o700})
         if(currentSession.signal.aborted||privateData!==nativeData||client.userToken()!==currentToken||window.isDestroyed())return
         const createGroupNode = (org:string, nodeRoot:string, nodeKey:string, personal:boolean) => {
-          return new DesktopGroupNode({ windowsNativeExecution: executionConsent?.enabled, stateRoot: join(nodeRoot, 'group-node'), filesRoot: join(hubRoot, 'group-files', nodeKey), deviceId, user:{...user,organization_id:org}, ...(personal ? { privateTasks:privateData?.privateTasks,remoteTools:privateData?.remoteTools,remoteFiles:privateData?.remoteFiles,nativeTasks:privateData?.nativeTasks } : {}),harnesses:planned??bundledRuntime?.harnesses??engines.harnesses,
+          return new DesktopGroupNode({ windowsNativeExecution: executionConsent?.enabled, stateRoot: join(nodeRoot, 'group-node'), filesRoot: join(hubRoot, 'group-files', nodeKey), deviceId, user:{...user,organization_id:org}, ...(personal ? { privateTasks:privateData?.privateTasks,remoteTools:privateData?.remoteTools,remoteFiles:privateData?.remoteFiles,nativeTasks:privateData?.nativeTasks } : {}),...(personal ? { hubEvents:hubEventsRide.peer } : {}),harnesses:planned??bundledRuntime?.harnesses??engines.harnesses,
           request: (path, init = {}) => network.fetch(desktopNodeRequestUrl(origin, path, org, personal), { ...init, redirect: 'error', headers: desktopNodeRequestHeaders(path, init.headers, currentToken) }),
+          onDiagnostic: message => logNodeDiagnostic(log, message), onRelay: summary => note('relay', summary),
+          // Same origin, proxy selection and path scoping as every node request.
+          // The URL holds a single-use ticket; the node token stays in headers.
+          openSocket: async (path, signal) => {
+            const url = new URL(desktopNodeRequestUrl(origin, path, org, personal)); url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'
+            return await network.openWebSocket(url, signal) as unknown as import('./nodeChannelClient.js').NodeSocket
+          },
           factory: (registration, forward) => createNativeExecution({ authorizeWindowsExecution, executable,nativeEngines:engines.paths,harnesses:bundledRuntime?.harnesses||engines.harnesses,
             entrypoint: bundledRuntime?.entrypoint || join(repoRoot, 'packages/runtime-executor/dist/bin.js'),
             preload: bundledRuntime?.preload || join(repoRoot, 'packages/runtime-executor/dist/unixModelFetch.js'),
@@ -229,6 +255,7 @@ async function createDeviceHost({window, hubRoot, origin, trustedHttpOrigins, di
       host = installDesktopWorkspaceHost({ ipcMain, webContents: window.webContents, documentUrl: TEAM_DOCUMENT,
         bridge: { ...bridge.rendererApi(), heartbeat: () => bridge.heartbeat(), close: () => bridge.close() },
         onSessionEnd(listener) { ending = listener; return () => { ending = undefined } } })
+      return { hubEvents:hubEventsRide.ride }
     },
   }
 }

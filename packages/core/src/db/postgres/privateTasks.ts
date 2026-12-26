@@ -128,16 +128,21 @@ export class PostgresPrivateTaskStore {
     if(!row)throw missing()
     return {status:row.state as string,summary:row.summary as string|null,error:executionFailureMessage(row.failure_code,row.failure_message)}
   }
+  /** Every task of the member that has not ended, with the approvals waiting in each. */
   async activity(){
-    const rows=await this.database.withScope(this.scope,async c=>(await c.query(`SELECT j.id,j.agent_id,j.session_id,j.attempt
+    const rows=await this.database.withScope(this.scope,async c=>(await c.query<{id:string;agent_id:string;session_id:string;attempt:number;waiting:boolean}>(`SELECT j.id,j.agent_id,j.session_id,j.attempt,
+      EXISTS(SELECT 1 FROM public.execution_approvals p WHERE p.job_id=j.id AND p.attempt=j.attempt AND p.status='pending' AND p.expires_at>clock_timestamp()) AS waiting
       FROM public.execution_jobs j JOIN public.execution_dispatch d ON d.job_id=j.id JOIN public.sessions s ON s.id=j.session_id
       WHERE j.organization_id=$1 AND j.user_id=$2 AND j.room_id IS NULL AND s.scope='private'
         AND j.state IN ('queued','leased','retry_wait','running','cancel_requested')
         AND NOT EXISTS(SELECT 1 FROM public.execution_schedule_runs sr WHERE sr.job_id=j.id AND sr.notification='changes' AND j.published_run_id IS NULL)
       ORDER BY j.created_at,j.id LIMIT 200`,[this.scope.organizationId,this.scope.userId])).rows)
-    const items=[]
+    const items=[],approvals=new PostgresApprovalStore(this.database,this.scope)
     for(const row of rows){
-      const pending=await new PostgresApprovalStore(this.database,this.scope).pending({agentId:row.agent_id,sessionId:row.session_id},{limit:32})
+      // The query above only says whether an approval is waiting, from rows this transaction may
+      // already read. What is shown still comes from pending(), which locks the attempt and
+      // authorizes it again. A task with nothing waiting opens no such transaction.
+      const pending=row.waiting?await approvals.pending({agentId:row.agent_id,sessionId:row.session_id},{limit:32}):{items:[]}
       items.push({id:row.id,agent_id:row.agent_id,session_id:row.session_id,approvals:pending.items
         .filter(a=>a.job_id===row.id&&a.attempt===row.attempt).map(a=>({id:a.id,summary:a.summary}))})
     }
