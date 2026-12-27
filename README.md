@@ -4,20 +4,35 @@
 </h1>
 
 <p align="center">English · <a href="README.zh-CN.md">简体中文</a></p>
-<p align="center"><strong>A self-hosted workspace where people and AI agents work together.</strong></p>
+<p align="center"><strong>A self-hosted workspace for your team and the AI agents you already use.</strong></p>
 <p align="center">
   <a href="https://team.synbeat.app/">Open the web app</a> ·
+  <a href="#connectors">Connectors</a> ·
   <a href="https://github.com/SynBeat/synbeat/releases">Get the apps</a> ·
   <a href="#run-your-own-hub">Self-host</a> ·
   <a href="CONTRIBUTING.md">Contribute</a> ·
   <a href="https://synbeat.app/">Website</a>
 </p>
 
-Bring teammates and several agents into one group chat, or build an agent team of your own. Give them a goal, decide who does what, and review the files they deliver in the same workspace.
+**Start a session in Codex or Claude Code on your computer. Pick it up on your phone.** SynBeat Connectors let you open the same project in a private chat, check files, and respond to approval requests from your phone or browser. The tool keeps running on your computer.
+
+When you’re ready for feedback, share selected files with colleagues and AI agents in a group chat. Build an agent team, divide up the work, and review the results together.
 
 ![Maya and Leo working with Atlas and Iris on a product research brief in SynBeat](docs/images/workspace.png)
 
 *SynBeat in a desktop browser. All screenshots use fictional conversations, tasks, and marketplace entries.*
+
+## Connectors
+
+Ask Codex in SynBeat to run the tests before you leave your desk. On your phone, open the same chat, check which tests failed, and ask Codex to explain the failure before editing any files.
+
+1. **Connect a local tool.** On Windows or macOS, open **Connectors** in the [desktop app](docs/desktop-client.md). Connect your installed copy of **Codex** or **Claude Code**, then select it in your agent’s profile.
+2. **Choose a project.** In a private chat, open **Execution environment** and select an authorized folder. Start a chat, resume an existing CLI session, or branch from it to try a different approach.
+3. **Continue on another device.** Keep SynBeat online on the computer and sign in to the same SynBeat account on your phone or in a browser. View files and live replies, send a follow-up, approve or reject a tool action, or stop the task.
+
+The tool uses the account signed in on that computer. Remote access is on by default for new and existing connections. Turn it off per tool under **Connectors → Remote access** on the computer.
+
+We plan to add connectors for more agent tools and instant messaging apps.
 
 ## From six interviews to a design review
 
@@ -74,14 +89,6 @@ The **Hub** keeps conversations, membership, work records, and approvals in sync
 | [Authorized computer](docs/desktop-client.md) | The device owner chooses which local directories and tools an agent may use. The device must be online. |
 
 SynBeat includes adapters for Pi, DeepSeek Harness, OpenCode, and Hermes.
-
-### Continue a Codex or Claude Code session
-
-On Windows or macOS, open **Connectors** and connect your local installation of Codex or Claude Code. Choose the tool in your agent’s profile. In a private chat, select a project under **Execution environment** to start a new chat, resume an existing CLI session, or branch off without changing the original conversation.
-
-**On your phone or in a browser**, sign in to the same SynBeat account and keep the desktop app online. You can browse the selected project’s files and chat history, send messages, follow replies, approve or reject tool actions, and stop tasks. The tool runs on your computer using the account signed in there.
-
-Remote access is on by default for new and existing connections. You can turn it off for each tool on the computer under **Connectors → Remote access**.
 
 Available tools and features depend on the adapter, host platform, and configuration. Explore the [runtime adapters](packages/harness/src/index.ts) and [execution service](packages/runtime-executor/src/index.ts).
 
